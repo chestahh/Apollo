@@ -22,6 +22,17 @@ Conventions carried over from the Xbox:
 */
 
 #include "xgpu.h"
+#ifdef HALO_VULKAN
+#define VK_NO_PROTOTYPES
+#include <vulkan/vulkan_core.h>
+#include "vulkan_game.h"
+static BOOL vulkan_ready;
+
+int xgpu_texture_ready(void)
+{
+	return vulkan_ready;
+}
+#endif
 #include "hud_hires.h"
 #include "flare_visibility.h"
 #include "shader_prepare.h"
@@ -1784,7 +1795,7 @@ int render_prepare_texture(void const *header)
 #ifndef HALO_GLES
 	struct xgpu_texture_description description;
 	GLenum target;
-	if (device.gl_ready) return xgpu_texture_get(header, NULL, &target, &description) != 0;
+	if (xgpu_texture_ready()) return xgpu_texture_get(header, NULL, &target, &description) != 0;
 #else
 	(void)header;
 #endif
@@ -1862,6 +1873,9 @@ int render_material_prepare_mode(int enabled)
 /* The game owns map boundaries; only this backend knows whether GL exists. */
 void render_prepare_map(char const *name)
 {
+#ifdef HALO_VULKAN
+	if (vulkan_ready) vulkan_reset_targets();
+#endif
 #ifndef HALO_GLES
 	prepare_spot_models = FALSE;
 	if (device.gl_ready)
@@ -3846,9 +3860,24 @@ HRESULT WINAPI Direct3D_CreateDevice(UINT adapter, D3DDEVTYPE device_type, void 
 		}
 		viewport_update_constants();
 
+#ifdef HALO_VULKAN
+		if (!config_boolean("debug.null_renderer"))
+		{
+			xgpu_reversed_depth = config_boolean("display.reversed_depth");
+			vulkan_ready = platform_video_initialize(width, height);
+			if (vulkan_ready)
+			{
+				for (index = 0; index < XGPU_VERTEX_ATTRIBUTE_COUNT; index++)
+					device.attributes[index][3] = 1.0f;
+				memory_watch_initialize();
+				debug_settings.statistics = config_boolean("debug.gpu_stats");
+			}
+			if (!vulkan_ready)
+#else
 		if (!config_boolean("debug.null_renderer") && platform_video_initialize(width, height))
 		{
 			if (!gl_initialize())
+#endif
 			{
 				if (device.back_buffer.Data)
 					platform_contiguous_free(PLATFORM_PHYSICAL_TO_VIRTUAL(device.back_buffer.Data));
@@ -3875,11 +3904,21 @@ the screen's (the game's drawing: the scoreboard's); x and y are -1 if there
 is no back buffer or window yet */
 static void ui_point_from_window_on(float window_x, float window_y, int centered, short *x, short *y)
 {
+#ifdef HALO_VULKAN
+	struct render_target_entry entry = {0}, *back_buffer = &entry;
+	BOOL depth;
+#else
 	struct render_target_entry *back_buffer = render_target_get(&device.back_buffer);
+#endif
 	int window_width, window_height, pixel_width, pixel_height, width, height, left, top;
 	float screen_x, screen_y;
 
 	*x = *y = -1;
+#ifdef HALO_VULKAN
+	surface_dimensions(&device.back_buffer, &entry.target.width, &entry.target.height, &depth);
+	entry.target.gl_width = scaled_pixel((float)entry.target.width, screen_scale[0]);
+	entry.target.gl_height = scaled_pixel((float)entry.target.height, screen_scale[1]);
+#endif
 	if (!back_buffer)
 		return;
 	platform_video_window_size(&window_width, &window_height);
@@ -3935,7 +3974,7 @@ int halo_ui_pointer_update(int menus_active, struct halo_ui_pointer *pointer)
 
 	platform_menus_set_active(menus_active != 0);
 	platform_ui_pointer_set_active(menus_active != 0);
-	if (!menus_active || !device.gl_ready || !platform_ui_pointer_read(&state))
+	if (!menus_active || !xgpu_texture_ready() || !platform_ui_pointer_read(&state))
 		return 0;
 	memset(pointer, 0, sizeof(*pointer));
 	ui_point_from_window(state.x, state.y, &pointer->x, &pointer->y);
@@ -5653,7 +5692,9 @@ static DWORD anisotropic_filtering(void)
 		GLint maximum = 1;
 
 		anisotropic_level_read_at = config_changes();
-#ifdef HALO_GLES
+#ifdef HALO_VULKAN
+		maximum = vulkan_max_anisotropy();
+#elif defined(HALO_GLES)
 		if (xgpu_capabilities.anisotropy)
 			glGetIntegerv(GL_MAX_TEXTURE_MAX_ANISOTROPY_EXT, &maximum);
 #else
@@ -8620,8 +8661,16 @@ void WINAPI D3DDevice_SetIndices(D3DIndexBuffer *index_data, UINT base_vertex_in
 	D3D__IndexData = index_data ? (WORD *)index_data->Data : NULL;
 }
 
+#ifdef HALO_VULKAN
+#include "d3d8_vk.inl"
+#endif
+
 void WINAPI D3DDevice_DrawVertices(D3DPRIMITIVETYPE primitive_type, UINT start_vertex, UINT vertex_count)
 {
+#ifdef HALO_VULKAN
+	vulkan_draw_vertices(primitive_type, start_vertex, vertex_count, NULL, FALSE);
+	return;
+#endif
 	if (!vertex_count || !prepare_draw(FALSE))
 		return;
 	trace_draw("draw", primitive_type, vertex_count, NULL);
@@ -8824,6 +8873,10 @@ void WINAPI D3DDevice_DrawIndexedVertices(D3DPRIMITIVETYPE primitive_type, UINT 
 	GLuint index_buffer = 0;
 	BOOL mirrored;
 
+#ifdef HALO_VULKAN
+	if (index_data) vulkan_draw_vertices(primitive_type, device.base_vertex_index, vertex_count, index_data, FALSE);
+	return;
+#endif
 	if (!vertex_count || !index_data || !prepare_draw(FALSE))
 		return;
 	/* quads are drawn as triangles, from indices made for the draw */
@@ -9058,6 +9111,10 @@ void WINAPI D3DDevice_End(void)
 	unsigned long first_vertex = 0;
 
 	device.immediate_active = FALSE;
+#ifdef HALO_VULKAN
+	vulkan_draw_vertices(type, 0, count, NULL, TRUE);
+	return;
+#endif
 	if (!count || !prepare_draw(TRUE))
 		return;
 	/* (the registers not written, which the vertices were not given: the
@@ -9312,6 +9369,29 @@ void WINAPI D3DDevice_Clear(DWORD count, CONST D3DRECT *rectangles, DWORD flags,
 	BOOL has_depth = FALSE;
 	DWORD index;
 
+#ifdef HALO_VULKAN
+	if (!vulkan_targets()) return;
+	stats.clears++;
+	color_to_vec4(color, rgba);
+	for (index = 0; index < (count && rectangles ? count : 1); index++)
+	{
+		int x = device.viewport.X, y = device.viewport.Y;
+		int right = x + device.viewport.Width, bottom = y + device.viewport.Height;
+
+		if (count && rectangles)
+		{
+			if (rectangles[index].x1 > x) x = rectangles[index].x1;
+			if (rectangles[index].y1 > y) y = rectangles[index].y1;
+			if (rectangles[index].x2 < right) right = rectangles[index].x2;
+			if (rectangles[index].y2 < bottom) bottom = rectangles[index].y2;
+			if (x >= right || y >= bottom) continue;
+			x += UI_OFFSET;
+			right += UI_OFFSET;
+		}
+		vulkan_clear_rect(flags, rgba, z, stencil, x, y, right - x, bottom - y);
+	}
+	return;
+#endif
 	if (!device.gl_ready || !bind_targets(&has_depth))
 		return;
 	if (trace_frame())
@@ -9967,7 +10047,7 @@ static BOOL front_buffer_ready(void)
 	static BOOL failed;
 	struct render_target_entry *front;
 
-	if (!device.gl_ready || failed)
+	if (!xgpu_texture_ready() || failed)
 		return FALSE;
 	if (!device.front_buffer.Data)
 	{
@@ -9978,6 +10058,18 @@ static BOOL front_buffer_ready(void)
 			return FALSE;
 		}
 	}
+#ifdef HALO_VULKAN
+	if (!device.front_buffer_taken || device.front_buffer_taken != device.frame ||
+		!vulkan_target_find(device.front_buffer.Data))
+	{
+		const float black[4] = { 0, 0, 0, 1 };
+
+		vulkan_bind(vulkan_surface(&device.front_buffer), 0);
+		vulkan_clear(1, black, 0, 0, 0, 0, INT_MAX, INT_MAX);
+	}
+	device.front_buffer_asked = device.frame + 1;
+	return TRUE;
+#endif
 	front = render_target_get(&device.front_buffer);
 	if (!front)
 		return FALSE;
@@ -10010,8 +10102,14 @@ static void front_buffer_take(void)
 	GLuint read, draw;
 	GLint width, left;
 
-	if (!device.gl_ready || !device.front_buffer.Data || device.front_buffer_asked != device.frame + 1)
+	if (!xgpu_texture_ready() || !device.front_buffer.Data || device.front_buffer_asked != device.frame + 1)
 		return;
+#ifdef HALO_VULKAN
+	vulkan_copy(vulkan_surface(&device.back_buffer), vulkan_surface(&device.front_buffer),
+		loading_widescreen_active() ? 0 : scaled_pixel(FRONT_BUFFER_WIDTH, screen_scale[0]));
+	device.front_buffer_taken = device.frame + 1;
+	return;
+#endif
 	back_buffer = render_target_get(&device.back_buffer);
 	front = render_target_get(&device.front_buffer);
 	if (!back_buffer || !front)
@@ -10080,6 +10178,21 @@ void WINAPI D3DDevice_Present(CONST RECT *source_rectangle, CONST RECT *destinat
 	if (screenshot_every < 0)
 		screenshot_every = config_integer("debug.screenshot_every");
 
+#ifdef HALO_VULKAN
+	if (vulkan_ready)
+	{
+		char path[512] = {0};
+
+		if (screenshot_every > 0 && device.frame % (unsigned long)screenshot_every == 0 &&
+			*config_string("debug.screenshot_directory"))
+			snprintf(path, sizeof(path), "%s/frame%05lu.bmp", config_string("debug.screenshot_directory"), device.frame);
+		vulkan_back_buffer(vulkan_surface(&device.back_buffer), *path ? path : NULL);
+		platform_video_swap();
+		hud_hires_mod_end_frame();
+		memory_watch_begin_frame();
+		xgpu_texture_cache_begin_frame();
+	}
+#endif
 	if (device.gl_ready)
 	{
 		struct render_target_entry *back_buffer = render_target_get(&device.back_buffer);
@@ -10236,7 +10349,7 @@ void WINAPI D3DDevice_Present(CONST RECT *source_rectangle, CONST RECT *destinat
 			stats.mirrored_bytes / stats.presents / 1024, stats.streamed_bytes / stats.presents / 1024,
 			stats.texture_uploads, stats.texture_upload_bytes / 1024, stats.most_draws, stats.slowest_frame);
 		memset(&stats, 0, sizeof(stats));
-#ifndef HALO_GLES
+#if !defined(HALO_GLES) && !defined(HALO_VULKAN)
 		{
 			static unsigned long shown = ~0UL;
 

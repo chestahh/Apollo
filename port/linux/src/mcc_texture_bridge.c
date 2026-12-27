@@ -2,6 +2,9 @@
  * their GPU copies here rather than staging them through the Xbox LRU heap.
  * A header's exact registered identity, never its Data word, grants access. */
 #include "xgpu.h"
+#ifdef HALO_VULKAN
+#include "texture_upload.h"
+#endif
 #include "mcc_texture_bridge.h"
 #include "hud_hires.h"
 #include "zlib_prefixed.h"

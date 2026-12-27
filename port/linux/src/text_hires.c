@@ -20,6 +20,9 @@ scale (a window made fullscreen) or a full atlas starts it over.
 #include "platform.h"
 #include "port_config.h"
 #include "xgpu.h"
+#ifdef HALO_VULKAN
+#include "texture_upload.h"
+#endif
 
 #include <math.h>
 #include <stdio.h>
@@ -355,7 +358,7 @@ void text_hires_register_atlas(const unsigned long *texture, unsigned long width
 
 unsigned int text_hires_atlas_texture(unsigned long data)
 {
-	if (!data || data != placeholder_data || !atlas || !xgpu_gl_ready())
+	if (!data || data != placeholder_data || !atlas || !xgpu_texture_ready())
 		return 0;
 	if (!atlas_texture)
 	{

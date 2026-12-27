@@ -15,7 +15,8 @@ def test_android_mouse_capture():
     code = "\n".join((
         function(platform, "platform_mouse_capture"),
         "static BOOL start_window(void)\n{",
-        video[video.rindex("#ifndef HALO_ANDROID"):],
+        "#define platform_log(...) ((void)0)",
+        video[video.rindex("#ifndef HALO_VULKAN"):],
         function(platform[platform.rindex("void platform_ui_pointer_set_active("):], "platform_ui_pointer_set_active"),
         "static void press_f12(void)\n{",
         events[f12:events.index("#ifndef HALO_ANDROID", f12)],

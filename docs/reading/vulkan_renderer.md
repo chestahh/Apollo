@@ -1,0 +1,1225 @@
+# Apollo Vulkan architecture and migration plan
+
+Migration from `testing` at `398e96e0e`. Read the [OpenGL audit](opengl_renderer.md) for the current
+behaviour and the [validation protocol](renderer_validation.md) for the
+conditions to advance. The [Windows M0 targets](opengl_m0.md) are frozen.
+The [standalone 32-bit probe](#running-the-desktop-probe) checks indexed
+draws, depth, stencil, multisampling and resizing offscreen. It also
+checks a [synthetic Soft receiver](#m2-textured-draw-and-soft-receiver)
+and [compares NV2A draws](#m3-offscreen-draw-comparisons) with the GL
+translators. The game defaults to OpenGL. See [M4 desktop integration](#m4-desktop-integration)
+for the experimental desktop build, comparisons and open checks.
+
+**Build a native Vulkan implementation behind the existing Xbox Direct3D 8
+interface.** Preserve draw order and reuse Apollo's interpretation of Xbox
+data. Keep OpenGL operational through the comparison period. Retain the
+measured OpenGL average for each route and shadow mode, including heavy
+combat with dynamic lighting. Track time below 240 FPS separately.
+
+Deliver 1:1 parity on Windows and Linux first. Include Android
+Vulkan and browser WebGPU against their respective shipping GLES and WebGL 2
+paths. Existing platform differences are in the [audit](opengl_renderer.md).
+Keep PS5 work deferred until desktop parity is signed off. It is outside
+this implementation and test matrix.
+
+## Ownership and integration
+
+```text
+Xbox rasterizer and port features
+    D3D8 calls, inline render state, resource headers, existing feature calls
+    Draw-time interpretation of NV2A state, geometry and texture descriptions
+        OpenGL device and existing GLSL output       reference
+        Vulkan device and SPIR-V output              native targets
+        WebGPU device and WGSL output                browser target
+```
+
+Start with the existing D3D8 entry points. Use one implementation of each
+public symbol per test executable. A build selecting Vulkan must link without
+a GL context, including HUD, text and the loading screen. Keep the current GL
+build unchanged by default. Add runtime selection only after both devices
+can render the same full frame. Then select once at startup and dispatch at
+D3D operations and feature boundaries. Avoid a virtual call for every state
+word. Never run both devices against one set of live engine globals.
+
+| Owner | Responsibility and smallest useful change |
+| --- | --- |
+| `source/` and [port D3D8 declarations](../../port/include/xdk/xdk_d3d8.h) | Keep call sites, calling conventions, inline state, render constants, time and CPU layouts. Treat shader and texture bytes as inputs. No format-specific rendering branch in the engine. |
+| [D3D resources](../../port/linux/src/d3d8_resources.c) and [xgpu.h](../../port/linux/src/xgpu.h) | Keep the original guest headers and locks. Separate declarations that need `gl.h` only when the second build consumes a type. Do not turn GL names into a common resource type. |
+| [Device](../../port/linux/src/d3d8_gl.c) | It currently owns both CPU policy and GL execution. Extract a shared calculation only with a second caller and a differential test. Start with the state consumed by one indexed draw. Keep GL binding caches and workarounds private. |
+| Proposed `port/linux/src/d3d8_vk.c` and Vulkan support files beside it | Own Vulkan dispatch, device, resource tables, command recording, pipeline cache, query history and destruction. Split by actual lifetime and caller. Match the port's C and 32-bit ABI. Keep large allocations off the stack. |
+| [Vertex](../../port/linux/src/nv2a_vsh.c) and [pixel](../../port/linux/src/nv2a_psh.c) translators | Retain field decoding, register semantics and tested pattern recognition. Generate target-specific code from the same facts. Keep GL source and disk keys stable when a Vulkan-only option changes. |
+| [Shadow selection](../../port/linux/game/modern_shadows.c) and [lighting](../../port/linux/game/plasma_lighting.c) | Preserve CPU decisions, collision, interpolated poses, budgets, exclusion rules and fallback. Implement a Vulkan depth and receiver path behind the existing operations. Separate GL-only uniform initialization from feature inputs. |
+| Texture owners and UI | Keep Xbox and CE loading and conversion in their present paths. MCC owns its bridge, image metadata, decoding, environment adjustments and cleanup. Each supplies validated pixels to the selected uploader. HUD, text, menu art and masks must release through the creating backend. |
+| Platform code | SDL owns the desktop window, input, timing and audio coordination. Platform code supplies surface creation, supported presentation and lifecycle. Vulkan owns the GPU queue. Keep GL driver threading and GL context creation out of Vulkan startup. |
+
+Inventory unguarded GL uses with `git grep -n -E 'SDL_GL_|gl[A-Z][A-Za-z0-9_]*\(|xgpu_gl_' -- port/linux port/windows port/android port/web/src`.
+Also check the reverse direction with `git grep -n -E 'd3d8_gl_|xgpu_|modern_shadow' -- source port/linux/game`.
+A green link with unused functions stripped does not prove feature isolation.
+Check the selected build graph, imported symbols and a live run with no GL
+context. Keep the null renderer independent of GPU libraries.
+
+## Running the desktop probe
+
+| Step | What the probe checks |
+| --- | --- |
+| M1.1 | [Build](../../tools/vulkan_build.py) a separate x86 executable. Compile the vertex and fragment fixtures with `glslc` and check both with `spirv-val` for Vulkan 1.3. |
+| M1.2 | [Inspect the adapters](../../port/tools/vulkan/vulkan_device.c), report their capabilities and select one with the required features and graphics queue. |
+| M1.3 | [Record and submit](../../port/tools/vulkan/vulkan_frames.c) one primary command buffer per slot on a single graphics queue. Verify the recorded event after the slot fence signals, then reset the slot for reuse. |
+| M1.4 | [Allocate](../../port/tools/vulkan/vulkan_resources.c) a colour image, a depth/stencil image and a mapped readback buffer per slot. The draw also needs mapped staging and device-local geometry. |
+| M1.5 | [Clear and read back](../../port/tools/vulkan/vulkan_render.c) a 256 × 128 RGBA8 image. Check every channel after the fence signals. |
+| M1.6 | [Upload and draw](../../port/tools/vulkan/vulkan_triangle.c) an indexed triangle with the compiled shaders. Compare coverage and interpolated colour with the CPU result. |
+| M1.7 | Draw overlapping layers with forward and reversed depth. Check stencil writes and comparisons, then resolve the multisampled colour image and verify its edge pixels. |
+| M1.8 | Resize each slot after its fence signals. Check allocation limits, rollback, cleanup and submission failure with other slots outstanding. |
+| M1.9 | [Run the desktop checks](#m19-desktop-sign-off) on 32-bit Windows and Linux builds and compare matching RGBA readbacks. |
+
+Run these commands from the repository root with Python, Ninja and
+Clang on the path. Windows needs the x86 MSVC libraries and LLD.
+Linux needs the i386 development libraries. Use native i386 structure
+alignment at the Linux driver boundary. The game's `-malign-double`
+would change the stride of the Vulkan memory heap array.
+
+```sh
+python tools/vulkan_build.py
+python tools/vulkan_build.py --check
+```
+
+Use [Vulkan SDK](https://vulkan.lunarg.com/sdk/home) headers and host
+shader tools. The build checks `VULKAN_SDK`, then `build/vulkan/sdk`,
+then the system include and tool paths. Only the probe loads Vulkan.
+The driver, loader and validation layer must match the 32-bit process.
+On Windows the checks use the SDK's `Bin32` when its validation manifest
+is present and `VK_LAYER_PATH` is unset. Otherwise set `VK_LAYER_PATH`
+to the directory containing the x86 layer manifest if the loader cannot
+find it. A 64-bit layer cannot validate this executable.
+
+For the Windows run we used SDK 1.4.309.0 and built
+[Khronos validation](https://github.com/KhronosGroup/Vulkan-ValidationLayers/blob/vulkan-sdk-1.4.309.0/BUILD.md)
+from tag `vulkan-sdk-1.4.309.0` with the Win32 toolchain and its pinned
+dependencies. The local SDK under `build/vulkan/sdk` contains the headers,
+host tools and the layer DLL and JSON in `Bin32`. No registry change or
+game build option is needed.
+
+Run `build/vulkan/vulkan_probe` (append `.exe` on Windows) with
+`--list` for the inventory. By default the probe prefers discrete,
+then integrated GPUs, then other devices, then CPU drivers. The first
+eligible device of a given rank wins. Use `--device INDEX` to require a
+particular adapter from that run's inventory. Add `--frames COUNT` for
+a specific number of submissions and `--validate` to require the layer
+and debug messenger. A direct run needs the same layer path as the checks.
+
+Choose `--clear`, `--triangle`, `--depth`, `--reversed-depth` or one of
+the [M2 draws](#m2-textured-draw-and-soft-receiver) to render.
+Run from the repository root to load the compiled shaders from `build/vulkan`.
+In these modes add `--capture FILE` to write the first verified frame as tightly packed
+RGBA bytes in row order. Without a rendering mode the probe runs only
+the queue test. No window, game data or display is needed.
+
+The [checks](../../port/tools/vulkan/check.py) exercise invalid arguments,
+an absent adapter, automatic and explicit selection and 1, 4, 9 and 4,096
+queue submissions. They also run 65 clears and 4,096 indexed draws and
+save `clear.png` and `triangle.png` in `build/vulkan`. They request
+synchronization validation unless the caller has set `VK_LAYER_ENABLES`.
+
+The three slots use dedicated allocations at offset zero. While the size
+stays fixed each slot reuses its allocations and mappings. The triangle
+fixture varies the background and vertex colours on reuse
+to catch stale data. The triangle covers 9,216 pixel centres. Its diagonal
+misses all sample centres, and the interpolated colours avoid rounding ties.
+The CPU checks all 32,768 pixels per frame. The capture check separately
+counts covered pixels and checks each row's span.
+
+### Depth, stencil and resize checks
+
+Both depth modes accept `--samples 1|2|4|8` and `--resize`. For example,
+run the following commands from the repository root after building.
+
+```sh
+build/vulkan/vulkan_probe --depth --samples 4 --resize --frames 48
+build/vulkan/vulkan_probe --reversed-depth --samples 4 --resize --frames 48
+```
+
+The violet rectangle writes depth and stencil 1. The orange rectangle
+is farther away. Where its depth test fails it increments stencil to 2.
+The nearer cyan strip draws only where stencil equals 2. Reversing depth
+changes the clear value, vertex depths and comparison. The resulting
+colours must agree at every pixel.
+
+The probe checks the common colour and depth/stencil sample counts for
+the chosen formats. It needs standard sample locations for this multisample
+test. At the right edge of the violet rectangle, one additional sample per
+row falls inside at 2×, 4× and 8×. Each count therefore gives a distinct
+average. The checks compare each frame to the CPU result, compare the
+first forward and reversed captures byte for byte, then save
+`build/vulkan/depth-<count>x.png` for each supported count.
+
+Every three submissions the resize test cycles through 256 × 128,
+127 × 73, 1 × 1, 8 × 8 and 320 × 192. Each slot waits for its own
+fence and checks the old readback before replacing its attachments.
+The pipeline, geometry and upload buffers survive the change. The 1 × 1
+case checks a clear with empty layer rectangles. Unchanged sizes reuse
+the existing attachments. Zero and oversized extents are rejected before
+allocation. These bounds apply only to the fixture.
+
+The [failure test](../../port/tools/vulkan/vulkan_failure_test.c) limits
+live allocations so replacement images succeed and their readback buffer
+fails. It checks the old handles and mapping, retries with room for the
+buffer, and checks that teardown returns the allocation count to zero.
+It also forces event creation and submission failures, exercises flush
+and invalidate by masking the coherent flag, and injects device loss on
+submission. The test stops that batch, destroys the device and repeats
+with a fresh one. These are simulated failures. Physical device loss,
+exhausted GPU memory and noncoherent hardware remain untested.
+
+### M1.9 desktop sign-off
+
+The offscreen fixture passed on both builds. Run `python tools/vulkan_build.py --check`
+on each machine. Compare the printed SHA-256 digests of the first verified
+RGBA frame for each shared case. Hashing the raw pixels avoids differences
+between PNG encoders. Both builds also checked every frame against the CPU
+result, including 65 clears and 4,096 indexed triangles.
+
+| Build and Vulkan implementation | Depth samples tested in both directions | Depth matrix frames | Slot resizes | Validation errors |
+| --- | --- | ---: | ---: | ---: |
+| Windows x86, Clang 23.1.4, GeForce RTX 5070 Ti, driver 621.47, Vulkan 1.4.357 | 1×, 2×, 4×, 8× | 384 | 360 | 0 |
+| Debian 12 i386 userspace, Clang 14.0.6, Mesa 22.3.6 Lavapipe, Vulkan 1.3.230 | 1×, 4× | 192 | 180 | 0 |
+
+The Linux build and tests ran inside a temporary QEMU guest with an
+amd64 kernel, the i386 Vulkan loader and Khronos layer 1.3.239. The guest
+used software rendering. The checks confirmed rejection of unsupported
+2× and 8× requests. The clear, triangle, 1× and 4× captures matched
+Windows byte for byte. An additional 603-frame reversed-depth run
+completed 600 slot resizes on each platform at 8× on Windows and 4× on Linux.
+
+The original 4× case lost the partially covered column on Mesa at
+(160, 16). Keeping the viewport at the full target size and placing the
+fractional edge in the [vertex positions](../../port/tools/vulkan/layers.vert)
+fixed the mismatch with the same expected colours. Separate negative tests
+caught a wrong index, missing upload barrier, inverted depth comparison,
+missing stencil increment and incorrect coverage. Removing the upload
+barrier in an isolated Linux build produced both expected read hazards.
+
+This signs off the offscreen fixture only. Linux hardware drivers,
+presentation, swapchain resizing, game shaders and gameplay performance
+still need their own checks.
+
+### M2 textured draw and Soft receiver
+
+Run `python tools/vulkan_build.py --check --gl` for the desktop comparison.
+Add ModernGL to the Python environment, provide OpenGL 4.5 (EGL on Linux)
+and set `SDL3_INCLUDE` to the directory containing `SDL3/SDL_opengl.h`
+if the compiler cannot find it. The GL helper uses the port's own
+[vertex](../../port/linux/src/nv2a_vsh.c) and
+[pixel](../../port/linux/src/nv2a_psh.c) translators.
+Without `--gl`, `--check` still exercises the Vulkan and CPU paths.
+All of these checks run offscreen.
+
+The build reads entry 58 from the [January vertex program table](../../source/rasterizer/xbox/rasterizer_xbox_vertex_shaders.c).
+Each local draw file contains its header and seven instructions, then
+the texture modes and final combiner ABCD and EFG words, all little-endian.
+The vertex program is from the game. The two final combiner configurations,
+vertex stream, constants and textures are test inputs. Keep these generated
+files in `build/vulkan`.
+
+| Probe arguments | What to check |
+| --- | --- |
+| `--reference` | Offline Vulkan GLSL for the original transform and modulated colour. |
+| `--nv2a build/vulkan/modulate.bin` | Four DPH rows transform v0. MOV copies v8.xy to oT0. PROJECT2D samples an 8 × 8 RGBA8 texture. RGB is t0 × final c0 and alpha is t0.a. |
+| `--nv2a build/vulkan/texture.bin` | Pass through the sampled colour. The final combiner alone changes. |
+| `--nv2a build/vulkan/swapped.bin` | Exchange the first two DPH constant selectors. The position and orientation change. |
+| `--soft` | A 64 × 64 R32F map with a straight blocker. Red, green and blue record the blocked fraction for Fast, PCSS and Hard at two receiver depths. |
+
+The [decoder](../../port/tools/vulkan/nv2a_decode.c) accepts only the
+tested instruction forms. As in the GL translator, the MUL/RCC and MAD
+viewport sequence preserves the earlier clip position. The fixture sets
+the viewport constants so that the half-pixel adjustment cancels. Vulkan
+uses a negative viewport height. The GL check reverses readback rows.
+The four rows and final colour occupy 80 bytes of push constants.
+Three fenced slots each own a staging range, image and descriptor set.
+
+The [runtime writer](../../port/tools/vulkan/nv2a_spirv.c) bounds each
+module to 512 words. The check exports each shader pair for `spirv-val`.
+The probe translates the draw again in memory on a cache miss. No compiler
+process or shader file is needed for the translated draw. Supply two
+`--nv2a` arguments to alternate inputs. The cache compares every decoded
+row and the final combiner within one device, layout and fixed pipeline
+configuration. It holds at most two pipelines until the run drains.
+Changing texels and colour constants must reuse them. This measures
+application pipeline reuse within a run. Driver cache persistence across
+launches remains untested.
+
+The [Soft fixture](../../port/tools/vulkan/soft.frag) uses
+`shadow_environment` from [Apollo's filter](../../port/linux/src/modern_sun_shader.inl).
+The [scalar check](../../port/tools/vulkan/vulkan_texture.c) derives the
+bilinear ramp from the edge and the filter's horizontal offsets. Explicit
+rounding before RGBA8 storage kept the one-byte differences seen near
+quantization boundaries out of the comparison. Every byte must match.
+The [Radeon regression sequence](renderer_validation.md#vulkan-regression-sequence)
+still needs the other light families, moving scenes and affected hardware.
+The GL restriction stays in place.
+
+On Windows with the RTX 5070 Ti and on Debian i386 with Mesa software
+drivers, the four captured frames matched GL, the CPU and each other. The
+modulated draw also matched the offline Vulkan reference. Each workload
+ran for 67 frames. Two distinct draws in alternation gave two misses and
+126 hits in 128 frames. Repeating the same key gave one miss and 127 hits.
+Malformed inputs failed before opening Vulkan. A rejected replacement
+preserves the previous program. If the writer runs out of space, neither
+shader has a usable word count. The [failure test](../../port/tools/vulkan/vulkan_failure_test.c)
+also fails creation of the second pipeline while the first draw is
+outstanding, then checks cleanup and counts pipeline creations on retry.
+These results cover a narrow shader subset. They establish no in-game
+performance or presentation result.
+
+### M3 offscreen draw comparisons
+
+Run `python tools/vulkan_build.py --check --gl` with the desktop
+prerequisites above. The [draw checks](../../port/tools/vulkan/draws.py)
+generate a local batch, run both backends and compare every RGBA byte
+in each 256 × 128 frame. A mismatch reports the draw, pixel, channel
+and values. Without `--gl`, the checks still verify conversion, coverage,
+resource changes, depth and rejected inputs.
+
+| Input | What the comparison exercises |
+| --- | --- |
+| 67 vertex programs from the Xbox table | The [runtime decoder](../../port/tools/vulkan/nv2a_draw.c) lowers the guest words to operands for [draw.vert](../../port/tools/vulkan/draw.vert). Eight vertical strips show diffuse, specular, four texture coordinates, clip position and fog. A fixed quad keeps outputs visible even when synthetic constants would place the geometry outside the viewport. Separate draws use program 58's actual position, both depth directions and a changed projection. |
+| 18 texture stage modes | [draw.frag](../../port/tools/vulkan/draw.frag) samples a surface, two volume slices and six cube faces. Tests include dependent reads, bump luminance, clip, signed inputs, kill, dot mapping and replacement depth. The GL switch has no BRDF implementation. The probe rejects that mode. |
+| Register combiners | Exercise input and output mappings, simultaneous RGB and alpha reads, per-stage constants, dot products, both mux selectors, eight stages and the final combiner. |
+| 19 vertex element formats and 10 primitives | [Geometry](../../port/tools/vulkan/nv2a_geometry.c) converts the diffuse element with the other registers supplied as floats. Check arrays, nonzero base and 16-bit indices, immediate register retention, late writes and fixed transforms. Compare the expanded lists against GL's own primitives. |
+| 54 texture format codes | The build extracts the CPU conversion routines from [xbox_textures.c](../../port/linux/src/xbox_textures.c). Independently generated RGBA values check every pixel, including swizzled and pitched rows, P8, DXT and YUV. The volume and cube checks use synthetic layers derived from the decoded level. |
+
+The [batch reader](../../port/tools/vulkan/vulkan_draw.c) checks the
+whole file before device selection. Use `--draws FILE --capture OUTPUT`
+to replay a batch. Each [record](../../port/tools/vulkan/nv2a_draw.h)
+is a little-endian snapshot with up to eight vertices, 136 instructions
+and an 8 × 8 level. The record count sets the submission count, up to
+1,024. The output contains all frames in submission order. These are
+fixture bounds. They impose no limits on the game.
+
+Each fenced slot has one mapped upload allocation for the draw, a
+device-local buffer for constants, vertices and indices, and persistent
+image bindings. Compare the last submitted bytes before reusing a range.
+A changed owner or address invalidates the geometry and texture mirrors.
+Locks return CPU pointers, including when decals write through a read-only
+lock. The [failure checks](../../port/tools/vulkan/vulkan_failure_test.c)
+exercise partial writes, palette updates, out-of-range locks, a failed
+second pipeline and a failed cube allocation after a slot is complete.
+
+The batch builds one pipeline per topology in use. Constants can change
+without redecoding the vertex program. The general shaders compile to
+SPIR-V at build time and execute the translated instructions at run time.
+The specialized M2 emitter remains available. Neither path launches a
+compiler while drawing.
+
+Line batches require Bresenham support through `VK_EXT_line_rasterization`.
+The GL reference uses the game's upper-left origin and zero-to-one depth.
+The line viewport breaks pixel-centre ties towards the upper left. For
+Mesa llvmpipe a specialization constant matches GL's dot product addition
+order. At an exact texel boundary the other order selected the adjacent
+texel on Mesa 22.3.6. Compare each driver against its own GL result.
+Intermediate rounding can differ between drivers.
+
+The Windows x86 run on an RTX 5070 Ti and the Debian i386 run on Mesa
+software drivers each matched all 229 GL frames byte for byte with zero
+Vulkan validation errors. Across drivers the projected quad and DXT5
+captures matched exactly. The program 58 strips and bump luminance
+captures differed by at most one step per 8-bit channel.
+Each batch needed 124 state uploads, 78 geometry
+uploads and 65 texture uploads. Fifteen malformed batches failed before
+device selection. The M2 stress run retained two pipeline misses and
+4,094 hits. In isolated Windows copies the lock check caught each
+deliberately omitted comparison for owner, vertex bytes and palette.
+
+These comparisons use synthetic inputs and quantized outputs. A strip
+samples only part of a varying's range. The checks do not establish
+gameplay parity, streaming throughput, live resource lifetime across maps,
+presentation or Radeon Soft shadow behaviour. M4 is the first desktop
+game integration. The twelve Windows OpenGL averages remain the targets.
+
+### M4 desktop integration
+
+OpenGL is the default. The experimental build selects Vulkan at compile
+time. Do not distribute it as a replacement for a normal build. It has
+no runtime switch or automatic GL fallback. The GLES builds keep their
+existing device. The dedicated server requires no display or Vulkan ICD.
+
+For the desktop build, put `glslc` and `spirv-val` on PATH and install
+Vulkan development headers. Set `VULKAN_SDK` if the compiler cannot find
+them. The build compiles and validates the vertex shader and two fragment
+variants. Keep `draw.vert.spv`, `draw.frag.spv` and `draw.depth.frag.spv`
+beside the game executable when staging a build.
+Use the usual desktop toolchain and SDL3 dependencies. On Windows use
+the SDK's 32-bit layer directory for diagnostics. On Linux use an i386
+loader, driver and layers for the 32-bit game. The current device needs
+Vulkan 1.3, dynamic rendering, sampled image array indexing, BC textures,
+D32 float with stencil, an SDR transfer destination and one queue that
+supports graphics and presentation. The prototype also requires
+`VK_EXT_non_seamless_cube_map` with `nonSeamlessCubeMap`. Without it
+the device cannot reproduce the desktop GL cube filter. On llvmpipe
+`VK_EXT_provoking_vertex` selects the last vertex as in GL when supported.
+
+```sh
+python configure.py --release --portable --vulkan
+ninja windows
+# Linux, with the distribution's 32-bit SDL3 and Vulkan development packages
+python3 configure.py --release --lto=off --pgo=off --android=off --vulkan
+ninja linux
+```
+
+The executable paths are unchanged. Rerun the original configure command
+without `--vulkan` and rebuild to restore the default.
+
+#### M4.1 Reproduce the same scene
+
+After building each renderer, run
+[build_capture.py](../../port/tools/vulkan/build_capture.py) with the
+corresponding configuration still active. It uses the build's flags,
+compiles private copies of the affected translation units and links a
+separate diagnostic executable. No clock, seed or capture overrides enter
+the regular build. Do not distribute or benchmark the diagnostic binaries.
+
+```sh
+python configure.py --release --portable
+ninja windows
+python port/tools/vulkan/build_capture.py
+python configure.py --release --portable --vulkan
+ninja windows
+python port/tools/vulkan/build_capture.py
+python configure.py --release --portable
+ninja windows
+python port/tools/vulkan/check_game.py build/vulkan/windows-gl-capture/OpenCE.exe build/vulkan/windows-vk-capture/OpenCE.exe assets/maps build/m4-comparison
+```
+
+On Linux use the Linux configuration above, with and without `--vulkan`,
+and `ninja linux`. Run under Xvfb with GLX, with
+`build/vulkan/linux-gl-capture/opence` and
+`build/vulkan/linux-vk-capture/opence`. Install the matching 32-bit
+validation layer. On Windows the executable name keeps the NVIDIA
+OpenGL profile applicable. Check the driver log for its startup state.
+
+[check_game.py](../../port/tools/vulkan/check_game.py) stages just the
+two Xbox maps, the runtime files and a generated 320 by 240 loading
+pattern in disposable directories. It prints map hashes, uses hidden
+windows and starts the menu or a local map from init.txt. It disables
+online play, public advertising, UPnP, clipboard joins, community downloads
+and updates, and sets loopback addresses. No hosting or joining is needed.
+
+A load can present extra frames and advance the local random stream.
+The diagnostic resets that stream at map entry. Audio permutations use
+a separate seed because playback time varies even with a dummy device.
+The diagnostic fixes the menu plasma and flashing phases and holds
+loading progress halfway through its sweep.
+The first two feedback copies are samples -1 and -2. The other samples
+are fixed-step game ticks 60, 100 and 140. The log maps these to actual
+present numbers. The diagnostic asks to quit at tick 140. The 45-second
+timeout in the game is a safety limit. A missing tick fails the comparison.
+
+Two runs per renderer must have the same random streams and repeat their
+own RGB values before a cross-renderer result is meaningful. The test
+fails on missing, blank, unstable or different captures and reported
+validation errors. The count above four channel levels is diagnostic.
+One changed channel still fails. Compare the actual back buffers and
+inspect presentation separately. A matching tick and seeds cannot prove
+that every draw input was identical.
+
+Use the same command with `--transitions` and a fresh output directory to
+exercise map changes. It restarts Blood Gulch, returns to the menu, tries
+to load a missing Custom Edition map, checks the refusal and reloads
+Blood Gulch before returning to the menu. Both renderers must reach
+tick 60 in each scene in order. The test needs only the two Xbox maps.
+
+#### M4.2 Match the device state
+
+The Vulkan loading path now records the front buffer request before
+returning and clears a newly allocated feedback image to opaque black.
+The fixture exposes both a missing feedback copy and the nonzero border
+of the loading mask. For linear two-dimensional masks the fragment shader
+adds the missing border contribution to the transparent-black sample.
+The vertex shader applies the same widescreen UI shift, viewport arithmetic
+and reversed depth bias as OpenGL. Polygon slope bias scales with the
+target. Explicit clear rectangles follow the UI shift. A viewport-only
+clear stays within the player's view.
+
+#### M4.3 Presentation and M4.4 Resource reuse
+
+* [The D3D8 device](../../port/linux/src/d3d8_gl.c) still owns the
+  game's declarations, shader slots, immediate vertices, transforms,
+  surfaces and inline state. [The Vulkan draw path](../../port/linux/vulkan/d3d8_vk.inl)
+  snapshots them, binds the referenced vertex range and translates
+  blend, depth, stencil, sampler and colour masks. Partial channel clears
+  use a masked draw. The fragment shader samples up to four live stages
+  and applies the existing meter coverage and threshold rules.
+* [The texture upload adapter](../../port/linux/vulkan/texture_upload.h)
+  keeps the CPU cache, page watches, palettes, mip chains, HUD overrides
+  and text atlas with their original owners. Vulkan receives the converted
+  data. GL device readiness remains false and SDL loads no GL entry points
+  for this path.
+* [The native device](../../port/linux/vulkan/vulkan.c) owns queues, images
+  and presentation. The configured one to eight frame slots reuse mapped
+  streams and descriptor pools. A zero limit uses two slots to protect
+  mapped data. A slot waits for its fence before reuse. Images retired by
+  the game survive until the submitting slot completes. Targets follow
+  guest addresses and reset on map preparation.
+  Dynamic rendering ends before transfers. The presentation semaphore belongs
+  to the swapchain image. The existing SDL loop selects the swap interval.
+  Swapchain replacement waits for the device. Debug screenshots wait for the
+  submitted copy. Neither path measures steady-state throughput.
+
+Each command buffer starts with an empty descriptor cache. Matching
+image views, samplers and uniform buffer can reuse a descriptor set.
+A dynamic byte offset selects fresh constants for each draw. Image
+transitions still happen on cache hits. Redundant pipeline binds are
+skipped. The existing anisotropic filtering setting respects the device
+limit and the exclusions for rendered textures, HUD replacements and
+palettised bump maps.
+
+The device checks surface capabilities on a size change or suboptimal
+result. When the old chain is usable and the surface extent and transform
+are unchanged, it can continue without draining the queue. An out-of-date
+chain or swap interval change still forces replacement.
+
+[The presentation test](../../port/tools/vulkan/present_test.c) uses the
+live device without maps. Build it with the desktop SDL3 and Vulkan
+headers and the game's two SPIR-V files beside the executable. Run in a
+scratch directory because the test writes `feedback.bmp`. For example,
+on Linux under Xvfb after a Vulkan build, from the repository root:
+
+```sh
+clang -m32 -std=gnu89 -O2 -Iport/linux/vulkan -Iport/tools/vulkan port/linux/vulkan/vulkan.c port/tools/vulkan/present_test.c -lSDL3 -o build/linux/present
+cd build/linux
+VK_INSTANCE_LAYERS=VK_LAYER_KHRONOS_validation VK_LAYER_ENABLES=VK_VALIDATION_FEATURE_ENABLE_SYNCHRONIZATION_VALIDATION_EXT ./present 3
+```
+
+Check the exit code and the validation log. For each queue setting the
+test runs 120 frames, exercises three size changes, alternates the swap
+interval and retires targets every seven frames. It alternates a dependent
+texture lookup with indexed draws that rewrite one address. After each group of
+30 frames it checks every pixel of a cropped two-colour feedback image.
+In M4.6 the indexed stripes differ by one combiner input. Reusing the
+wrong pipeline turns one stripe black. Each dependent lookup is followed
+by two black draws. One must fail the alpha test and the other must fail
+the depth test after DOT_ZW replaces its depth. Each group of 60 frames
+issues 240 draws. The stripes use different source registers in the last
+vertex instruction. The 48-instruction version needs distinct pipelines.
+The 49-instruction version uses one interpreter for both. The number of descriptor allocations
+depends on the queue limit and how often images retire.
+
+#### M4.5 Review and evidence
+
+The initial M4 Windows release build ran on a GeForce RTX 5070 Ti. The GL log
+confirmed threaded optimisation at startup. Linux i386 ran under Xvfb in
+a Debian guest with Mesa llvmpipe. Both showed a menu and a Blood Gulch
+scene with first-person geometry, text and HUD. Both ran the dedicated
+server with the GPU driver unavailable. Windows also exercised three
+resizes, Blood Gulch to Beaver Creek and back, Blood Gulch to Custom
+Edition Snowcast and back, and the opening of Two Betrayals at 1280 by
+720. A missing Custom Edition map returned to the menu with an error
+dialog and a subsequent Blood Gulch load succeeded.
+
+A separate missing Xbox map test entered the failed-load loop. Sending
+another map command through the test console crashed both builds in
+`hs_tokenize` via `datum_new`. Keep that engine issue separate from the
+renderer. The Linux guest showed a long software-driver stall. Physical
+Linux GPU pacing, fullscreen changes and display loss remain open.
+
+The initial Windows comparison by present number differed by 28,763
+pixels even between two OpenGL runs. With the controls in M4.1, both
+renderers reproduced their own images exactly on both systems. The two
+logged seeds matched across all four runs of each scene on each system.
+Each image has 307,200 pixels. The columns count pixels with any change,
+pixels with a change greater than four and the largest absolute channel
+change on an eight-bit scale. The two scenes gave the same loading results.
+
+| Sample | Windows changed | Above 4 | Max | Linux changed | Above 4 | Max |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Loading 1 | 0 | 0 | 0 | 968 | 0 | 1 |
+| Loading 2 | 0 | 0 | 0 | 1,556 | 0 | 3 |
+| Menu 60 | 900 | 0 | 3 | 29,108 | 0 | 4 |
+| Menu 100 | 886 | 0 | 3 | 28,445 | 0 | 4 |
+| Menu 140 | 896 | 0 | 3 | 28,399 | 0 | 3 |
+| Blood Gulch 60 | 3,073 | 22 | 156 | 52,555 | 20 | 15 |
+| Blood Gulch 100 | 2,901 | 23 | 29 | 52,180 | 20 | 15 |
+| Blood Gulch 140 | 2,977 | 23 | 44 | 52,548 | 19 | 15 |
+
+Before correcting the mask border, the two Windows loading images differed
+at 196,320 and 200,160 pixels. Both now match. At Blood Gulch tick 60 the
+largest Windows difference is at (372, 335) on the weapon edge. Separate
+builds with stricter vertex arithmetic and with shader optimisation gave
+the same error counts and maxima.
+
+In a separate Windows diagnostic, the fragment shaders wrote an encoding
+of reciprocal W and window depth to RGB, keeping the game's blending.
+At (372, 335) the diagnostic showed the same one-pixel shift in the weapon
+silhouette. Only two pixels per tick differed by more than four levels in
+both the encoded W channel and the original colour. Nineteen colour outliers
+stayed at the same coordinates across all three ticks. Investigate coverage
+at the moving edge separately from interpolation and texture sampling on
+the static scenery. The diagnostic cannot establish the cause of either.
+
+The offscreen suite matched all RGBA bytes in 229 draws. The presentation
+test passed 480 frames on Windows (limits 1, 3, 8 and 0) and 120 on Linux
+(limit 3). Omitting the feedback copy from a test build failed the pixel
+check. The X11 driver reported the same extent after some resize requests.
+Checking that extent stopped repeated recreation of an identical swapchain.
+
+In M4.5, during frames 61 to 120 on Windows Blood Gulch, Vulkan issued 4,440
+draws with 3,420 descriptor sets and 2,220 pipeline binds. OpenGL
+reported 440 KiB mirrored and 17 KiB streamed. Vulkan reported 3,302 KiB
+streamed, including the expanded vertex registers. These counters exclude
+texture uploads and do not establish a frame rate.
+
+The branch review against AGENTS.md and CODINGSTANDARDS.md covered the
+shared callers, Vulkan device and shaders, build scripts, tests and notes.
+It corrected the accounting for immediate draws, clears and streamed bytes,
+feedback lifetime on reset and the comparison's handling of blank frames.
+The capture changes stay in private builds. The default Windows OpenGL
+build and the Android and web builds linked. Mobile and browser gameplay
+were not exercised.
+
+#### M4.6 Desktop geometry, sampling and frame pacing
+
+The live device now binds the game's aligned vertex declarations directly.
+The layout, including each stream stride and register format, belongs to
+the pipeline key. Unwritten registers use a zero-stride binding. The
+shader recovers packed 11/11/10 normals from four bytes and swizzles Xbox
+colours. A negative base vertex keeps the original indices when uploading
+only the referenced range. The fallback still expands unsupported or
+unaligned declarations and primitives that need new indices. Immediate
+draws pack only position and the registers written since Begin.
+
+Each fenced slot reserves 4 MiB of its mapped stream for reusable geometry
+and keeps a CPU copy of those bytes. The address and length select up to
+eight candidate ranges. After a range of at least 4 KiB repeats, the
+device asks the desktop memory watch to protect it. An unchanged generation
+can reuse the same address and length only if every page is still watched.
+The same check enables the existing index bounds cache. A write, remap,
+failed protection or unwatched page forces a byte comparison for geometry
+and a fresh bounds scan for unwatched indices.
+The first version tried one candidate. Two Linux runs streamed 16 and
+145 KiB per frame because unrelated ranges could evict one another.
+The device can replace a range from an earlier recording after its fence
+signals. A second write during recording must use different storage.
+When the cache fills, further misses stream until the next safe reset.
+If the CPU copy cannot be allocated, draws use ordinary streaming.
+These entries hold bytes only. A changed map, buffer, declaration or
+index range cannot inherit the previous drawing state.
+
+Descriptor sets also belong to the fenced slot. The key includes the
+uniform buffer, views and samplers. Changing a uniform offset leaves the
+set reusable. Before destroying retired views, invalidate the lookups
+in every slot so a recycled handle cannot find an old set. Reset a full
+pool only after its own fence signals. In the second 60-frame Blood Gulch
+interval, 4,440 draws needed no new sets on either system. Pipeline binds
+rose from 2,220 to 2,820 because different shader programs now select
+different pipelines.
+
+The Vulkan pipeline specialises the four texture stages and up to eight
+register combiners. The key includes the instruction words from the
+texture modes through the last active combiner. Colours and transforms
+still come from the uniform block. This removes per-pixel instruction
+decoding for constant fields and leaves the driver to eliminate unused
+stages. Compiling the variants on first use can cause a long frame.
+The key also distinguishes the alpha test, HUD channel operations and
+which stages need a custom border colour. Only programs using DOT_ZW
+select the variant that writes fragment depth. This lets the driver reject
+occluded fragments early where possible.
+
+Vertex programs of up to 48 instructions use the same technique. Longer
+programs use the same instruction handler in a loop. The interpreter
+reads the instructions and length from the draw's uniform block. Changing
+an instruction therefore needs a new pipeline only in the short path.
+The adapter caches translations by instruction count and exact input words.
+Only the interpreter needs instruction words in the uniform buffer.
+The pipeline and sampler
+lookups hash common fields and compare the full keys on a hit. Record
+dynamic state on the first draw of each command buffer and on changes.
+
+In an instrumented Windows run, the average time inside queue presentation
+was about 0.8 ms per frame. Specialising the pixel shader reduced it to
+about 0.35 ms. Without VSync the desktop device now lets one submission
+and presentation overlap preparation of the next frame. The game thread
+resolves resources and copies draw parameters into the current slot. The
+submission thread records the pending commands in order. The slot holds
+up to 512 commands. A full list or a direct transfer records pending work
+on the game thread before proceeding. Only one thread uses a command pool
+at a time. The game thread waits before acquiring
+another image, resizing, using the queue again or shutting down. A single
+frame in flight, a screenshot, VSync or an unavailable worker uses the
+synchronous path. The single-frame test caught a crash on destroying
+unallocated semaphores. Only allocated handles are now destroyed.
+
+The OpenGL pixel shader scales a linear texture's final sample position
+by the reciprocal dimensions. Vulkan used to scale the incoming coordinate
+before projection or the offset. A dependent read could then miss the
+scale entirely. The live test samples a two-texel white and black mask at
+0.75 texels through the previous stage's alpha and red. The previous
+shader returns black and fails the feedback check. The indexed case
+reuses both versions of a modified range before submitting either draw
+to the queue. The test verifies the result after submission. Like OpenGL,
+Vulkan keeps a higher anisotropy level requested by the game, subject to
+the device limit. The display preference can raise it for eligible maps.
+
+For a separate CPU frame-interval measurement, use the two private M4.1
+executables and another empty output path. On Windows run this command.
+
+```sh
+python port/tools/vulkan/check_game.py --pacing build/vulkan/windows-gl-capture/OpenCE.exe build/vulkan/windows-vk-capture/OpenCE.exe assets/maps build/m46-pacing
+```
+
+The test runs each renderer twice in a hidden window with the same
+offline settings and fixed simulation steps. It disables the FPS cap,
+VSync, screenshot readback and the requested validation layers. It reverses
+the renderer order for the second pair. Starting at tick 60 it times 300
+consecutive intervals between entries to Present
+with the monotonic clock. It logs the samples after the final interval.
+Use `--long-pacing` instead of `--pacing` for 6,000 intervals on fast
+devices. The Windows results below use the longer test. The Linux guest
+uses 300 intervals to stay within the automated run's time limit.
+FPS is total frames divided by elapsed time. The percentiles use nearest
+rank. These are application intervals at 640 by 480, including queue
+waits. They cannot establish scanout timing or sustained combat performance.
+
+These runs preceded the final sampling fixes.
+
+| System | Renderer | FPS, runs 1 and 2 | 95th percentile (ms) | 99th percentile (ms) |
+| --- | --- | ---: | ---: | ---: |
+| Windows, RTX 5070 Ti | OpenGL | 2253.9 / 2222.5 | 0.663 / 0.695 | 0.802 / 0.941 |
+| Windows, RTX 5070 Ti | Vulkan | 2748.3 / 2724.5 | 0.506 / 0.510 | 0.655 / 0.611 |
+| Linux i386, llvmpipe | OpenGL | 37.9 / 37.9 | 29.262 / 30.682 | 37.300 / 41.691 |
+| Linux i386, llvmpipe | Vulkan | 34.6 / 34.4 | 32.696 / 32.257 | 36.871 / 37.922 |
+
+Windows ran OpenCE.exe with NVIDIA threaded optimisation confirmed in
+the OpenGL logs. Linux ran under Xvfb in a disconnected Debian guest.
+The Linux timings include software rendering and are sensitive to host
+load. The Linux suite overlapped a Windows build. A repeat with the
+Linux guest running alone measured 39.5 and 39.5 FPS on OpenGL and
+35.9 and 34.8 FPS on Vulkan. The Windows timing runs started after
+the build and Linux suite had finished.
+In both repeats on both systems, frames 61 to 120 of Blood Gulch
+averaged 471 to 472 KiB of geometry reused and 8 KiB streamed per frame on
+Vulkan. OpenGL reused 440 KiB and streamed 17 KiB. The layouts differ.
+With geometry reuse alone Vulkan measured 754.3 and 754.9 FPS on
+Windows. With recording on the submission thread, Vulkan exceeded the
+OpenGL mean in both Windows runs. The longest Vulkan intervals were
+5.159 and 0.980 ms. OpenGL reached 1.237 and 3.934 ms. Linux software
+rendering still fell short. These short runs cannot establish a sustained
+minimum.
+
+The 229 offscreen draws matched exactly. The live presentation test
+passed 480 frames on each platform with validation enabled.
+Reverting the sampler calculation in a separate build failed the feedback
+image check. Restricting the lookup to one candidate failed the range
+reuse check. Omitting the program from the pipeline lookup failed the
+two-stripe test. Draining the command list after each command still
+passed. Bypassing depth replacement, ignoring the alpha test in the
+pipeline key or ignoring write generations each failed the image check
+in a private build. No tolerance was added to the game comparisons.
+
+On Windows, changing vertex multiply-add instructions, requesting finer
+texture gradients or removing fragment depth writes did not fix the
+weapon edge. Accumulating vertex dot products from X with fused operations
+in the live shader removed the error at (372, 335) on tick 60. Both
+renderers returned RGB (2, 3, 2). The engine's CPU maths are unchanged.
+
+The crops below show the same weapon edge at 16 times its original size.
+In each pair the left half is OpenGL and the right half is Vulkan.
+
+| Before the vertex change | After the vertex change |
+| --- | --- |
+| ![Weapon edge before](../images/vulkan-weapon-edge-before.png) | ![Weapon edge after](../images/vulkan-weapon-edge-after.png) |
+
+After the vertex change the Windows menu still differed at 850, 828
+and 831 pixels and Blood Gulch at 2,132, 2,078 and 2,113. The largest
+gameplay channel difference was 15 at (357, 251) on all three ticks.
+The coordinates matched. The Vulkan sampler blended across cube faces,
+whereas desktop GL filtered within the selected face. Changing just this
+sampler flag removed every Blood Gulch difference. The presentation test
+now samples near the edge of a white face next to a black face. It failed
+with the old filter.
+
+At tick 60 the sample at (357, 251) changed from RGB (71, 58, 39) to
+the OpenGL value (86, 68, 45). Each crop shows OpenGL, Vulkan and
+the absolute channel differences amplified 16 times, from left to right.
+
+| Before the cube filter change | After the change |
+| --- | --- |
+| ![Cube edge before](../images/vulkan-cube-filter-before.png) | ![Cube edge after](../images/vulkan-cube-filter-after.png) |
+
+Two menu pixels still differed by one level. Rounding the vertex
+multiply-add once for the diffuse and specular outputs removed those
+differences. Applying it to temporary registers too changed the weapon
+geometry, so position calculations retain their previous rounding.
+Both Windows repeats matched exactly across renderers on all four loading
+frames and six menu and gameplay captures.
+
+On Linux the cube filter alone left 1,193 menu pixels and 2,132 Blood
+Gulch pixels different at tick 60. Selecting the last vertex as in GL
+matched the loading frames and reduced those counts to 266 and 181.
+The remaining errors appeared in the samples before the register
+combiners. A direct lookup without projection matched the menu.
+
+The vertex decoder tracks which texture coordinates retain the initial
+W of one. For Mesa llvmpipe only, the fragment pipeline uses one directly
+in the projection for those coordinates. Interpolating the constant and
+then dividing by it changed the colour by up to two levels. Applying
+the same shortcut on the GeForce introduced 921 different Blood Gulch
+pixels at tick 60, so other drivers keep the interpolated divisor.
+Fixed-function draws and programs that write W retain projection.
+Both Linux repeats matched exactly on all ten comparisons. The decoder
+test checks the masks for all four coordinates, including a partial
+write after a W write.
+
+Run the same two capture executables with `--transitions` and a fresh
+output directory to check map changes. The test restarts Blood Gulch,
+returns to the menu, requests a missing Custom Edition map and checks
+the refusal in the game's log. It then reloads Blood Gulch, returns to
+the menu and quits. Both renderers completed that sequence on Windows
+and Linux.
+
+A longer Windows run exposed two calls into GL without a context.
+Unloading the menu deleted its artwork through GL. Loading an MCC map
+created textures through GL. Both now use the selected renderer's
+texture functions. The desktop GL path still allocates the mip chain
+before upload and sets the channel order. Vulkan allocates it on the
+first upload. The Windows Vulkan run also went from Blood Gulch to
+Snowcast (Custom Edition) and back, then to Bigass Tropical (MCC) and
+back in the same process. Each map reached tick 65 and the game
+returned to the menu without a validation error. This checks texture
+lifetime. The additional maps have no image comparison in this test.
+
+Custom Edition also assigns different channel orders to multipurpose
+textures and HUD meters. The Vulkan upload used to ignore those orders.
+The image view now uses the same channel table as GL. When the order
+changes, the previous image stays alive until the frame fence signals.
+In the presentation test, two texels hold opposite masks in RGB and
+alpha. The test reads alpha first, then reuses the name for two BC2
+uploads. Only the second upload has the expected RGB mask. Ignoring
+the channel order failed the first image comparison.
+
+Both desktop builds also started a dedicated server on loopback with
+the dummy video driver and no shaders in the game directory. On Windows
+and Linux the status file reported a lobby, `sv_status` listed the
+rotation and `quit` exited successfully without opening a renderer.
+
+The following runs include the sampling fixes. Selecting the last
+vertex on the GeForce as well as llvmpipe produced only 2,135.6 and
+2,215.1 FPS on Vulkan against 2,410.1 and 2,378.8 on OpenGL. The GeForce
+matched without that change. Only llvmpipe requests the last vertex.
+
+| System | Renderer | FPS, runs 1 and 2 | 95th percentile (ms) | 99th percentile (ms) |
+| --- | --- | ---: | ---: | ---: |
+| Windows, RTX 5070 Ti | OpenGL | 2358.4 / 2338.3 | 0.639 / 0.636 | 0.799 / 0.776 |
+| Windows, RTX 5070 Ti | Vulkan | 2720.4 / 2702.4 | 0.528 / 0.504 | 0.667 / 0.610 |
+| Linux i386, llvmpipe | OpenGL | 38.2 / 38.8 | 29.608 / 27.999 | 34.493 / 31.336 |
+| Linux i386, llvmpipe | Vulkan | 37.0 / 35.9 | 28.907 / 29.423 | 35.705 / 31.633 |
+
+Sampling compressed textures accounted for the remaining deficit on
+llvmpipe. Decoding on the CPU improved throughput but changed pixels.
+Instead, on llvmpipe only, the driver now blits each mip level once
+after upload. This keeps the driver's conversion and rounding. The
+renderer limits this to 2D BC1, BC2 and BC3 images of up to 1,048,576
+base texels when both formats support the blit. Decoded texels across
+all levels have a 32 MiB budget, including images awaiting a fence.
+Other textures and hardware drivers keep the compressed images.
+
+With the guest pinned to the same eight host cores for both renderers,
+two runs of 300 intervals in GL, Vulkan, Vulkan, GL order gave the
+following results. The guest used six virtual CPUs and three llvmpipe
+workers. These are software rendering results.
+
+| Linux i386 | FPS, runs 1 and 2 | 95th percentile (ms) | 99th percentile (ms) |
+| --- | ---: | ---: | ---: |
+| OpenGL | 38.9 / 39.1 | 27.004 / 27.188 | 29.157 / 28.649 |
+| Vulkan | 45.7 / 44.2 | 22.945 / 24.602 | 24.546 / 27.655 |
+
+With a 240 FPS cap, 300 Windows application intervals averaged 239.99
+FPS on GL and 240.02 on Vulkan. With VSync enabled the hidden window
+used the unfocused frame limiter at 359.97 and 359.72 FPS respectively.
+In this case the Vulkan swapchain used immediate presentation.
+
+Windows timings varied in later runs. The same Vulkan executable reached
+2,397.6 and 2,366.9 FPS against 2,163.2 and 2,261.0 on GL. Its 99th
+percentiles were worse at 1.744 and 1.642 ms against 0.859 and 0.822 ms.
+A separate instrumented build measured 2,293.4 and 2,660.6 FPS with the
+presentation thread and 1,184.5 and 1,182.7 on the synchronous path.
+The synchronous path spent about 0.4 ms per frame waiting on the fence.
+The slower 99th percentiles did not recur in the threaded diagnostic runs.
+
+A separate 210-frame test under Xvfb with JWM checked pixels from the
+X11 window after presentation. The two stripe colours and black borders
+matched at all seven checkpoints, including 1024 by 768 fullscreen,
+return to windowed mode and an unscaled 32 by 32 window. The window
+also minimised and restored. This checks composition on a virtual display.
+
+On Windows, a separate noninteractive desktop hosted the entire test
+process. Over 180 frames the test minimised and restored the window,
+entered 2560 by 1440 borderless fullscreen and returned to a 640 by
+360 window. The six feedback images matched, the window flags changed
+as expected and Vulkan validation reported no errors. This checks the
+swapchain and its input, without measuring physical scanout.
+
+The M4.6 review against AGENTS.md and CODINGSTANDARDS.md covered the
+branch relative to testing, including new files, build tools, fixtures
+and documentation. The review corrected the range lookup and shutdown
+issues described above. The existing memory watch reports a generation
+even when a page is writable. Vulkan needs to distinguish a successful
+watch from a failed or partial one before trusting cached bytes. A separate
+desktop query checks every page and compiles only for Vulkan. The
+original callers retain their existing query. Windows tests covered a
+partial watch, a write to the second page, a host write, a remap and
+failed protection. Android and web builds linked after the shared
+header change. OpenGL remains the default. No game,
+tag, map format or network code changed.
+
+**Scope of the M4 checks.** Physical scanout, display loss and a
+hardware Linux driver remain untested. The live Vulkan path renders
+single-sample SDR with a vertex interpreter for longer programs. Shader
+warm-up and batching still need comparison in heavy scenes. Later
+milestones cover the remaining effects, dynamic lighting and Modern
+shadows. The twelve M0 performance targets remain unchanged and
+unmeasured on this build.
+
+## Device and frame lifetime
+
+1. For the first desktop prototype try Vulkan 1.3 with dynamic rendering
+   and synchronization2 enabled after querying support. Use one graphics
+   queue with presentation if possible. Check the surface before committing
+   to a family. Reject an unsupported prototype configuration with the
+   missing capability and retain the working GL build. This is a prototype
+   target, not a new minimum for players.
+2. Record API and driver versions, vendor and device IDs, device and pipeline
+   cache UUIDs, queue families, timestamp support, image format features,
+   sample counts, depth and stencil sampling, independent blending,
+   anisotropy, sampler limits, memory types, alignment, atom size and
+   maximum allocations. Check exact image usages and extents. Decide on
+   extension equivalents or an older render-pass path from device data
+   before Android rollout. Do not require bindless textures, device addresses,
+   mesh shaders, asynchronous compute or an extra transfer queue.
+3. Keep one render-thread owner. Allocate command pools, descriptor storage,
+   upload ranges, query slots and a completion fence per reusable frame.
+   Start with three slots to match the desktop default. Test the configured
+   queue limit independently of swapchain image count. Zero removes the
+   pacing limit, never the requirement to prove storage is free.
+4. Before reuse, wait for that slot, consume available results and release
+   retired resources. Record offscreen work in engine order. Acquire the
+   window image as late as practical. Wait at its first actual use. Reset
+   the submission fence only when a submission will follow. Track acquire
+   semaphores per slot and present-wait semaphores per acquired image.
+   A rendering fence alone cannot retire the presentation engine's wait.
+5. Submit ordered command buffers together by default. Measure whether an
+   early shadow submission can overlap CPU preparation under MSAA. Avoid
+   a per-pass queue submit. Fence completion, CPU callbacks and emulated
+   vertical blank have distinct meanings. Keep polling input while minimized.
+6. On zero extent suspend acquisition. On out-of-date, suboptimal or lost
+   surfaces handle pending acquisitions and recreate the affected surface
+   resources. Keep old views and present synchronization alive until safe.
+   Use a conservative drain at a rare teardown boundary if necessary.
+   On device loss stop submitting, log the last pass and map generation,
+   discard invalid handles and return a controlled restart path. No
+   mid-frame switch to another backend.
+
+See [SDL surface creation](https://wiki.libsdl.org/SDL3/SDL_Vulkan_CreateSurface),
+[dynamic rendering](https://docs.vulkan.org/refpages/latest/refpages/source/VK_KHR_dynamic_rendering.html),
+[synchronization2](https://docs.vulkan.org/guide/latest/extensions/VK_KHR_synchronization2.html)
+and [swapchain semaphore reuse](https://docs.vulkan.org/guide/latest/swapchain_semaphore_reuse.html).
+
+## One indexed draw
+
+1. Read inline D3D state at the call, including colour and depth targets,
+   declaration, shader slots, constants, texture modes, palette, viewport
+   and current feature state. Resolve resource identity before binding.
+   Record only changed values. Do not serialize an entire device per draw.
+2. Check the range, compute the actual minimum and maximum index, resolve
+   base vertex and convert unsupported topology. Reuse the indexed extent
+   and original mirror generations. Copy volatile inputs into owned storage
+   before returning. An asynchronous consumer must never dereference a
+   guest pointer after the game can change it.
+3. Resolve texture dependencies, finalize the attachment set and determine
+   sample count. A texture may require closing the previous rendering scope.
+   Select the pipeline only after the actual attachment formats are known.
+4. Reuse unchanged descriptor groups and dynamic offsets. Bind changed
+   streams and state, issue the draw and increment the write generation of
+   each affected subresource. Do not reorder translucent, stencil, decal,
+   UI or destination-dependent operations. Only batch draws with equivalent
+   state, resource dependencies and ordering.
+5. Capture a diagnostic record on demand with sequence, view, target,
+   pipeline key, resource generations and ranges. Compare against GL at the
+   first differing operation. Keep tracing out of timed runs.
+
+### Allocation and uploads
+
+Use device-local blocks for stable buffers and images, mapped host-visible
+ranges for staging, uniforms and frequent small writes. Test direct reads on
+unified memory. Match memory type bits, alignment, dedicated allocation
+requirements and buffer/image granularity. Check all size products and
+offsets in wide arithmetic before narrowing for a 32-bit build. Map only
+bounded windows. Track CPU virtual address space separately from GPU bytes.
+
+Reserve all streams of a draw in one step. Use a bounded spill block on
+wrap, then wait only on the oldest conflicting use if necessary. Flush
+noncoherent writes and invalidate readbacks on atom-aligned ranges after
+the appropriate completion. Never let two independent writers share a
+noncoherent atom. Record high-water marks, spills, upload bytes, blocks
+and waits. The GL capacities are stress cases, not mandatory reservations.
+See [Vulkan memory allocation](https://docs.vulkan.org/spec/latest/chapters/memory.html).
+
+Use separate generations for CPU content, backing allocation and GPU
+writes. An address can identify a render target through several headers.
+Key the backing by the resolved address, interpretation, scale, sample
+count, mapping generation and owner lifetime. Invalidate all aliases when
+storage is replaced. A descriptor refers to a particular backing and view.
+Unlink a released object immediately, then free it after its last submission.
+Include recorded but unsubmitted references in retirement. Cancel pending
+uploads and compilation on map failure. Test same-address reuse with a
+different format, owner and pixel layout. No global cache clear per draw.
+
+## Shader translation and pipelines
+
+Use the same decoded operands and combiner semantics for comparison. Keep
+the first fixture small enough to debug instruction by instruction. Cover
+swizzles, masks, simultaneous MAC and ILU writes, constant addressing, signed
+texture inputs, saturate, mux, dot products, fog, final alpha and depth.
+Confirm intermediate register values and final float and quantized output.
+Add fixed function and immediate cases. Compare forward and reversed depth,
+half-pixel offsets, viewport Y, winding, point size, scissor edges, polygon
+offset and fragment coordinates with asymmetric test patterns. Apply each
+coordinate conversion exactly once. Keep shadow depth independent of main
+depth. Preserve the game's non-linear blending conventions.
+
+**Proposed compiler path.** Build the first Vulkan shaders from explicit
+Vulkan GLSL with fixed locations, descriptor bindings and uniform blocks.
+Compile offline with external development tools for the synthetic tests.
+Verify block offsets, array stride and matrix orientation against the C
+layout. Keep static post and shadow shaders as source. Generate build
+outputs separately. Do not embed hand-encoded binaries in C.
+
+The game can encounter previously unseen combinations at runtime. A shipped
+list of test shaders cannot cover those draws. For the independent runtime
+path, implement a bounded SPIR-V writer for the operations Apollo actually
+generates. Begin with a single translated vertex program and one final
+combiner. Compare against the offline reference, validate every test module
+with `spirv-val` and exercise both paths on the GPU. Only extend the writer
+as new operations are tested. Specify how generated receivers call or
+incorporate their lighting functions before accepting the first lit draw.
+A prototype that needs an external compiler at draw time stays a prototype.
+A runtime compiler dependency would require a separate project decision
+on licensing, distribution and platform support. No third-party renderer
+or compiler is part of this proposal.
+
+Validate lengths, register numbers, stage indices, array accesses and emitted
+word counts before allocating. Limit work on malformed input and give the
+failing operation and key in diagnostics. Treat malformed cache records as
+misses. No driver submission of arbitrary cached shader text or unchecked
+bytecode. Keep diagnostic source dumps local and free of game assets.
+
+| Layer | Identity and policy |
+| --- | --- |
+| Shader | Versioned translation rules, decoded program, declaration effects, sampler types, coverage, fog, depth and active feature variants. Exclude uniform values. Compare the complete canonical key after hashing. |
+| Pipeline | Both shader identities, layout, vertex formats and strides where static, topology and restart, culling, front face, polygon mode, depth/stencil state, samples, colour formats, write masks and blending. Include each static state once. Set dynamic state explicitly on first use in every command buffer. |
+| Descriptors | Group by lifetime. Put view and draw blocks in aligned ranges, ordinary textures and samplers in a material set, and lighting, volume and shadow views in a pass set. Use only bindings the shader needs. Keep layouts compatible where possible. Check the largest combined receiver against per-stage and per-set limits. |
+| Constants | The 192 vec4 registers alone occupy 3,072 bytes. Reuse the last immutable range when unchanged. On change copy from the CPU shadow into a fresh range or use a proven smaller active span. Retain the serial optimization without modifying submitted bytes. Keep push constants small and query limits. |
+| Disk | Separate portable recipes from driver pipeline cache bytes. Check header lengths, version, vendor, device, driver identity and pipeline cache UUID. Bound reads and writes, replace atomically and recover from refusal. Namespace by backend. Never feed a GL binary to Vulkan. |
+| Preparation | Deduplicate requests, prioritize observed combinations at load, bound queues and memory, burn in actual pipeline variants and present progress. Give any worker immutable inputs and synchronize publication and cache access. First use must draw correctly, even on a cache miss. Record any synchronous wait. |
+
+Test the largest model receiver early. The [GL bindings](../../port/linux/src/modern_shadows_gl.c#L1384)
+can address four game textures, two distant sun layers, two occlusion
+volumes, two local cubes, two environmental maps, a projector array and
+two near sun layers. That is 15 potential sampled images in one material
+family. Measure which are live per compiled variant. The caster uses a
+separate alpha binding. Never assume a free binding from a single test
+material. Check both sampler and sampled image limits. Preserve the signed
+R32F sky eligibility value on static sun surfaces separately from D32F
+posed depth and the D24 projector array.
+
+For depth sampling, comparison samplers, anisotropy, border colours,
+compression, attachment blending and sample masks check exact support.
+Where independent attachment blends or a required blend factor are unavailable,
+prove an equivalent path using attachment snapshots or separate passes
+before enabling that configuration. A missing required draw blocks parity.
+Do not convert an optional graphics loss into a silent benchmark win.
+
+References include [SPIR-V](https://docs.vulkan.org/guide/latest/what_is_spirv.html),
+[shader layouts](https://docs.vulkan.org/guide/latest/shader_memory_layout.html),
+[device limits](https://docs.vulkan.org/spec/latest/chapters/limits.html),
+[features](https://docs.vulkan.org/spec/latest/chapters/features.html) and
+[pipeline cache headers](https://docs.vulkan.org/spec/latest/chapters/pipelines.html).
+
+## Pass dependencies
+
+Track the last access, stage, layout, written region and generation per
+aspect, mip and layer. A rendering scope ends on an incompatible attachment
+change or dependency. Preserve previous contents for partial views, clears
+and returning passes. Discard only when the next operation overwrites every
+needed pixel. Batch compatible barriers at the dependency. Start on a
+single queue with no ownership transfers. Instrument every scope break.
+
+| Producer → consumer | Required action |
+| --- | --- |
+| CPU writes → copy or shader read | Complete and flush mapped writes before submission. Order transfer writes before vertex input, index, uniform or sampled reads according to actual use. |
+| Shadow generation → filter | Order early and late depth writes before fragment reads. Transition the affected face or tile's containing subresource. Keep unmodified faces intact. For view copies, order source and destination transfer accesses and resume with preserved depth. |
+| Colour target → texture or post pass | End writing, resolve the latest dirty generation if needed and make the result readable. Match the sampled mip chain. If the draw also writes that subresource, snapshot the required previous contents. Never rely on implicit feedback. |
+| Scene depth/stencil → sun and fixtures | Preserve multisample information until the eligible receiver sample is selected. Read a legal view or explicit copy. A generic depth resolve can select a foreground model while the receiver stencil refers to the BSP. |
+| Flares → delayed CPU result | Prefer exact counts. Query precise support, compare the independent counter path and retain the small-pass threshold as an experiment. Order counter writes before copy, then read after completion and invalidate as needed. Track slot and test serial. Never overwrite a pending query. |
+| Lightmap → bloom → tone map → AA → UI | Preserve the extra mask attachment, colour and alpha ownership, view boundaries and SDR/HDR formats. Reuse scratch only after its last read. Compare each intermediate image. |
+| Final colour → output | Capture the expected pre-output image, composite letterboxing and calibration, apply the requested conversion once and transition the acquired image for presentation. Test minimized and resized surfaces and a loading frame with no world. |
+
+See [synchronization examples](https://docs.vulkan.org/guide/latest/synchronization_examples.html),
+[fragment operations](https://docs.vulkan.org/spec/latest/chapters/fragops.html)
+and [precise occlusion queries](https://docs.vulkan.org/spec/latest/chapters/queries.html).
+
+## Lighting and shadows under load
+
+- Keep selection, eligibility and collision history in the existing game
+  modules. Pass the actual per-view decisions to the backend. Give every
+  published map a complete identity including projection, pose, cutout
+  state, opacity, view and valid layers. Compare against a forced redraw
+  in diagnostic runs. Preserve the exclusion of a caster separately from
+  its ability to receive light.
+- Reuse immutable mesh buffers. Upload poses and per-light data once per
+  change. Cache empty faces, common world geometry, eligible view regions,
+  static fixtures, sun tiles and dynamic batches under the conditions in
+  the [audit](opengl_renderer.md#depth-generation-and-receivers). Preserve
+  flashlight, close, contact, far and scoped projections and model slots.
+  Distinguish safe culling from an incomplete submission.
+- Build the scalar reference for both Soft filters before introducing
+  gathers, unrolled probes or early exit. Compare against the same depth
+  image, receiver positions and gradients. Test [Radeon grain](renderer_validation.md#radeon-soft-shadows)
+  independently on Vulkan. Keep the GL workaround in its existing path.
+- Measure tile updates, projection cost, caster count, filter taps and
+  memory transfers together. A saving in geometry can be outweighed by a
+  depth copy. Retune copy versus redraw only with identical coverage.
+
+A D32 cube uses `6 × side² × 4` bytes before allocation overhead. These
+figures exclude sun, spots, scene, samples, previous generations and driver
+storage. They describe an upper-bound scenario for cube images alone.
+
+| Side | One cube | Eight world cubes | Eight world plus eight view cubes |
+| ---: | ---: | ---: | ---: |
+| 1,024 | 24 MiB | 192 MiB | 384 MiB |
+| 2,048 | 96 MiB | 768 MiB | 1,536 MiB |
+| 4,096 | 384 MiB | 3,072 MiB | 6,144 MiB |
+
+Allocate view storage only on demand. Avoid duplicating all persistent
+depth per frame in flight. Order reuse after the last read and measure any
+resulting dependency. Track heap pressure and allocation failures, test
+resize with old work pending and preserve the last valid resource until
+the replacement succeeds. Reclaim unused transient storage first. Keep
+fallback visible in diagnostics. Never silently lower the quality preset.
+
+## Platform boundaries
+
+| Target | Approach and first proof | Decisions before deployment |
+| --- | --- | --- |
+| Windows and Linux | Start with the existing 32-bit ABI. Load the matching Vulkan loader dynamically and create an SDL Vulkan window. Test offscreen readback first, then acquire, resize and present. Keep the game executable name and comparable driver settings. | Check loader absence, hybrid GPUs, memory pressure, focus, V-sync, VRR, 10-bit and HDR on real displays. Include NVIDIA, AMD and Intel on Windows, Mesa and proprietary drivers on Linux. |
+| Android | Keep the ILP32 guest. Put native Vulkan objects, allocation, window and queue calls in the 64-bit host. Use typed IDs, fixed-width fields, bounded offsets and explicit ownership across the bridge. Start with a validated upload and one indexed draw. | Batch submissions across the boundary after parity. Test texture and geometry policies independently, surface loss, resume, rotation, tile bandwidth, thermal throttling and low-memory devices. Preserve existing GLES coverage. Enhanced desktop effects on mobile need separate capability and performance decisions. |
+| Browser | Keep WebGL 2 working throughout. Share decoded semantics and fixtures. Implement WGSL and a WebGPU backend with worker-safe device creation, asynchronous pipelines and readback. | Browser code has no direct native Vulkan surface. Check adapter limits, compressed formats, loss, cross-origin setup and unsupported browsers. Require a working replacement before removing WebGL. |
+
+### Android
+
+1. Keep the current [guest imports](../../port/android/host_imports.list),
+   [runtime declarations](../../port/android/guest/runtime/guest_host.h)
+   and [host build](../../tools/android_build.py#L614) as the ABI reference.
+   Add a small explicit interface for device capabilities, bounded command
+   batches, upload storage, completion and errors. Preserve existing GLES
+   imports. Do not marshal Vulkan structures containing native pointers.
+2. Validate sizes, offsets, counts, alignment, handle generations and
+   command order on the host. Copy volatile inputs at draw time. Bound
+   outstanding batches and pin their backing until completion. Split an
+   oversized frame at a safe point and preserve load operations. Return
+   results with the original test and view serials. Compare host crossings,
+   copied bytes, CPU time and GPU stalls per frame.
+3. Select a device path from capabilities. Check sampled, filterable and
+   renderable formats separately. Exercise direct block uploads, CPU decode,
+   ASTC eligibility, CE texture handling, static registration and streaming.
+   Keep [device compatibility policy](../../port/android/include/android_render_policy.h)
+   for GLES. Reproduce its correctness cases on Vulkan before deciding which
+   workarounds apply. Keep depth and colour on tile where possible without
+   discarding data that will be sampled.
+4. Test surface creation before the first frame, surface loss during
+   loading, rotation, background and foreground, screen lock and low memory.
+   Recreate dependent targets and viewport mapping. Verify touch overlays,
+   controls and actual display refresh. Test physical Adreno and Mali devices
+   plus emulator coverage separately. Verify both guest and host, APK and
+   native dependencies. [Android guidance](https://developer.android.com/games/develop/vulkan/native-engine-support)
+   explains why version alone is insufficient.
+
+### Browser
+
+1. Keep the existing [worker and build](../../port/web/README.md) and
+   [WebGL host](../../port/web/src/web_gl_host.c) available. Prototype
+   adapter and device requests on the rendering worker, canvas configuration,
+   resize, presentation and a readback under the deployed isolation headers.
+   Select the fallback at startup before binding an incompatible canvas
+   context. Test both paths with the same imported data.
+2. Reuse the decoded instructions and semantic tests. Generate WGSL for
+   dynamic combinations. Define binding groups, explicit alignment, texture
+   types, fragment outputs and the CPU block layout. Check compilation
+   diagnostics and device limits. Use asynchronous pipeline preparation
+   during loading, then require the correct pipeline for every draw.
+   No translated shader may depend on sharing a native driver binary.
+3. Use bounded upload blocks and cache immutable geometry. Retain page-hash
+   invalidation, correct BGRA interpretation, rebased-index tests and texture
+   feedback snapshots. Re-evaluate chunk reuse and base vertex on WebGPU.
+   Validate buffer-write and texture-row alignment, compression and
+   depth/stencil formats. Keep pending maps, downloads and GPU buffers within
+   the wasm32 memory budget.
+4. Use asynchronous completion and readback with slot and frame identity.
+   Never wait synchronously for a promise on the worker. On device loss,
+   abandon outstanding requests by generation and present a controlled
+   recovery path. Test adapter refusal, unsupported formats, hidden tabs,
+   browser focus, canvas resizes and repeated map changes. Check the site,
+   worker and service-worker cache as one revision.
+5. [WebGPU](https://www.w3.org/TR/webgpu/) exposes a browser API. Apollo
+   cannot choose the browser's underlying native driver. Report this as
+   WebGPU coverage even when the browser uses Vulkan internally.
+
+## Delivery order
+
+Each row is a milestone to divide into reviewable changes. Each change
+includes tests for its new behaviour. Keep parity evidence beside the
+revision that produced it. Keep captures, maps, device caches and local
+shader dumps out of commits.
+
+Before signing off each milestone, review the combined changes against
+`testing`, including tests and documentation. Follow [Apollo's final
+review](../../AGENTS.md#final-review) and [simplification pass](../../CODINGSTANDARDS.md#final-pass).
+Address findings, rerun affected checks and record the results and gaps
+before starting the next milestone.
+
+| Step | Deliverable | Condition to advance |
+| --- | --- | --- |
+| 0 | Record [reference runs](renderer_validation.md), shader keys, pass counts, timings and cold load behaviour. Start with the [Windows OpenGL results](opengl_m0.md). | Repeated runs establish retention targets and variance by scene and filter. Draw traces can identify the first divergence. |
+| 1 | Offscreen native Vulkan fixture with device report, allocation, clear, indexed draw, readback and resize. No engine change. | Exact coverage and colours on a small asymmetric target, clean validation, forced allocation failure and repeated teardown. |
+| 2 | One real NV2A vertex program and combiner, ordinary texture, constants, sampler and explicit pipeline. Add a synthetic Soft receiver for early driver testing. | Compare GL, CPU and Vulkan outputs. Verify a cold miss and a warm hit. Reject invalid inputs without a GPU fault. |
+| 3 | Expand the runtime translator, allocation and caches, resource locks, mirrors, index paths, immediate and fixed function draws. | Differential fixtures for every supported stage mode, format and primitive, including changing addresses and constants. No mandatory external compiler at runtime. |
+| 4 | Link an opt-in desktop device. Draw front buffer, startup, menus, text, HUD, loading and one complete stock scene. | No stray GL calls, correctly paced presentation, null server still runs. Restart, resize, fail a load, return to menus and change map families. |
+| 5 | Render targets, Classic shadows, transparency, decals, water, mirrors, particles, fog, flare queries and screen effects. | Matched intermediate images and query histories, no accidental feedback or foreground halos. Check each split and secondary view. |
+| 6 | Dynamic emitters, volume uploads, model slots, local Hard cubes, first-person exclusions and cached faces. | Check cold firing, sustained bursts, active camouflage, vehicles and cutouts. Compare forced redraw against reuse and measure the heavy minute. |
+| 7 | Environmental projection, fixtures, flashlight, sun tiles, distant coverage and both Soft filters. | Run the Radeon matrix, verify each light family in isolation and combined, check scope and moving transitions. Report unverified hardware explicitly. |
+| 8 | Match post-processing, AA, HDR, presentation, high-resolution imagery, mods and all map-family-specific rendering. | Full desktop feature matrix, no missing or degraded passes, equivalent capture and UI output. Test performance without validation instrumentation. |
+| 9 | Optimize measured bottlenecks individually and together. Complete startup selection and recovery. | Pass pacing, memory, latency and [performance gates](renderer_validation.md#decision-rule). Keep GL selectable before considering a default change. |
+| 10 | Android host integration, surface lifecycle, uploads, full existing Android feature set and fallback. | Physical-device parity, thermal runs, emulator checks and no new import or ABI mismatches. |
+| 11 | Browser WGSL translation, worker integration, image comparisons, device loss and fallback. | WebGPU and WebGL 2 comparisons across supported browsers. Preserve playback on browsers without WebGPU. |
+| 12 | Consider retiring GL separately for each supported platform. | Verify all configurations, provide a rollback build and resolve coverage gaps first. A desktop result cannot authorize removal of a browser or mobile path. |
+
+### Build and rollback checks
+
+- The platform generators discover C sources by directory. Inspect
+  [Windows](../../tools/windows_build.py#L440), [Linux](../../tools/linux_build.py#L652),
+  [Android](../../tools/android_build.py#L503) and [web](../../tools/web_build.py#L247)
+  before adding files. Explicitly select the implementation and prerequisites.
+  Keep Vulkan headers and link requirements out of unrelated targets.
+- Use separate build directories or checkouts for the reference and candidate.
+  Preserve the original configure options. Run Windows and Linux builds and
+  the affected harness. Run `ninja android` and `ninja web` for shared code
+  and build changes. Check the Android import list, guest ABI and web function
+  signatures. Keep deterministic simulation flags. Verify the dedicated server
+  and cross-build gameplay when integrating the renderer.
+- A future startup setting belongs in [port_config.c](../../port/linux/src/port_config.c)
+  with default, environment override and platform documentation. Keep existing
+  quality settings and saved preferences. Generate any menu changes through
+  the existing scripts. Record the selected and effective renderer at startup.
+- If initialization fails, release partial state and recreate the correct
+  window before any allowed fallback. Explicit test runs must fail visibly.
+  If a milestone regresses parity, retain the previous opt-in build and the
+  GL default. Bisect with the same capture. Avoid rewriting unrelated engine
+  code to accommodate a backend.

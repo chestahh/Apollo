@@ -1,0 +1,575 @@
+/*
+D3D8_VK.INL
+
+Consume the state kept by the Xbox device at Clear, Draw and Present.
+Only Vulkan enumerants cross the boundary to the native device.
+*/
+
+static unsigned vulkan_surface(const D3DSurface *surface)
+{
+	unsigned long width, height;
+	BOOL depth;
+
+	if (!surface || !surface->Data) return 0;
+	surface_dimensions(surface, &width, &height, &depth);
+	{
+		float scale[2] = { 1, 1 };
+
+		if ((width == (unsigned long)halo_screen_width() && height == SCREEN_HEIGHT) ||
+			(!depth && width == SECONDARY_TARGET_WIDTH && height == SECONDARY_TARGET_HEIGHT))
+			memcpy(scale, screen_scale, sizeof(scale));
+		else if (!depth && surface_is_shadow_map(surface))
+			scale[0] = scale[1] = (float)shadow_scale_of(surface->Data);
+		if (surface == device.render_target) memcpy(target_scale, scale, sizeof(scale));
+		width = scaled_pixel((float)width, scale[0]);
+		height = scaled_pixel((float)height, scale[1]);
+	}
+	return vulkan_target(surface->Data, width, height, depth != FALSE);
+}
+
+static int vulkan_targets(void)
+{
+	unsigned colour;
+
+	if (!vulkan_ready || !device.viewport.Width || !device.viewport.Height) return FALSE;
+	colour = vulkan_surface(device.render_target);
+	if (!colour) return FALSE;
+	vulkan_bind(colour, vulkan_surface(device.depth_stencil));
+	return TRUE;
+}
+
+static unsigned vulkan_blend(DWORD blend)
+{
+	static const unsigned factors[] = {
+		VK_BLEND_FACTOR_SRC_COLOR, VK_BLEND_FACTOR_ONE_MINUS_SRC_COLOR,
+		VK_BLEND_FACTOR_SRC_ALPHA, VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA,
+		VK_BLEND_FACTOR_DST_ALPHA, VK_BLEND_FACTOR_ONE_MINUS_DST_ALPHA,
+		VK_BLEND_FACTOR_DST_COLOR, VK_BLEND_FACTOR_ONE_MINUS_DST_COLOR, VK_BLEND_FACTOR_SRC_ALPHA_SATURATE
+	};
+
+	if (blend >= D3DBLEND_SRCCOLOR && blend <= D3DBLEND_SRCALPHASAT)
+		return factors[blend - D3DBLEND_SRCCOLOR];
+	if (blend >= D3DBLEND_CONSTANTCOLOR && blend <= D3DBLEND_INVCONSTANTALPHA)
+		return VK_BLEND_FACTOR_CONSTANT_COLOR + blend - D3DBLEND_CONSTANTCOLOR;
+	return blend == D3DBLEND_ONE ? VK_BLEND_FACTOR_ONE : VK_BLEND_FACTOR_ZERO;
+}
+
+static unsigned vulkan_stencil(DWORD op)
+{
+	switch (op)
+	{
+	case D3DSTENCILOP_ZERO: return VK_STENCIL_OP_ZERO;
+	case D3DSTENCILOP_REPLACE: return VK_STENCIL_OP_REPLACE;
+	case D3DSTENCILOP_INCRSAT: return VK_STENCIL_OP_INCREMENT_AND_CLAMP;
+	case D3DSTENCILOP_DECRSAT: return VK_STENCIL_OP_DECREMENT_AND_CLAMP;
+	case D3DSTENCILOP_INVERT: return VK_STENCIL_OP_INVERT;
+	case D3DSTENCILOP_INCR: return VK_STENCIL_OP_INCREMENT_AND_WRAP;
+	case D3DSTENCILOP_DECR: return VK_STENCIL_OP_DECREMENT_AND_WRAP;
+	default: return VK_STENCIL_OP_KEEP;
+	}
+}
+
+static void vulkan_raster(struct vulkan_draw *draw)
+{
+	const DWORD *rs = D3D__RenderState;
+	struct vulkan_pipeline *key = &draw->pipeline;
+	DWORD write = rs[D3DRS_COLORWRITEENABLE];
+	DWORD op = rs[D3DRS_BLENDOP];
+
+	draw->viewport[0] = target_pixel((float)device.viewport.X, 0);
+	draw->viewport[1] = target_pixel((float)device.viewport.Y, 1);
+	draw->viewport[2] = target_pixel((float)(device.viewport.X + device.viewport.Width), 0) - draw->viewport[0];
+	draw->viewport[3] = target_pixel((float)(device.viewport.Y + device.viewport.Height), 1) - draw->viewport[1];
+	draw->near_z = xgpu_reversed_depth ? 1 - device.viewport.MaxZ : device.viewport.MinZ;
+	draw->far_z = xgpu_reversed_depth ? 1 - device.viewport.MinZ : device.viewport.MaxZ;
+	key->depth = device.depth_stencil && rs[D3DRS_ZENABLE];
+	key->write = key->depth && rs[D3DRS_ZWRITEENABLE];
+	key->compare = rs[D3DRS_ZFUNC] & 7;
+	if (xgpu_reversed_depth)
+		key->compare = ((key->compare & 1) << 2) | (key->compare & 2) | (key->compare >> 2);
+	if (rs[D3DRS_SOLIDOFFSETENABLE])
+	{
+		draw->slope = dword_to_float(rs[D3DRS_POLYGONOFFSETZSLOPESCALE]);
+		draw->slope *= target_scale[0] > target_scale[1] ? target_scale[0] : target_scale[1];
+		draw->units = dword_to_float(rs[D3DRS_POLYGONOFFSETZOFFSET]);
+		if (xgpu_reversed_depth)
+		{
+			draw->slope = -draw->slope;
+			draw->units = 0;
+		}
+	}
+	key->stencil = device.depth_stencil && rs[D3DRS_STENCILENABLE];
+	key->test = rs[D3DRS_STENCILFUNC] & 7;
+	key->fail = vulkan_stencil(rs[D3DRS_STENCILFAIL]);
+	key->zfail = vulkan_stencil(rs[D3DRS_STENCILZFAIL]);
+	key->pass = vulkan_stencil(rs[D3DRS_STENCILPASS]);
+	draw->reference = rs[D3DRS_STENCILREF];
+	draw->read_mask = rs[D3DRS_STENCILMASK];
+	draw->write_mask = rs[D3DRS_STENCILWRITEMASK];
+	key->colour = ((write & D3DCOLORWRITEENABLE_RED) ? 1 : 0) | ((write & D3DCOLORWRITEENABLE_GREEN) ? 2 : 0) |
+		((write & D3DCOLORWRITEENABLE_BLUE) ? 4 : 0) | ((write & D3DCOLORWRITEENABLE_ALPHA) ? 8 : 0);
+	key->blend = rs[D3DRS_ALPHABLENDENABLE] != 0;
+	key->source = vulkan_blend(rs[D3DRS_SRCBLEND]);
+	key->destination = vulkan_blend(rs[D3DRS_DESTBLEND]);
+	key->operation = op == D3DBLENDOP_SUBTRACT ? VK_BLEND_OP_SUBTRACT :
+		op == D3DBLENDOP_REVSUBTRACT ? VK_BLEND_OP_REVERSE_SUBTRACT :
+		op == D3DBLENDOP_MIN ? VK_BLEND_OP_MIN : op == D3DBLENDOP_MAX ? VK_BLEND_OP_MAX : VK_BLEND_OP_ADD;
+	color_to_vec4(rs[D3DRS_BLENDCOLOR], draw->blend);
+	if (rs[D3DRS_CULLMODE] != D3DCULL_NONE)
+		key->cull = rs[D3DRS_CULLMODE] == D3DCULL_CW ? VK_CULL_MODE_BACK_BIT : VK_CULL_MODE_FRONT_BIT;
+}
+
+static void vulkan_stage(struct vulkan_draw *draw, struct vulkan_state *state, unsigned i)
+{
+	const DWORD *ts = D3D__TextureState[i];
+	struct vulkan_sampler *sampler = &draw->sampler[i];
+	D3DBaseTexture *texture = device.textures[i];
+	struct xgpu_texture_description description = {0};
+	unsigned j, mode = (state->shader.modes >> (5 * i)) & 31;
+	BOOL rendered;
+
+	state->uv[i][0] = state->uv[i][1] = 1;
+	if (!texture || !texture->Data || !mode || mode == 4 || mode == 5 || mode == 17) return;
+	draw->texture[i] = vulkan_target_find(texture->Data);
+	rendered = draw->texture[i] != 0;
+	if (draw->texture[i])
+		xgpu_texture_describe(texture->Format, texture->Size, &description);
+	else
+	{
+		GLenum target;
+		long picture = drawing_mod_hud ? hud_hires_mod_file((const unsigned long *)texture) : -1;
+		const D3DCOLOR *palette = device.palettes[i] && device.palettes[i]->Data ?
+			(const D3DCOLOR *)PLATFORM_PHYSICAL_TO_VIRTUAL(device.palettes[i]->Data) : NULL;
+
+		draw->texture[i] = xgpu_texture_get((const DWORD *)texture, palette, &target, &description);
+		if (picture >= 0 && draw->texture[i] && target == GL_TEXTURE_2D && description.format != D3DFMT_P8)
+		{
+			GLuint replacement = hud_hires_mod_texture(picture, description.width, description.height, &description.levels);
+
+			if (replacement)
+			{
+				draw->texture[i] = replacement;
+				description.hires = TRUE;
+				description.ce_meter_channels = description.hires_coverage = description.hires_point_threshold = FALSE;
+			}
+		}
+	}
+	if (description.linear && description.width && description.height)
+	{
+		state->uv[i][0] = 1.0f / description.width;
+		state->uv[i][1] = 1.0f / description.height;
+	}
+	for (j = 0; j < 3; j++)
+	{
+		DWORD mode = ts[D3DTSS_ADDRESSU + j];
+
+		sampler->address[j] = mode == D3DTADDRESS_MIRROR ? VK_SAMPLER_ADDRESS_MODE_MIRRORED_REPEAT :
+			mode == D3DTADDRESS_WRAP ? VK_SAMPLER_ADDRESS_MODE_REPEAT :
+			mode == D3DTADDRESS_BORDER ? VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER : VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
+	}
+	sampler->mag = ts[D3DTSS_MAGFILTER] != D3DTEXF_POINT;
+	sampler->min = ts[D3DTSS_MINFILTER] != D3DTEXF_POINT;
+	sampler->mip = description.levels > 1 ? ts[D3DTSS_MIPFILTER] : D3DTEXF_NONE;
+	sampler->bias = dword_to_float(ts[D3DTSS_MIPMAPLODBIAS]);
+	sampler->minimum_lod = ts[D3DTSS_MAXMIPLEVEL];
+	if (ts[D3DTSS_BORDERCOLOR] == 0xffffffff) sampler->border = VK_BORDER_COLOR_FLOAT_OPAQUE_WHITE;
+	if (ts[D3DTSS_BORDERCOLOR] == 0xff000000) sampler->border = VK_BORDER_COLOR_FLOAT_OPAQUE_BLACK;
+	if (description.hires)
+	{
+		sampler->mag = sampler->min = VK_FILTER_LINEAR;
+		sampler->mip = D3DTEXF_LINEAR;
+		sampler->bias = 0;
+		sampler->minimum_lod = 0;
+	}
+	else
+	{
+		/* As in configure_sampler, the display preference can raise
+		the level requested by the game for eligible mipmapped textures. */
+		if (ts[D3DTSS_MINFILTER] == D3DTEXF_ANISOTROPIC)
+			sampler->anisotropy = ts[D3DTSS_MAXANISOTROPY];
+		if (sampler->mip && !rendered && description.format != D3DFMT_P8 &&
+			(ts[D3DTSS_MINFILTER] == D3DTEXF_LINEAR || ts[D3DTSS_MINFILTER] == D3DTEXF_ANISOTROPIC))
+		{
+			DWORD level = anisotropic_filtering();
+
+			if (level > sampler->anisotropy) sampler->anisotropy = level;
+		}
+		if (sampler->anisotropy > vulkan_max_anisotropy()) sampler->anisotropy = vulkan_max_anisotropy();
+	}
+	/* Core Vulkan has only three border colours. For the game's linear
+	2D masks, add the missing colour to a transparent-black sample. */
+	if (!sampler->border && ts[D3DTSS_BORDERCOLOR] && mode == 1 && sampler->min && sampler->mag)
+	{
+		for (j = 0; j < 2; j++)
+			if (sampler->address[j] == VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER)
+			{
+				state->border[i] = ts[D3DTSS_BORDERCOLOR];
+				state->uv[i][2 + j] = 1;
+			}
+	}
+	if (!i)
+	{
+		if (description.ce_meter_channels) state->alpha[3] = 1;
+		if (description.hires_coverage && D3D__RenderState[D3DRS_ALPHABLENDENABLE] &&
+			D3D__RenderState[D3DRS_SRCBLEND] == D3DBLEND_CONSTANTCOLOR &&
+			D3D__RenderState[D3DRS_DESTBLEND] == D3DBLEND_SRCALPHA)
+			state->alpha[3] |= description.hires_point_threshold ? 6 : 2;
+	}
+	state->shader.signs |= (ts[D3DTSS_COLORSIGN] >> 28) << (4 * i);
+	if (ts[D3DTSS_ALPHAKILL] == D3DTALPHAKILL_ENABLE) state->shader.kill |= 1 << i;
+	state->shader.bump[i][0] = dword_to_float(ts[D3DTSS_BUMPENVMAT00]);
+	state->shader.bump[i][1] = dword_to_float(ts[D3DTSS_BUMPENVMAT01]);
+	state->shader.bump[i][2] = dword_to_float(ts[D3DTSS_BUMPENVMAT10]);
+	state->shader.bump[i][3] = dword_to_float(ts[D3DTSS_BUMPENVMAT11]);
+	state->shader.luminance[i][0] = dword_to_float(ts[D3DTSS_BUMPENVLSCALE]);
+	state->shader.luminance[i][1] = dword_to_float(ts[D3DTSS_BUMPENVLOFFSET]);
+}
+
+/* Cache only the translation of the instruction words. A new device
+can reuse a shader ID, so always check the input before using a translation. */
+static unsigned vulkan_instructions(struct draw_state *state, const struct vertex_shader_object *program)
+{
+	static struct
+	{
+		uint32_t input[DRAW_INSTRUCTIONS][4], output[DRAW_INSTRUCTIONS][4];
+		unsigned length, unit_w;
+	} cache[16];
+	unsigned slot = program->id % (sizeof(cache) / sizeof(cache[0]));
+	unsigned bytes = program->instruction_count * sizeof(state->program[0]);
+
+	state->length = program->instruction_count;
+	if (cache[slot].length == state->length && !memcmp(cache[slot].input, program->instructions, bytes))
+		memcpy(state->program, cache[slot].output, bytes);
+	else
+	{
+		memcpy(state->program, program->instructions, bytes);
+		memcpy(cache[slot].input, state->program, bytes);
+		cache[slot].unit_w = nv2a_compile_state(state, state);
+		memcpy(cache[slot].output, state->program, bytes);
+		cache[slot].length = state->length;
+	}
+	return cache[slot].unit_w;
+}
+
+static int vulkan_program(struct vulkan_draw *draw, struct vulkan_state *state)
+{
+	const DWORD *rs = D3D__RenderState;
+	struct vertex_shader_object *program = device.fixed_function ? NULL : current_program();
+	struct draw_state *raw = &state->shader;
+	unsigned i;
+
+	if (!device.fixed_function)
+	{
+		if (!program || !program->instructions || program->instruction_count > DRAW_INSTRUCTIONS) return FALSE;
+		state->formats[2] = vulkan_instructions(raw, program);
+	}
+	raw->reversed = xgpu_reversed_depth;
+	raw->modes = rs[D3DRS_PSTEXTUREMODES];
+	raw->stages = rs[D3DRS_PSCOMBINERCOUNT];
+	if ((raw->stages & 255) > 8) return FALSE;
+	raw->abcd = rs[D3DRS_PSFINALCOMBINERINPUTSABCD];
+	raw->efg = rs[D3DRS_PSFINALCOMBINERINPUTSEFG];
+	raw->mapping = rs[D3DRS_PSDOTMAPPING];
+	raw->compare = rs[D3DRS_PSCOMPAREMODE];
+	raw->inputs = rs[D3DRS_PSINPUTTEXTURE];
+	for (i = 0; i < 8; i++)
+	{
+		raw->combiner[i][0] = rs[D3DRS_PSRGBINPUTS0 + i];
+		raw->combiner[i][1] = rs[D3DRS_PSRGBOUTPUTS0 + i];
+		raw->combiner[i][2] = rs[D3DRS_PSALPHAINPUTS0 + i];
+		raw->combiner[i][3] = rs[D3DRS_PSALPHAOUTPUTS0 + i];
+		color_to_vec4(rs[D3DRS_PSCONSTANT0_0 + i], raw->c0[i]);
+		color_to_vec4(rs[D3DRS_PSCONSTANT1_0 + i], raw->c1[i]);
+	}
+	color_to_vec4(rs[D3DRS_PSFINALCOMBINERCONSTANT0], raw->final[0]);
+	color_to_vec4(rs[D3DRS_PSFINALCOMBINERCONSTANT1], raw->final[1]);
+	memcpy(raw->c, device.constants, sizeof(raw->c));
+	memcpy(state->scale, device.viewport_scale, 16);
+	memcpy(state->offset, device.viewport_offset, 16);
+	/* The viewport uses xyz. Keep the UI shift and the Xbox depth bias
+	in the spare components. Floating point polygon units vary with Z. */
+	state->offset[3] = (float)UI_OFFSET;
+	state->scale[3] = xgpu_reversed_depth && rs[D3DRS_SOLIDOFFSETENABLE] && state->scale[2] != 0 ?
+		-dword_to_float(rs[D3DRS_POLYGONOFFSETZOFFSET]) / state->scale[2] : 0;
+	if (!state->scale[2]) state->scale[2] = 1;
+	state->alpha[0] = rs[D3DRS_ALPHATESTENABLE];
+	state->alpha[1] = rs[D3DRS_ALPHAFUNC] & 7;
+	state->alpha[2] = rs[D3DRS_ALPHAREF] & 255;
+	color_to_vec4(rs[D3DRS_FOGCOLOR], state->fog);
+	for (i = 0; i < 4; i++) vulkan_stage(draw, state, i);
+	return TRUE;
+}
+
+/* Use the device's vertex fetch for the common aligned declarations.
+Keep the expanded path for uncommon formats and generated indices. */
+static unsigned vulkan_format(unsigned type)
+{
+	switch (type)
+	{
+	case D3DVSDT_FLOAT1: return VK_FORMAT_R32_SFLOAT;
+	case D3DVSDT_FLOAT2: return VK_FORMAT_R32G32_SFLOAT;
+	case D3DVSDT_FLOAT3: case D3DVSDT_FLOAT2H: return VK_FORMAT_R32G32B32_SFLOAT;
+	case D3DVSDT_FLOAT4: return VK_FORMAT_R32G32B32A32_SFLOAT;
+	case D3DVSDT_PBYTE2: return VK_FORMAT_R8G8_UNORM;
+	case D3DVSDT_NORMSHORT1: return VK_FORMAT_R16_SNORM;
+	case D3DVSDT_NORMSHORT2: return VK_FORMAT_R16G16_SNORM;
+	case D3DVSDT_NORMSHORT4: return VK_FORMAT_R16G16B16A16_SNORM;
+	case D3DVSDT_NORMPACKED3: case D3DVSDT_PBYTE4: case D3DVSDT_D3DCOLOR:
+		return VK_FORMAT_R8G8B8A8_UNORM;
+	}
+	return 0;
+}
+
+static void vulkan_upload_range(unsigned binding, const void *data, unsigned bytes)
+{
+	unsigned long address = (unsigned long)data;
+	unsigned long generation = memory_watch_protected_generation(address, bytes);
+
+	if (vulkan_stream(binding, data, bytes, generation))
+		stats.streamed_bytes += bytes;
+	else
+	{
+		/* Wait until a large range repeats before protecting its pages.
+		Constant registers and frequently rewritten streams stay writable. */
+		if (!generation && bytes >= 4096 && platform_is_contiguous((void *)data))
+			memory_watch_protect(address, bytes);
+		stats.mirrored_bytes += bytes;
+	}
+}
+
+static void vulkan_constants(struct vulkan_layout *layout)
+{
+	unsigned i, constants = DRAW_ATTRIBUTES;
+
+	/* A zero stride supplies the current register value for every vertex. */
+	for (i = 0; i < DRAW_ATTRIBUTES; i++)
+		if (!layout->attribute[i].format)
+		{
+			if (constants == DRAW_ATTRIBUTES) constants = layout->count++;
+			layout->attribute[i].binding = constants;
+			layout->attribute[i].format = VK_FORMAT_R32G32B32A32_SFLOAT;
+			layout->attribute[i].offset = i * 16;
+		}
+	if (constants != DRAW_ATTRIBUTES)
+		vulkan_upload_range(constants, device.attributes, sizeof(device.attributes));
+}
+
+/* As in D3DDevice_End, pack only the registers written since Begin. */
+static unsigned vulkan_immediate(struct vulkan_layout *layout, unsigned size, unsigned elements, uint16_t **indices)
+{
+	unsigned registers[DRAW_ATTRIBUTES], count = 0, i, j;
+	float *packed;
+
+	layout->count = 1;
+	for (i = 0; i < DRAW_ATTRIBUTES; i++)
+		if ((device.immediate_written & (1u << i)) || !i)
+		{
+			layout->attribute[i].format = VK_FORMAT_R32G32B32A32_SFLOAT;
+			layout->attribute[i].offset = count * 16;
+			registers[count++] = i;
+		}
+	layout->stride[0] = count * 16;
+	vulkan_constants(layout);
+	packed = vulkan_vertices(size, layout->stride[0], elements, indices);
+	for (i = 0; i < size; i++)
+	{
+		for (j = 0; j < count; j++)
+		{
+			unsigned reg = registers[j];
+			const float *value = device.immediate_written & (1u << reg) ?
+				device.immediate_vertices + (i * DRAW_ATTRIBUTES + reg) * 4 : device.attributes[reg];
+
+			/* Never read positions back from write-combined upload memory. */
+			if (!reg && device.fixed_function)
+			{
+				float position[4];
+
+				memcpy(position, value, sizeof(position));
+				fixed_function_transform(position);
+				memcpy(packed, position, sizeof(position));
+			}
+			else memcpy(packed + j * 4, value, 16);
+		}
+		packed += count * 4;
+	}
+	return size * layout->stride[0];
+}
+
+static BOOL vulkan_streams(struct vulkan_draw *draw, struct vulkan_state *state, unsigned first,
+	unsigned size, const WORD *source, unsigned elements, unsigned low)
+{
+	struct vulkan_layout layout = {0};
+	unsigned binding[16] = {0}, width[16] = {0};
+	unsigned i, packed = 0, colours = 0;
+
+	for (i = 0; i < device.vertex_shader->element_count; i++)
+	{
+		const struct vertex_element *e = &device.vertex_shader->elements[i];
+		unsigned stream = e->stream, stride = device.streams[stream].stride;
+		unsigned format;
+
+		if (!device.streams[stream].data || e->type == D3DVSDT_NONE) continue;
+		format = vulkan_format(e->type);
+		if (!vulkan_vertex_format(format) || (e->offset & (e->bytes == 2 ? 1 : 3)) ||
+			(stride & 3) || stride > 2048 ||
+			e->offset > 2047 || layout.attribute[e->reg].format) return FALSE;
+		if (!binding[stream])
+		{
+			layout.stride[layout.count] = stride;
+			binding[stream] = ++layout.count;
+		}
+		layout.attribute[e->reg].binding = binding[stream] - 1;
+		layout.attribute[e->reg].format = format;
+		layout.attribute[e->reg].offset = e->offset;
+		if (width[stream] < e->offset + e->bytes) width[stream] = e->offset + e->bytes;
+		if (e->type == D3DVSDT_NORMPACKED3) packed |= 1u << e->reg;
+		if (e->type == D3DVSDT_D3DCOLOR) colours |= 1u << e->reg;
+	}
+	vulkan_constants(&layout);
+	for (i = 0; i < 16; i++)
+		if (binding[i])
+		{
+			const unsigned char *base = PLATFORM_PHYSICAL_TO_VIRTUAL(device.streams[i].data);
+			unsigned stride = device.streams[i].stride;
+
+			vulkan_upload_range(binding[i] - 1, base + first * stride, (size - 1) * stride + width[i]);
+		}
+	if (source) vulkan_upload_range(DRAW_ATTRIBUTES, source, elements * sizeof(*source));
+	vulkan_range(size, elements, -(int)low);
+	state->formats[0] = packed;
+	state->formats[1] = colours;
+	draw->pipeline.layout = layout;
+	return TRUE;
+}
+
+static void vulkan_draw_vertices(D3DPRIMITIVETYPE type, unsigned first, unsigned count, const WORD *source, BOOL immediate)
+{
+	static const unsigned topology[] = {
+		0, VK_PRIMITIVE_TOPOLOGY_POINT_LIST, VK_PRIMITIVE_TOPOLOGY_LINE_LIST,
+		VK_PRIMITIVE_TOPOLOGY_LINE_STRIP, VK_PRIMITIVE_TOPOLOGY_LINE_STRIP,
+		VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST, VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP,
+		VK_PRIMITIVE_TOPOLOGY_TRIANGLE_FAN, VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST,
+		VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP, VK_PRIMITIVE_TOPOLOGY_TRIANGLE_FAN
+	};
+	static const unsigned quad[] = { 0, 1, 2, 0, 2, 3 };
+	struct vulkan_draw draw = {0};
+	struct vulkan_state state = {0};
+	struct draw_vertex *vertices;
+	uint16_t *indices;
+	unsigned long low = 0, high;
+	unsigned size = count, elements = source ? count : 0, i, j;
+
+	if (!count || count > 0x100000 || type < D3DPT_POINTLIST || type >= D3DPT_MAX || !vulkan_targets()) return;
+	if (!immediate && !device.vertex_shader) return;
+	if (!vulkan_program(&draw, &state)) return;
+	draw.pipeline.topology = topology[type];
+	if (source)
+	{
+		unsigned long generation = memory_watch_protected_generation((unsigned long)source, count * sizeof(*source));
+
+		index_extent(source, count, generation, generation != 0, &low, &high);
+		size = high - low + 1;
+		if (first > 0xffffffffu - low) return;
+		first += low;
+	}
+	if (type == D3DPT_QUADLIST) elements = count / 4 * 6;
+	if (type == D3DPT_LINELOOP) elements = count + 1;
+	if (elements && size > 65536) return;
+	if (!immediate)
+	{
+		for (j = 0; j < device.vertex_shader->element_count; j++)
+		{
+			const struct vertex_element *e = &device.vertex_shader->elements[j];
+			unsigned long long end;
+
+			if (e->reg >= DRAW_ATTRIBUTES || e->stream >= 16) return;
+			if (!device.streams[e->stream].data || e->type == D3DVSDT_NONE) continue;
+			end = (unsigned long long)device.streams[e->stream].data + e->offset + e->bytes +
+				((unsigned long long)first + size - 1) * device.streams[e->stream].stride;
+			if (end > PLATFORM_CONTIGUOUS_SIZE) return;
+		}
+	}
+	if (immediate)
+		stats.streamed_bytes += vulkan_immediate(&draw.pipeline.layout, size, elements, &indices);
+	else if (type == D3DPT_QUADLIST || type == D3DPT_LINELOOP ||
+		!vulkan_streams(&draw, &state, first, size, source, elements, low))
+	{
+		vertices = vulkan_vertices(size, sizeof(*vertices), elements, &indices);
+		stats.streamed_bytes += size * sizeof(*vertices);
+		for (i = 0; i < size; i++)
+		{
+			struct draw_vertex *v = &vertices[i];
+
+			memcpy(v->value, device.attributes, sizeof(v->value));
+			for (j = 0; j < device.vertex_shader->element_count; j++)
+			{
+				const struct vertex_element *e = &device.vertex_shader->elements[j];
+				const unsigned char *base;
+
+				if (!device.streams[e->stream].data || e->type == D3DVSDT_NONE) continue;
+				base = PLATFORM_PHYSICAL_TO_VIRTUAL(device.streams[e->stream].data);
+				if (!nv2a_attribute(e->type, base + (i + first) * device.streams[e->stream].stride + e->offset,
+					v->value[e->reg])) return;
+			}
+		}
+	}
+	else indices = NULL;
+	if (indices)
+	{
+		for (i = 0; i < elements; i++)
+		{
+			unsigned index = type == D3DPT_QUADLIST ? (i / 6) * 4 + quad[i % 6] : i == count ? 0 : i;
+
+			indices[i] = source ? source[index] - low : index;
+		}
+		stats.streamed_bytes += elements * sizeof(*indices);
+	}
+	vulkan_raster(&draw);
+	vulkan_submit(&draw, &state);
+	if (immediate) stats.immediate_draws++;
+	else stats.draws++;
+}
+
+static void vulkan_clear_rect(DWORD flags, float *rgba, float z, DWORD stencil, int x, int y, int w, int h)
+{
+	unsigned channels = (flags & D3DCLEAR_TARGET) >> 4;
+	unsigned mask = (flags & (D3DCLEAR_ZBUFFER | D3DCLEAR_STENCIL)) << 1;
+
+	int right = target_pixel((float)(x + w), 0);
+	int bottom = target_pixel((float)(y + h), 1);
+
+	x = target_pixel((float)x, 0);
+	y = target_pixel((float)y, 1);
+	w = right - x;
+	h = bottom - y;
+	if (w <= 0 || h <= 0) return;
+	vulkan_clear(mask | (channels == 15), rgba, xgpu_reversed_depth ? 1 - z : z, stencil, x, y, w, h);
+	if (channels && channels != 15)
+	{
+		struct vulkan_draw draw = {0};
+		struct vulkan_state state = {0};
+		struct draw_vertex *vertices;
+		uint16_t *indices;
+		int i;
+
+		draw.viewport[0] = x;
+		draw.viewport[1] = y;
+		draw.viewport[2] = w;
+		draw.viewport[3] = h;
+		draw.far_z = 1;
+		draw.pipeline.topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
+		draw.pipeline.colour = channels;
+		state.shader.abcd = 4 << 8;
+		state.shader.efg = 0x14 << 8;
+		vertices = vulkan_vertices(3, sizeof(*vertices), 0, &indices);
+		memset(vertices, 0, 3 * sizeof(*vertices));
+		for (i = 0; i < 3; i++)
+		{
+			vertices[i].value[0][0] = i == 1 ? 3 : -1;
+			vertices[i].value[0][1] = i == 2 ? 3 : -1;
+			vertices[i].value[0][3] = 1;
+			memcpy(vertices[i].value[3], rgba, 16);
+		}
+		vulkan_submit(&draw, &state);
+	}
+}

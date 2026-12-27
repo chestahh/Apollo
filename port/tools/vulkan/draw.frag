@@ -1,0 +1,329 @@
+#version 450
+#define VARYING in
+#include "draw.glsl"
+
+#ifndef HALO_VULKAN
+layout(constant_id=0) const bool reverse_dot_order = false;
+#else
+const bool reverse_dot_order = false;
+#endif
+
+#ifdef HALO_VULKAN
+/* The live pipeline knows the NV2A program. Keep changing colours,
+matrices and texture sizes in the uniform block. IDs follow draw_state
+from modes through the last combiner, in order. */
+layout(constant_id=0) const uint features = 0;
+layout(constant_id=1) const uint modes = 0;
+WORDS(operation, 2)
+WORDS(mapping_flags, 6)
+WORDS(stage0, 10)
+WORDS(stage1, 14)
+WORDS(stage2, 18)
+WORDS(stage3, 22)
+WORDS(stage4, 26)
+WORDS(stage5, 30)
+WORDS(stage6, 34)
+WORDS(stage7, 38)
+#undef WORDS
+
+layout(binding=0) uniform sampler2D images[4];
+layout(binding=1) uniform sampler3D volumes[4];
+layout(binding=2) uniform samplerCube cubes[4];
+#else
+#define operation pixel
+#define mapping_flags flags
+#define modes control.w
+layout(binding=0) uniform sampler2D surface;
+layout(binding=1) uniform sampler3D volume;
+layout(binding=2) uniform samplerCube environment;
+#endif
+layout(location=0) out vec4 colour;
+
+/* Register numbers are the PS input bytes' low nibbles. */
+vec4 reg[16];
+vec4 dots;
+
+vec4 signed_bytes(vec4 x)
+{
+	vec4 bytes = floor(x * 255 + 0.5);
+	return mix(bytes, bytes - 256, greaterThanEqual(bytes, vec4(128))) / 127;
+}
+
+vec4 stage_input(int i)
+{
+	uint source = i == 3 ? (operation.w >> 20) & 3 : i == 2 ? (operation.w >> 16) & 1 : 0;
+	return reg[8 + source];
+}
+
+float stage_dot(int i)
+{
+	vec4 v = stage_input(i);
+	uint mapping = (mapping_flags.x >> (4 * (i - 1))) & 7;
+	if (mapping == 1) v = (v * 255 - 128) / 127;
+	else if (mapping == 3) v = signed_bytes(v);
+	else if (mapping != 0) v = v * 2 - 1;
+	/* (llvmpipe's GL reduction starts at Z. A one-ulp difference can
+	   move a nearest sample to the adjacent texel.) */
+	if (reverse_dot_order)
+	{
+		precise vec3 p = texcoord[i].xyz * v.xyz;
+		precise float value = p.x + (p.y + p.z);
+		return value;
+	}
+	return dot(texcoord[i].xyz, v.xyz);
+}
+
+/* Linear 2D textures use texel coordinates. Scale the final sample
+position, after projection, a bump offset or a dependent lookup. */
+vec2 sample_position(int i, vec2 position)
+{
+#ifdef HALO_VULKAN
+	return position * uv_scale[i].xy;
+#else
+	return position;
+#endif
+}
+
+vec4 texture_stage(int i, uint mode)
+{
+#ifdef HALO_VULKAN
+#define surface images[i]
+#define volume volumes[i]
+#define environment cubes[i]
+#define textureLod(s,coord,lod) texture(s,coord)
+#endif
+	vec4 uv = texcoord[i];
+	float w = uv.w;
+#ifdef HALO_VULKAN
+	if ((features & (256u << i)) != 0) w = 1;
+#endif
+	vec3 p = uv.xyz / (w != 0 ? w : 1);
+	if (mode == 1)
+	{
+		p.xy = sample_position(i, p.xy);
+		vec4 value = textureLod(surface, p.xy, 0);
+#ifdef HALO_VULKAN
+		if ((features & (16u << i)) != 0)
+		{
+			vec2 edge = min(p.xy, 1 - p.xy) * vec2(textureSize(surface, 0));
+			vec2 outside = clamp(0.5 - edge, 0, 1) * uv_scale[i].zw;
+			float weight = outside.x + (1 - outside.x) * outside.y;
+			value += weight * unpackUnorm4x8(border_colour[i]).bgra;
+		}
+		if (i == 0 && (features & 1) != 0) value = value.aaar;
+		if (i == 0 && (features & 4) != 0)
+		{
+			ivec2 size = textureSize(images[0], 0);
+			ivec2 pixel = clamp(ivec2(floor(p.xy * vec2(size))), ivec2(0), size - 1);
+			float threshold = texelFetch(images[0], pixel, 0).r;
+			if (threshold > 0) value.rb = vec2(threshold);
+		}
+#endif
+		return value;
+	}
+	if (mode == 2) return textureLod(volume, p, 0);
+	if (mode == 3) return textureLod(environment, uv.xyz, 0);
+	if (mode == 4) return clamp(uv, 0, 1);
+	if (mode == 5)
+	{
+		for (int j = 0; j < 4; j++)
+			if ((uv[j] >= 0) == ((mapping_flags.y & (1 << (4*i+j))) != 0)) discard;
+	}
+	if (mode == 6 || mode == 7)
+	{
+		vec4 previous = reg[7 + i];
+		vec2 offset = mat2(bump[i].xy, bump[i].zw) * signed_bytes(previous).xy;
+		vec4 value = textureLod(surface, sample_position(i, uv.xy + offset), 0);
+		if (mode == 7)
+			value.rgb *= clamp(luminance[i].x * previous.b + luminance[i].y, 0, 1);
+		return value;
+	}
+	if (mode == 15 || mode == 16)
+	{
+		vec4 source = stage_input(i);
+		return textureLod(surface, sample_position(i, mode == 15 ? source.ar : source.gb), 0);
+	}
+	if (mode >= 9 && i > 0)
+	{
+		dots[i] = stage_dot(i);
+		if (mode == 9) return textureLod(surface, sample_position(i, vec2(dots[i-1], dots[i])), 0);
+#if !defined(HALO_VULKAN) || defined(REPLACE_DEPTH)
+		if (mode == 10)
+		{
+			float z = dots[i] > 0 ? clamp(dots[i-1] / dots[i] / 16777215, 0, 1) : 1;
+			gl_FragDepth = control.z != 0 ? 1 - z : z;
+		}
+#endif
+		if (mode == 11) dots.w = stage_dot(3);
+		if (mode == 11 || mode == 14) return textureLod(environment, dots.yzw, 0);
+		if (mode == 13) return textureLod(volume, dots.yzw, 0);
+		if (mode == 12 || mode == 18)
+		{
+			vec3 n = dots.yzw;
+			vec3 e = mode == 12 ? vec3(texcoord[1].w, texcoord[2].w, texcoord[3].w) : c0[0].xyz;
+			return textureLod(environment, 2*n*dot(n,e)/max(dot(n,n),1e-20) - e, 0);
+		}
+	}
+	return vec4(0);
+}
+
+vec3 channel(uint field, bool alpha)
+{
+	vec4 v = reg[field & 15];
+	if ((field & 16) != 0) return v.aaa;
+	return alpha ? v.bbb : v.rgb;
+}
+
+vec3 operand(uint field, bool alpha)
+{
+	vec3 v = channel(field, alpha);
+	vec3 positive = max(v, 0);
+	switch ((field >> 5) & 7)
+	{
+	case 0: return positive;
+	case 1: return 1 - clamp(v, 0, 1);
+	case 2: return positive * 2 - 1;
+	case 3: return 1 - positive * 2;
+	case 4: return positive - 0.5;
+	case 5: return 0.5 - positive;
+	case 6: return v;
+	}
+	return -v;
+}
+
+mat3 combine(uint inputs, uint outputs, bool alpha)
+{
+	vec3 a = operand(inputs >> 24, alpha);
+	vec3 b = operand(inputs >> 16, alpha);
+	vec3 c = operand(inputs >> 8, alpha);
+	vec3 d = operand(inputs, alpha);
+	uint bits = outputs >> 12;
+	vec3 ab = !alpha && (bits & 2) != 0 ? vec3(dot(a,b)) : a*b;
+	vec3 cd = !alpha && (bits & 1) != 0 ? vec3(dot(c,d)) : c*d;
+	bool mux = (operation.x & 256) != 0 ? reg[12].a >= 0.5 : (int(reg[12].a * 255 + 0.5) & 1) != 0;
+	mat3 result = mat3(ab, cd, (bits & 4) != 0 ? (mux ? cd : ab) : ab + cd);
+	for (int i = 0; i < 3; i++)
+	{
+		switch (bits & 56)
+		{
+		case 8: result[i] -= 0.5; break;
+		case 16: result[i] *= 2; break;
+		case 24: result[i] = result[i] * 2 - 1; break;
+		case 32: result[i] *= 4; break;
+		case 48: result[i] *= 0.5; break;
+		}
+		result[i] = clamp(result[i], -1, 1);
+	}
+	return result;
+}
+
+void write_registers(mat3 values, uint outputs, bool alpha)
+{
+	for (int i = 0; i < 3; i++)
+	{
+		uint index = (outputs >> (i == 0 ? 4 : i == 1 ? 0 : 8)) & 15;
+		if (index == 0) continue;
+		if (!alpha) reg[index].rgb = values[i];
+		if (alpha || (i < 2 && (outputs & (0x80000 >> i)) != 0))
+			reg[index].a = values[i].b;
+	}
+}
+
+vec3 final_input(uint field)
+{
+	vec3 v = clamp(channel(field, false), 0, 1);
+	return (field & 32) != 0 ? 1 - v : v;
+}
+
+void sample_stage(int i)
+{
+	uint mode = (modes >> (5 * i)) & 31;
+	if (mode == 0) return;
+	vec4 value = texture_stage(i, mode);
+	uvec4 bits = (uvec4(mapping_flags.z) >> (4 * i)) & uvec4(2,4,8,1);
+	reg[8+i] = mix(value, signed_bytes(value), notEqual(bits, uvec4(0)));
+	if ((mapping_flags.w & (1 << i)) != 0 && reg[8+i].a == 0) discard;
+}
+
+void run_combiner(uint i, uvec4 stage)
+{
+	reg[1] = c0[(operation.x & 0x1000) != 0 ? i : 0];
+	reg[2] = c1[(operation.x & 0x10000) != 0 ? i : 0];
+	mat3 rgb = combine(stage.x, stage.y, false);
+	mat3 alpha = combine(stage.z, stage.w, true);
+	write_registers(rgb, stage.y, false);
+	write_registers(alpha, stage.w, true);
+}
+
+void shade()
+{
+#if !defined(HALO_VULKAN) || defined(REPLACE_DEPTH)
+	gl_FragDepth = gl_FragCoord.z;
+#endif
+#ifndef HALO_VULKAN
+	if (control.y != 0)
+	{
+		int stripe = int(gl_FragCoord.x) / 32;
+		vec4 value = stripe == 0 ? diffuse : stripe == 1 ? specular :
+			stripe == 6 ? clip_position : stripe == 7 ? fog : texcoord[stripe-2];
+		colour = value * 0.25 + 0.5;
+		return;
+	}
+#endif
+	for (int i = 0; i < 16; i++) reg[i] = vec4(0);
+	dots = vec4(0);
+	reg[3].a = 1;
+#ifdef HALO_VULKAN
+	reg[3] = vec4(fog_colour.rgb, clamp(fog.x, 0, 1));
+#endif
+	reg[4] = diffuse;
+	reg[5] = specular;
+	sample_stage(0);
+	sample_stage(1);
+	sample_stage(2);
+	sample_stage(3);
+	reg[12].a = reg[8].a;
+#ifdef HALO_VULKAN
+	uint count = operation.x & 255;
+	if (count > 0) run_combiner(0, stage0);
+	if (count > 1) run_combiner(1, stage1);
+	if (count > 2) run_combiner(2, stage2);
+	if (count > 3) run_combiner(3, stage3);
+	if (count > 4) run_combiner(4, stage4);
+	if (count > 5) run_combiner(5, stage5);
+	if (count > 6) run_combiner(6, stage6);
+	if (count > 7) run_combiner(7, stage7);
+#else
+	for (uint i = 0; i < (operation.x & 255); i++)
+		run_combiner(i, combiner[i]);
+#endif
+	uint abcd = operation.y, efg = operation.z;
+	if ((abcd | efg) == 0)
+	{
+		colour = reg[12];
+		return;
+	}
+	reg[1] = final_colour[0];
+	reg[2] = final_colour[1];
+	reg[15].rgb = final_input(efg >> 24) * final_input(efg >> 16);
+	reg[14].rgb = final_input(5 | ((efg >> 1) & 32)) + final_input(12 | (efg & 32));
+	if ((efg & 128) != 0) reg[14] = clamp(reg[14], 0, 1);
+	vec3 a = final_input(abcd >> 24);
+	colour.rgb = a * final_input(abcd >> 16) + (1-a) * final_input(abcd >> 8) + final_input(abcd);
+	colour.a = final_input(efg >> 8).b;
+}
+
+void main()
+{
+	shade();
+#ifdef HALO_VULKAN
+	if ((features & 2) != 0) colour.a = mix(1, colour.a, reg[8].g);
+	colour = clamp(colour, 0, 1);
+	if ((features & 8) != 0)
+	{
+		uint a = uint(colour.a * 255 + 0.5);
+		uint bit = a < alpha_test.z ? 1 : a == alpha_test.z ? 2 : 4;
+		if ((alpha_test.y & bit) == 0) discard;
+	}
+#endif
+}

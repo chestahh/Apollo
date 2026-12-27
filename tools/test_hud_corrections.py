@@ -94,7 +94,7 @@ static unsigned char *png_decode(const unsigned char *png, unsigned long size,
     return size ? malloc(32) : NULL;
 }
 #define platform_log(...)
-static int xgpu_gl_ready(void) { return 1; }
+static int xgpu_texture_ready(void) { return 1; }
 static GLuint xgpu_texture_name_new(void) { return name; }
 #define glBindTexture(target, texture) (bound = (texture))
 #define glPixelStorei(...)

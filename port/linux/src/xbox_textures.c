@@ -17,6 +17,9 @@ memory_watch.c detects that by write-protecting the pages.
 */
 
 #include "xgpu.h"
+#ifdef HALO_VULKAN
+#include "texture_upload.h"
+#endif
 #include "hud_hires.h"
 #include "menu_files.h"
 #include "text_hires.h"
@@ -857,7 +860,7 @@ static GLenum compressed_format(unsigned char kind)
 /* debug.texture_dump_directory writes level 0 of every upload as a TGA, read back from GL */
 static void texture_dump(GLenum target, const struct xgpu_texture_description *description, GLenum format)
 {
-#ifdef HALO_GLES
+#if defined(HALO_GLES) || defined(HALO_VULKAN)
 	/* ES cannot read textures back */
 	(void)target;
 	(void)description;
@@ -1202,7 +1205,9 @@ static void upload(GLuint texture, GLenum target, struct xgpu_texture_descriptio
 	texture swizzle: the converted texels' channels are put in order before
 	they are uploaded instead, below; there it is only mods' textures, as
 	Custom Edition maps do not run there) */
-#ifndef HALO_WEB
+#ifdef HALO_VULKAN
+	vulkan_texture_channels(texture, custom_edition_channel_sources[channel_order]);
+#elif !defined(HALO_WEB)
 	{
 		GLint channels[4] = { GL_RED, GL_GREEN, GL_BLUE, GL_ALPHA };
 
@@ -1424,9 +1429,9 @@ BOOL xgpu_mcc_texture_upload(GLuint texture, GLenum target, struct xgpu_texture_
 	}
 	glBindTexture(target, texture);
 	xgpu_gl_state_invalidate();
-	/* The bridge owns a fresh texture for this whole mip chain. Allocate it
-	   once so the driver needn't redefine storage as each level arrives. */
-#ifndef HALO_GLES
+	/* Desktop GL allocates the mip chain here. Vulkan allocates all
+	levels on the first upload, using the converted pixels' BGRA format. */
+#if !defined(HALO_GLES) && !defined(HALO_VULKAN)
 	if (target == GL_TEXTURE_2D && !description->compressed &&
 		description->levels <= 1 + floor_log2(description->width > description->height ?
 			description->width : description->height))
@@ -1437,7 +1442,7 @@ BOOL xgpu_mcc_texture_upload(GLuint texture, GLenum target, struct xgpu_texture_
 	}
 #endif
 	/* WebGL has no texture swizzle; converted channels are ordered below. */
-#ifndef HALO_WEB
+#if !defined(HALO_WEB) && !defined(HALO_VULKAN)
 	{
 		GLint channels[4] = { GL_RED, GL_GREEN, GL_BLUE, GL_ALPHA };
 

@@ -2,6 +2,9 @@
  * glGenTextures calls can synchronize the Windows driver on first-use draws.
  * Once a name is handed out, its texture cache owns it and its deletion. */
 #include "xgpu.h"
+#ifdef HALO_VULKAN
+#include "texture_upload.h"
+#endif
 #include <string.h>
 
 #ifndef HALO_GLES

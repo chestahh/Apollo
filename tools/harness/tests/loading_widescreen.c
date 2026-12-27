@@ -141,7 +141,8 @@ int main(void) {
         loading_widescreen_end();assert(!loading_widescreen_active());
         front_buffer_take();assert(copy_right-copy_left==1280);
     }
-    i=copies;device.front_buffer_asked=0;front_buffer_take();assert(copies==(int)i);
+    i=copies;device.gl_ready=0;front_buffer_take();assert(copies==(int)i);
+    device.gl_ready=1;device.front_buffer_asked=0;front_buffer_take();assert(copies==(int)i);
     loading_widescreen_end();assert(!loading_widescreen_active());
     puts("stock effect/audio commands preserved; full-width feedback and session reset passed");return 0;
 }
