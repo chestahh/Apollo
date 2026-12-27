@@ -24,6 +24,7 @@ Desktop Vulkan 1.3. Keep native driver structures out of the game's
 #define GEOMETRY_PROBES 8
 #define GEOMETRY_BYTES (4 * 1024 * 1024)
 #define MAX_IMAGES 16384
+#define VISIBILITY_QUERIES 4096
 #define DECODED_TEXTURE_BYTES (32 * 1024 * 1024)
 #define SET_COUNT 2048
 #define STREAM_SIZE (8 * 1024 * 1024)
@@ -32,6 +33,13 @@ Desktop Vulkan 1.3. Keep native driver structures out of the game's
 #define BOTH (VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT)
 
 /* ---------- structures */
+
+struct mip_chain
+{
+	unsigned texture, rendered;
+	uint64_t written[16];
+	struct mip_chain *next;
+};
 
 struct image
 {
@@ -42,7 +50,10 @@ struct image
 	VkImageSubresourceRange range;
 	VkComponentMapping channels;
 	VkExtent3D size;
-	unsigned kind, address, decoded_bytes;
+	unsigned kind, address, decoded_bytes, feedback;
+	unsigned shadow_scale, shadow_slot, next_target;
+	uint64_t written;
+	struct mip_chain *mips;
 	struct image *next;
 };
 
@@ -104,6 +115,8 @@ struct raster_state
 
 struct recorded_draw
 {
+	VkQueryPool queries;
+	unsigned query;
 	struct raster_state state;
 	VkDescriptorSet set;
 	VkPipeline pipeline;
@@ -111,6 +124,23 @@ struct recorded_draw
 	VkDeviceSize offsets[DRAW_ATTRIBUTES], index_offset;
 	unsigned bindings, uniform, vertices, elements;
 	int base, first;
+};
+
+/* A flare draws one rectangle. The transparent pixel counter can
+span several draws and rendering passes. Sum their queries in order. */
+struct visibility_test
+{
+	uint64_t number;
+	unsigned slot, end;
+	float area;
+};
+
+struct visibility_batch
+{
+	VkQueryPool pool;
+	VkFence done;
+	struct visibility_test tests[VISIBILITY_QUERIES];
+	unsigned count, queries;
 };
 
 /* Keep handles and values only. The slot owns the buffers and retired
@@ -180,6 +210,7 @@ static VkPhysicalDeviceMemoryProperties memory_types;
 static VkQueue queue;
 static uint32_t family, alignment;
 static unsigned max_2d, max_3d;
+static float max_lod_bias;
 static unsigned char vertex_formats[VK_FORMAT_R32G32B32A32_SFLOAT + 1];
 static VkSurfaceKHR surface;
 static VkSwapchainKHR chain;
@@ -210,8 +241,9 @@ static VkCommandBuffer commands;
 static struct image *images[MAX_IMAGES], *colour, *depth;
 static unsigned decoded_bytes;
 static unsigned next_image, white[3], back;
-static unsigned *targets;
-static unsigned target_count;
+static unsigned targets[1024];
+static uint64_t target_write;
+static unsigned shadow_scratch[4];
 static const char *capture_path;
 static int rendering;
 /* The extra slot holds the indices, if any. */
@@ -219,6 +251,9 @@ static VkBuffer geometry[DRAW_ATTRIBUTES + 1];
 static VkDeviceSize geometry_offset[DRAW_ATTRIBUTES + 1];
 static int base_vertex;
 static unsigned vertex_count, index_count;
+static struct visibility_batch visibility[3];
+static unsigned oldest_batch, pending_batches;
+static struct visibility_batch *active_test;
 
 #define VULKAN_FUNCTIONS(X) \
 	X(vkAcquireNextImageKHR) \
@@ -228,6 +263,7 @@ static unsigned vertex_count, index_count;
 	X(vkBeginCommandBuffer) \
 	X(vkBindBufferMemory) \
 	X(vkBindImageMemory) \
+	X(vkCmdBeginQuery) \
 	X(vkCmdBeginRendering) \
 	X(vkCmdBindDescriptorSets) \
 	X(vkCmdBindIndexBuffer) \
@@ -240,8 +276,10 @@ static unsigned vertex_count, index_count;
 	X(vkCmdCopyImageToBuffer) \
 	X(vkCmdDraw) \
 	X(vkCmdDrawIndexed) \
+	X(vkCmdEndQuery) \
 	X(vkCmdEndRendering) \
 	X(vkCmdPipelineBarrier) \
+	X(vkCmdResetQueryPool) \
 	X(vkCmdSetBlendConstants) \
 	X(vkCmdSetDepthBias) \
 	X(vkCmdSetScissor) \
@@ -255,6 +293,7 @@ static unsigned vertex_count, index_count;
 	X(vkCreateDescriptorSetLayout) \
 	X(vkCreateDevice) \
 	X(vkCreateFence) \
+	X(vkCreateQueryPool) \
 	X(vkCreateGraphicsPipelines) \
 	X(vkCreateImage) \
 	X(vkCreateImageView) \
@@ -269,6 +308,7 @@ static unsigned vertex_count, index_count;
 	X(vkDestroyDescriptorSetLayout) \
 	X(vkDestroyDevice) \
 	X(vkDestroyFence) \
+	X(vkDestroyQueryPool) \
 	X(vkDestroyImage) \
 	X(vkDestroyImageView) \
 	X(vkDestroyInstance) \
@@ -297,6 +337,8 @@ static unsigned vertex_count, index_count;
 	X(vkGetSwapchainImagesKHR) \
 	X(vkMapMemory) \
 	X(vkQueuePresentKHR) \
+	X(vkGetFenceStatus) \
+	X(vkGetQueryPoolResults) \
 	X(vkQueueSubmit) \
 	X(vkResetCommandPool) \
 	X(vkResetDescriptorPool) \
@@ -337,6 +379,13 @@ static VkDeviceMemory allocate(VkMemoryRequirements *needs, VkMemoryPropertyFlag
 
 static void destroy_image(struct image *image)
 {
+	while (image->mips)
+	{
+		struct mip_chain *chain = image->mips;
+
+		image->mips = chain->next;
+		SDL_free(chain);
+	}
 	decoded_bytes -= image->decoded_bytes;
 	vkDestroyImageView(device, image->view, NULL);
 	vkDestroyImage(device, image->image, NULL);
@@ -618,8 +667,11 @@ unsigned vulkan_texture(void)
 void vulkan_delete(unsigned id)
 {
 	struct image *image = images[id];
+	struct mip_chain *chain;
 
 	if (!image) return;
+	if (image->feedback) vulkan_delete(image->feedback);
+	for (chain = image->mips; chain; chain = chain->next) vulkan_delete(chain->texture);
 	if (colour == image || depth == image)
 	{
 		end_rendering();
@@ -652,48 +704,92 @@ void vulkan_texture_channels(unsigned id, const unsigned char *channels)
 	images[id]->channels = mapping;
 }
 
-unsigned vulkan_target_find(unsigned address)
+/* A batch of Classic shadows shares one Xbox address. Each scale
+and slot keeps its own pixels for the later receiver draws. */
+static unsigned *target_link(unsigned address, unsigned scale, unsigned slot)
 {
-	unsigned i;
+	unsigned hash = address ^ (address >> 10) ^ (address >> 20) ^ (scale * 31) ^ slot;
+	unsigned *link = &targets[hash % SDL_arraysize(targets)];
 
-	if (address)
-		for (i = 0; i < target_count; i++)
-			if (images[targets[i]]->address == address) return targets[i];
-	return 0;
+	while (*link)
+	{
+		struct image *image = images[*link];
+
+		if (image->address == address && image->shadow_scale == scale && image->shadow_slot == slot) break;
+		link = &image->next_target;
+	}
+	return link;
+}
+
+unsigned vulkan_target_find(unsigned address, unsigned scale, unsigned slot)
+{
+	unsigned id = address ? *target_link(address, scale, slot) : 0;
+
+	return id && images[id]->range.aspectMask == VK_IMAGE_ASPECT_COLOR_BIT ? id : 0;
+}
+
+static void forget_target(unsigned *link)
+{
+	unsigned id = *link;
+
+	*link = images[id]->next_target;
+	vulkan_delete(id);
 }
 
 void vulkan_reset_targets(void)
 {
-	while (target_count) vulkan_delete(targets[--target_count]);
+	unsigned i;
+
+	for (i = 0; i < SDL_arraysize(targets); i++)
+		while (targets[i]) forget_target(&targets[i]);
+	for (i = 0; i < SDL_arraysize(shadow_scratch); i++)
+	{
+		vulkan_delete(shadow_scratch[i]);
+		shadow_scratch[i] = 0;
+	}
 }
 
-static void vulkan_forget(unsigned address)
+void vulkan_evict_shadows(unsigned maximum_scale)
 {
 	unsigned i;
 
-	for (i = 0; i < target_count; i++)
-		if (images[targets[i]]->address == address)
+	for (i = 0; i < SDL_arraysize(shadow_scratch); i++)
+		if ((1u << i) > maximum_scale)
 		{
-			vulkan_delete(targets[i]);
-			targets[i] = targets[--target_count];
-			return;
+			vulkan_delete(shadow_scratch[i]);
+			shadow_scratch[i] = 0;
 		}
+	for (i = 0; i < SDL_arraysize(targets); i++)
+	{
+		unsigned *link = &targets[i];
+
+		while (*link)
+		{
+			struct image *image = images[*link];
+
+			if (image->shadow_slot || image->shadow_scale > maximum_scale) forget_target(link);
+			else link = &image->next_target;
+		}
+	}
 }
 
-unsigned vulkan_target(unsigned address, unsigned width, unsigned height, int z)
+unsigned vulkan_target(unsigned address, unsigned width, unsigned height, int z, unsigned scale, unsigned slot)
 {
-	unsigned id = vulkan_target_find(address);
+	unsigned *link = target_link(address, scale, slot);
+	unsigned id = *link;
 	struct image *image = images[id];
 
 	if (image && image->size.width == width && image->size.height == height &&
 		(image->range.aspectMask == BOTH) == z) return id;
-	if (id) vulkan_forget(address);
+	if (id) forget_target(link);
 	id = vulkan_texture();
-	targets = SDL_realloc(targets, (target_count + 1) * sizeof(*targets));
-	if (!targets) failure("render targets", target_count);
-	targets[target_count++] = id;
 	image = create_image(id, z ? DEPTH : COLOUR, 0, 1, width, height, 1, 1);
+	image->next_target = *link;
+	*link = id;
 	image->address = address;
+	image->written = ++target_write;
+	image->shadow_scale = scale;
+	image->shadow_slot = slot;
 	return id;
 }
 
@@ -720,6 +816,7 @@ void vulkan_clear(unsigned mask, const float *rgba, float z, unsigned stencil, i
 	rect.layerCount = 1;
 	if (mask & 1)
 	{
+		colour->written = ++target_write;
 		a[count].aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
 		memcpy(a[count++].clearValue.color.float32, rgba, 16);
 	}
@@ -775,6 +872,7 @@ void vulkan_copy(unsigned source, unsigned destination, unsigned width)
 	}
 	transition(src, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
 	transition(dst, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+	dst->written = ++target_write;
 	if (statistics) copies++;
 	queue_blit(src->image, dst->image, &b);
 }
@@ -854,12 +952,13 @@ void vulkan_upload(unsigned id, unsigned kind, unsigned face, unsigned levels, u
 		decode_texture(id, formats[format]);
 }
 
-void vulkan_mipmap(unsigned id)
+static void generate_mips(struct image *image, unsigned first)
 {
-	struct image *image = images[id];
-	unsigned w = image->size.width, h = image->size.height, level;
+	unsigned w = SDL_max(1, image->size.width >> (first - 1));
+	unsigned h = SDL_max(1, image->size.height >> (first - 1));
+	unsigned level;
 
-	for (level = 1; level < image->range.levelCount; level++)
+	for (level = first; level < image->range.levelCount; level++)
 	{
 		VkImageSubresourceRange range = image->range;
 		VkImageBlit b = blit_region(w, h, SDL_max(1, w / 2), SDL_max(1, h / 2));
@@ -875,6 +974,62 @@ void vulkan_mipmap(unsigned id)
 		w = b.dstOffsets[1].x;
 		h = b.dstOffsets[1].y;
 	}
+}
+
+void vulkan_mipmap(unsigned id)
+{
+	generate_mips(images[id], 1);
+}
+
+/* The game can render successive levels to separate surfaces. Keep
+those pixels and generate only the levels below the last one it drew. */
+unsigned vulkan_target_mips(const unsigned *ids, unsigned levels, unsigned width, unsigned height)
+{
+	struct image *base = images[ids[0]], *texture;
+	struct mip_chain *chain;
+	unsigned i, count;
+
+	if (levels < 2 || levels > SDL_arraysize(chain->written) ||
+		!(SDL_max(width, height) >> (levels - 1))) return ids[0];
+	for (count = 0; count < levels; count++)
+	{
+		struct image *source = images[ids[count]];
+
+		if (!source || source->range.aspectMask != VK_IMAGE_ASPECT_COLOR_BIT ||
+			source->size.width != SDL_max(1, width >> count) ||
+			source->size.height != SDL_max(1, height >> count)) break;
+	}
+	if (!count) return ids[0];
+	for (chain = base->mips; chain; chain = chain->next)
+		if (images[chain->texture]->range.levelCount == levels) break;
+	if (!chain)
+	{
+		chain = SDL_calloc(1, sizeof(*chain));
+		if (!chain) failure("rendered mip levels", levels);
+		chain->next = base->mips;
+		base->mips = chain;
+		chain->texture = vulkan_texture();
+		create_image(chain->texture, COLOUR, 0, levels, width, height, 1, 0);
+	}
+	for (i = 0; i < count && i < chain->rendered; i++)
+		if (chain->written[i] != images[ids[i]]->written) break;
+	if (i == count && count == chain->rendered) return chain->texture;
+	texture = images[chain->texture];
+	transition(texture, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+	for (; i < count; i++)
+	{
+		struct image *source = images[ids[i]];
+		unsigned w = source->size.width, h = source->size.height;
+		VkImageBlit region = blit_region(w, h, w, h);
+
+		region.dstSubresource.mipLevel = i;
+		transition(source, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+		queue_blit(source->image, texture->image, &region);
+		chain->written[i] = source->written;
+	}
+	chain->rendered = count;
+	generate_mips(texture, count);
+	return chain->texture;
 }
 
 /* ---------- pipelines and draws */
@@ -1007,7 +1162,28 @@ static VkPipeline create_pipeline(struct pipeline *entry, unsigned size, unsigne
 	return entry->handle;
 }
 
-static VkPipeline get_pipeline(const struct vulkan_pipeline *key, const struct vulkan_state *uniform)
+/* Mesa's GL path rounds before wrapping a power-of-two axis. Its
+Vulkan path wraps first. Only linear repeat needs the subtexel correction. */
+static unsigned repeat_axes(const struct vulkan_draw *draw)
+{
+	unsigned i, mask = 0;
+
+	for (i = 0; i < 4; i++)
+	{
+		const struct image *image = images[draw->texture[i]];
+		const struct vulkan_sampler *sampler = &draw->sampler[i];
+
+		if (!image || image->kind || !sampler->min || !sampler->mag) continue;
+		if (sampler->address[0] == VK_SAMPLER_ADDRESS_MODE_REPEAT && !(image->size.width & (image->size.width - 1)))
+			mask |= 1u << (2 * i);
+		if (sampler->address[1] == VK_SAMPLER_ADDRESS_MODE_REPEAT && !(image->size.height & (image->size.height - 1)))
+			mask |= 2u << (2 * i);
+	}
+	return mask;
+}
+
+static VkPipeline get_pipeline(const struct vulkan_pipeline *key, const struct vulkan_state *uniform,
+	const struct vulkan_draw *draw)
 {
 	struct pipeline *entry;
 	const struct draw_state *state = &uniform->shader;
@@ -1015,6 +1191,7 @@ static VkPipeline get_pipeline(const struct vulkan_pipeline *key, const struct v
 	const unsigned char *program = (const unsigned char *)state + offsetof(struct draw_state, modes);
 	unsigned length = SDL_min(state->length, VULKAN_SHORT_PROGRAM + 1);
 	unsigned bytes = length > VULKAN_SHORT_PROGRAM ? 0 : length * sizeof(state->program[0]);
+	unsigned vertex_flags = length;
 	unsigned count = SDL_min(state->stages & 255, SDL_arraysize(state->combiner));
 	unsigned size = offsetof(struct draw_state, combiner) - offsetof(struct draw_state, modes) +
 		count * sizeof(state->combiner[0]);
@@ -1029,9 +1206,15 @@ static VkPipeline get_pipeline(const struct vulkan_pipeline *key, const struct v
 		if (uniform->border[i]) features |= 16u << i;
 	/* llvmpipe's GL linker folds an unwritten texture W to one.
 	The NVIDIA GL driver interpolates it before projection. */
-	if (driver_id == VK_DRIVER_ID_MESA_LLVMPIPE) features |= uniform->formats[2] << 8;
+	if (driver_id == VK_DRIVER_ID_MESA_LLVMPIPE)
+	{
+		features |= (uniform->formats[2] << 8) | (1u << 13) | (repeat_axes(draw) << 14);
+		if (key->topology == VK_PRIMITIVE_TOPOLOGY_TRIANGLE_FAN) vertex_flags |= 1u << 16;
+		else if (uniform->formats[3]) vertex_flags |= 1u << 17;
+	}
+	else if (driver_id == VK_DRIVER_ID_NVIDIA_PROPRIETARY) features |= 1u << 22;
 	for (entry = pipelines[slot]; entry; entry = entry->next)
-		if (entry->instructions[0] == length && entry->program[0] == features && !memcmp(key, &entry->key, sizeof(*key)) &&
+		if (entry->instructions[0] == vertex_flags && entry->program[0] == features && !memcmp(key, &entry->key, sizeof(*key)) &&
 			!memcmp(program, entry->program + 1, size) && !memcmp(state->program, entry->instructions + 1, bytes))
 			return entry->handle;
 	entry = SDL_calloc(1, sizeof(*entry));
@@ -1039,7 +1222,7 @@ static VkPipeline get_pipeline(const struct vulkan_pipeline *key, const struct v
 	entry->key = *key;
 	entry->program[0] = features;
 	memcpy(entry->program + 1, program, size);
-	entry->instructions[0] = length;
+	entry->instructions[0] = vertex_flags;
 	memcpy(entry->instructions + 1, state->program, bytes);
 	entry->next = pipelines[slot];
 	pipelines[slot] = entry;
@@ -1075,7 +1258,16 @@ static VkSampler get_sampler(const struct vulkan_sampler *key)
 	info.borderColor = key->border;
 	info.anisotropyEnable = key->anisotropy > 1;
 	info.maxAnisotropy = (float)SDL_max(key->anisotropy, 1);
-	info.mipLodBias = key->bias;
+	info.mipLodBias = key->bias == key->bias ? key->bias : 0;
+	/* llvmpipe's GL sampler rounds the bias in steps of 1/256. Even
+	a single channel step in a ripple normal moves the reflected ray. */
+	if (driver_id == VK_DRIVER_ID_MESA_LLVMPIPE && info.mipLodBias > -32768 && info.mipLodBias < 32768)
+	{
+		float bias = info.mipLodBias * 256;
+
+		info.mipLodBias = (int)(bias + (bias < 0 ? -0.5f : 0.5f)) / 256.0f;
+	}
+	info.mipLodBias = SDL_clamp(info.mipLodBias, -max_lod_bias, max_lod_bias);
 	CHECK(vkCreateSampler(device, &info, NULL, &entry->handle));
 	return entry->handle;
 }
@@ -1088,6 +1280,7 @@ static VkDescriptorSet draw_set(const struct vulkan_draw *draw, const struct vul
 	VkDescriptorSet set;
 	VkDescriptorBufferInfo uniform = {0};
 	struct binding_key key = {0};
+	struct image *sampled[4], *feedback = NULL;
 	struct binding *entry;
 	VkDeviceSize position;
 	unsigned char *mapped;
@@ -1103,14 +1296,33 @@ static VkDescriptorSet draw_set(const struct vulkan_draw *draw, const struct vul
 	memcpy(mapped, state, offsetof(struct draw_state, program) +
 		(state->shader.length > VULKAN_SHORT_PROGRAM ? state->shader.length * sizeof(state->shader.program[0]) : 0));
 	memcpy(mapped + tail, (const unsigned char *)state + tail, sizeof(*state) - tail);
+	if (draw->pipeline.topology == VK_PRIMITIVE_TOPOLOGY_TRIANGLE_FAN && vulkan_bottom_edge_rule())
+		((struct vulkan_state *)mapped)->formats[3] = draw->viewport[3];
 	*offset = (uint32_t)position;
 	key.buffer = uniform.buffer;
 	for (i = 0; i < 4; i++)
 	{
 		struct image *image = images[draw->texture[i]];
 
-		if (image == colour || image == depth || (image && (!image->image || image->range.aspectMask == BOTH)))
+		if (image && (!image->image || image->range.aspectMask == BOTH))
 			image = NULL;
+		/* The draw reads the pixels from before it started. Copy once
+		for all stages that sample the active colour attachment. */
+		if (image && image == colour)
+		{
+			if (!feedback)
+			{
+				if (!image->feedback)
+				{
+					image->feedback = vulkan_texture();
+					create_image(image->feedback, COLOUR, 0, 1, image->size.width, image->size.height, 1, 0);
+				}
+				vulkan_copy(draw->texture[i], image->feedback, 0);
+				feedback = images[image->feedback];
+			}
+			image = feedback;
+		}
+		sampled[i] = image;
 		if (image)
 		{
 			transition(image, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
@@ -1127,7 +1339,7 @@ static VkDescriptorSet draw_set(const struct vulkan_draw *draw, const struct vul
 	}
 	for (i = 0; i < 4; i++)
 	{
-		struct image *image = key.views[i] ? images[draw->texture[i]] : NULL;
+		struct image *image = sampled[i];
 
 		for (j = 0; j < 3; j++)
 		{
@@ -1172,6 +1384,11 @@ static VkDescriptorSet draw_set(const struct vulkan_draw *draw, const struct vul
 	}
 	vkUpdateDescriptorSets(device, 4, write, 0, NULL);
 	return set;
+}
+
+int vulkan_bottom_edge_rule(void)
+{
+	return driver_id == VK_DRIVER_ID_MESA_LLVMPIPE;
 }
 
 int vulkan_vertex_format(unsigned format)
@@ -1320,12 +1537,14 @@ static void record_draw(struct frame *slot, const struct recorded_draw *draw)
 		vkCmdSetStencilReference(buffer, VK_STENCIL_FACE_FRONT_AND_BACK, state->reference);
 	}
 	vkCmdBindVertexBuffers(buffer, 0, draw->bindings, draw->buffers, draw->offsets);
+	if (draw->queries) vkCmdBeginQuery(buffer, draw->queries, draw->query, VK_QUERY_CONTROL_PRECISE_BIT);
 	if (draw->elements)
 	{
 		vkCmdBindIndexBuffer(buffer, draw->indices, draw->index_offset, VK_INDEX_TYPE_UINT16);
 		vkCmdDrawIndexed(buffer, draw->elements, 1, 0, draw->base, 0);
 	}
 	else vkCmdDraw(buffer, draw->vertices, 1, 0, 0);
+	if (draw->queries) vkCmdEndQuery(buffer, draw->queries, draw->query);
 }
 
 void vulkan_submit(const struct vulkan_draw *draw, const struct vulkan_state *state)
@@ -1338,9 +1557,19 @@ void vulkan_submit(const struct vulkan_draw *draw, const struct vulkan_state *st
 	VkPipeline pipeline;
 
 	key.attached = depth != NULL;
+	if (key.colour) colour->written = ++target_write;
 	begin_rendering();
-	pipeline = get_pipeline(&key, state);
+	pipeline = get_pipeline(&key, state, draw);
 	item = &enqueue(draw_geometry)->data.draw;
+	item->queries = VK_NULL_HANDLE;
+	/* If a test overruns the pool, keep the previous result for its
+	slot. The prefix alone would undercount the visible pixels. */
+	if (active_test && active_test->queries == VISIBILITY_QUERIES) active_test = NULL;
+	if (active_test)
+	{
+		item->queries = active_test->pool;
+		item->query = active_test->queries++;
+	}
 	item->first = !bound_pipeline;
 	item->pipeline = pipeline == bound_pipeline ? VK_NULL_HANDLE : pipeline;
 	bound_pipeline = pipeline;
@@ -1375,6 +1604,75 @@ void vulkan_submit(const struct vulkan_draw *draw, const struct vulkan_state *st
 	raster->read_mask = draw->read_mask;
 	raster->write_mask = draw->write_mask;
 	raster->reference = draw->reference;
+}
+
+/* ---------- shadow maps */
+
+/* Classic shadows use the same separable filter and RGB write mask
+as xgpu_post_shadow_blur. The two passes share one scratch image per
+scale, including when several objects use different slots. */
+static void shadow_pass(unsigned source, unsigned destination, float scale, int vertical)
+{
+	struct vulkan_draw draw = {0};
+	struct vulkan_state state = {0};
+	struct draw_vertex *vertices;
+	uint16_t *indices;
+	unsigned i;
+
+	vulkan_bind(destination, 0);
+	draw.viewport[2] = colour->size.width;
+	draw.viewport[3] = colour->size.height;
+	draw.far_z = 1;
+	draw.pipeline.topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
+	draw.pipeline.colour = 7;
+	draw.texture[0] = source;
+	draw.sampler[0].min = draw.sampler[0].mag = VK_FILTER_LINEAR;
+	draw.sampler[0].address[0] = draw.sampler[0].address[1] = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER;
+	state.alpha[3] = 1u << 12;
+	state.uv[0][0] = 1.0f / draw.viewport[2];
+	state.uv[0][1] = 1.0f / draw.viewport[3];
+	state.uv[1][vertical] = state.uv[0][vertical];
+	state.uv[1][2] = scale;
+	vertices = vulkan_vertices(3, sizeof(*vertices), 0, &indices);
+	SDL_memset(vertices, 0, 3 * sizeof(*vertices));
+	for (i = 0; i < 3; i++)
+	{
+		vertices[i].value[0][0] = i == 1 ? 3 : -1;
+		vertices[i].value[0][1] = i == 2 ? 3 : -1;
+		vertices[i].value[0][3] = 1;
+	}
+	vulkan_submit(&draw, &state);
+}
+
+int vulkan_shadow_blur(unsigned source, unsigned destination)
+{
+	struct image *from = images[source], *to = images[destination];
+	unsigned scale, width, slot = 0;
+
+	if (!from || !to || !from->shadow_scale) return 0;
+	scale = to->shadow_scale;
+	width = to->size.width;
+	if (scale < 2 || scale > 8 || width != to->size.height || from->size.width != from->size.height ||
+		(from->size.width != width && from->size.width != 2 * width)) return 0;
+	while ((1u << slot) < scale) slot++;
+	if (shadow_scratch[slot] && images[shadow_scratch[slot]]->size.width != width)
+	{
+		vulkan_delete(shadow_scratch[slot]);
+		shadow_scratch[slot] = 0;
+	}
+	if (!shadow_scratch[slot])
+	{
+		shadow_scratch[slot] = vulkan_texture();
+		create_image(shadow_scratch[slot], COLOUR, 0, 1, width, width, 1, 1);
+	}
+	if (from->size.width != width)
+	{
+		shadow_pass(source, destination, 0.5f, 0);
+		source = destination;
+	}
+	shadow_pass(source, shadow_scratch[slot], (float)scale, 0);
+	shadow_pass(shadow_scratch[slot], destination, (float)scale, 1);
+	return 1;
 }
 
 /* ---------- presentation */
@@ -1438,6 +1736,78 @@ static void finish_present(int shutdown)
 	presenting = 0;
 	if (!shutdown) check_present(present_result);
 }
+
+/* ---------- visibility tests */
+
+void vulkan_visibility_begin(void)
+{
+	struct visibility_batch *batch;
+
+	if (pending_batches == SDL_arraysize(visibility)) return;
+	batch = &visibility[(oldest_batch + pending_batches) % SDL_arraysize(visibility)];
+	if (batch->count == VISIBILITY_QUERIES || batch->queries == VISIBILITY_QUERIES) return;
+	if (!batch->count)
+	{
+		end_rendering();
+		record_commands(frame);
+		vkCmdResetQueryPool(commands, batch->pool, 0, VISIBILITY_QUERIES);
+	}
+	active_test = batch;
+}
+
+void vulkan_visibility_end(unsigned slot, uint64_t number, float area)
+{
+	struct visibility_test *test;
+
+	if (!active_test) return;
+	test = &active_test->tests[active_test->count++];
+	test->slot = slot;
+	test->number = number;
+	test->area = area;
+	test->end = active_test->queries;
+	active_test = NULL;
+}
+
+/* Read only older submissions. A busy batch keeps its place and the
+game keeps the previous count. Repeated slots publish in draw order. */
+void vulkan_visibility_read(unsigned *samples, uint64_t *counted)
+{
+	unsigned next = (oldest_batch + pending_batches) % SDL_arraysize(visibility);
+	struct visibility_batch *current = pending_batches < SDL_arraysize(visibility) ? &visibility[next] : NULL;
+
+	if (pending_batches) finish_present(0);
+	while (pending_batches)
+	{
+		struct visibility_batch *batch = &visibility[oldest_batch];
+		unsigned results[VISIBILITY_QUERIES], i, query = 0;
+		VkResult status = vkGetFenceStatus(device, batch->done);
+
+		if (status == VK_NOT_READY) break;
+		CHECK(status);
+		if (batch->queries)
+			CHECK(vkGetQueryPoolResults(device, batch->pool, 0, batch->queries,
+				sizeof(results), results, sizeof(results[0]), 0));
+		for (i = 0; i < batch->count; i++)
+		{
+			struct visibility_test *test = &batch->tests[i];
+			unsigned total = 0;
+
+			while (query < test->end) total += results[query++];
+			samples[test->slot] = test->area > 1 ? (unsigned)(total / test->area + 0.5f) : total;
+			counted[test->slot] = test->number;
+		}
+		batch->count = batch->queries = 0;
+		oldest_batch = (oldest_batch + 1) % SDL_arraysize(visibility);
+		pending_batches--;
+	}
+	if (current && (current->count || current->queries))
+	{
+		current->done = frame->done;
+		pending_batches++;
+	}
+}
+
+/* ---------- swapchain */
 
 static void release_chain(void)
 {
@@ -1671,6 +2041,8 @@ static void shutdown_device(void)
 	if (present_done) SDL_DestroySemaphore(present_done);
 	vkDeviceWaitIdle(device);
 	release_chain();
+	for (i = 0; i < SDL_arraysize(visibility); i++)
+		vkDestroyQueryPool(device, visibility[i].pool, NULL);
 	for (i = 0; i < frame_count; i++)
 	{
 		struct frame *slot = &frames[i];
@@ -1728,7 +2100,6 @@ static void shutdown_device(void)
 	}
 	for (i = 1; i < MAX_IMAGES; i++)
 		if (images[i]) destroy_image(images[i]);
-	SDL_free(targets);
 	vkDestroyShaderModule(device, vertex, NULL);
 	vkDestroyShaderModule(device, fragment, NULL);
 	vkDestroyShaderModule(device, fragment_depth, NULL);
@@ -1761,7 +2132,7 @@ static int choose_gpu(VkPhysicalDevice candidate)
 	dynamic.pNext = &cube;
 	cube.pNext = &provoking;
 	vkGetPhysicalDeviceFeatures2(candidate, &features);
-	if (!dynamic.dynamicRendering || !features.features.textureCompressionBC ||
+	if (!dynamic.dynamicRendering || !features.features.occlusionQueryPrecise || !features.features.textureCompressionBC ||
 		!features.features.shaderSampledImageArrayDynamicIndexing) return 0;
 	if (!cube.nonSeamlessCubeMap)
 	{
@@ -1782,6 +2153,7 @@ static int choose_gpu(VkPhysicalDevice candidate)
 	family = i;
 	max_2d = limits->maxImageDimension2D;
 	max_3d = limits->maxImageDimension3D;
+	max_lod_bias = limits->maxSamplerLodBias;
 	gpu = candidate;
 	driver_id = driver.driverID;
 	provoking_vertex_last = driver_id == VK_DRIVER_ID_MESA_LLVMPIPE && provoking.provokingVertexLast;
@@ -1869,6 +2241,7 @@ int vulkan_initialize(struct SDL_Window *owner, int frames_in_flight, int log_st
 	dynamic.dynamicRendering = VK_TRUE;
 	info.pNext = &dynamic;
 	features.textureCompressionBC = features.shaderSampledImageArrayDynamicIndexing = VK_TRUE;
+	features.occlusionQueryPrecise = VK_TRUE;
 	features.samplerAnisotropy = max_anisotropy > 1;
 	info.pEnabledFeatures = &features;
 	CHECK(vkCreateDevice(gpu, &info, NULL, &device));
@@ -1907,6 +2280,14 @@ int vulkan_initialize(struct SDL_Window *owner, int frames_in_flight, int log_st
 		CHECK(vkAllocateCommandBuffers(device, &alloc, &frames[i].commands));
 		CHECK(vkCreateSemaphore(device, &semaphore, NULL, &frames[i].acquired));
 		CHECK(vkCreateFence(device, &fence, NULL, &frames[i].done));
+	}
+	for (i = 0; i < SDL_arraysize(visibility); i++)
+	{
+		VkQueryPoolCreateInfo pool = { VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO };
+
+		pool.queryType = VK_QUERY_TYPE_OCCLUSION;
+		pool.queryCount = VISIBILITY_QUERIES;
+		CHECK(vkCreateQueryPool(device, &pool, NULL, &visibility[i].pool));
 	}
 	if (frame_count > 1)
 	{

@@ -8,6 +8,7 @@ Only Vulkan enumerants cross the boundary to the native device.
 static unsigned vulkan_surface(const D3DSurface *surface)
 {
 	unsigned long width, height;
+	unsigned shadow_scale = 0, slot = 0;
 	BOOL depth;
 
 	if (!surface || !surface->Data) return 0;
@@ -19,12 +20,16 @@ static unsigned vulkan_surface(const D3DSurface *surface)
 			(!depth && width == SECONDARY_TARGET_WIDTH && height == SECONDARY_TARGET_HEIGHT))
 			memcpy(scale, screen_scale, sizeof(scale));
 		else if (!depth && surface_is_shadow_map(surface))
-			scale[0] = scale[1] = (float)shadow_scale_of(surface->Data);
+		{
+			shadow_scale = shadow_scale_of(surface->Data);
+			slot = shadow_slot_of(surface->Data);
+			scale[0] = scale[1] = (float)shadow_scale;
+		}
 		if (surface == device.render_target) memcpy(target_scale, scale, sizeof(scale));
 		width = scaled_pixel((float)width, scale[0]);
 		height = scaled_pixel((float)height, scale[1]);
 	}
-	return vulkan_target(surface->Data, width, height, depth != FALSE);
+	return vulkan_target(surface->Data, width, height, depth != FALSE, shadow_scale, slot);
 }
 
 static int vulkan_targets(void)
@@ -130,10 +135,32 @@ static void vulkan_stage(struct vulkan_draw *draw, struct vulkan_state *state, u
 
 	state->uv[i][0] = state->uv[i][1] = 1;
 	if (!texture || !texture->Data || !mode || mode == 4 || mode == 5 || mode == 17) return;
-	draw->texture[i] = vulkan_target_find(texture->Data);
+	/* As in xgpu_render_target_find, a selected shadow takes precedence
+	over an ordinary surface at the same Xbox address. */
+	draw->texture[i] = shadow_scale ?
+		vulkan_target_find(texture->Data, shadow_scale_of(texture->Data), shadow_slot_of(texture->Data)) : 0;
+	if (!draw->texture[i]) draw->texture[i] = vulkan_target_find(texture->Data, 0, 0);
 	rendered = draw->texture[i] != 0;
-	if (draw->texture[i])
+	if (rendered)
+	{
 		xgpu_texture_describe(texture->Format, texture->Size, &description);
+		if (!description.linear && !description.cube_map && description.levels > 1 &&
+			description.levels <= MIP_COMPOSITE_LEVELS)
+		{
+			unsigned ids[MIP_COMPOSITE_LEVELS], level;
+
+			ids[0] = draw->texture[i];
+			for (level = 1; level < description.levels; level++)
+			{
+				unsigned address = texture->Data + xgpu_texture_level_offset(&description, level);
+
+				ids[level] = vulkan_target_find(address, 0, 0);
+				if (!ids[level]) break;
+			}
+			draw->texture[i] = vulkan_target_mips(ids, description.levels, description.width, description.height);
+		}
+		else description.levels = 1;
+	}
 	else
 	{
 		GLenum target;
@@ -395,6 +422,102 @@ static unsigned vulkan_immediate(struct vulkan_layout *layout, unsigned size, un
 	return size * layout->stride[0];
 }
 
+/* On llvmpipe the GL framebuffer and Vulkan disagree about horizontal
+edges through a pixel centre. A geometry shader also changes interpolation
+on this driver. For the two-node model transform, find the row on the CPU
+and let the vertex shader check the tie again before moving either end. */
+static float vulkan_model_row(const struct vulkan_state *state, const unsigned char *vertex, unsigned height)
+{
+	const float (*c)[4] = state->shader.c;
+	float v[3], p[3], y, w, weight, row;
+	short blend;
+	unsigned i, j, a, b;
+
+	memcpy(v, vertex, sizeof(v));
+	memcpy(&blend, vertex + 30, sizeof(blend));
+	weight = blend < -32767 ? -1 : blend / 32767.0f;
+	a = 60 + (unsigned)(vertex[28] * (c[7][3] / 255) + 0.001f);
+	b = 60 + (unsigned)(vertex[29] * (c[7][3] / 255) + 0.001f);
+	for (i = 0; i < 3; i++)
+	{
+		const float *first = c[a + i < 192 ? a + i : 191];
+		const float *second = c[b + i < 192 ? b + i : 191];
+		float r[4];
+
+		for (j = 0; j < 4; j++) r[j] = first[j] * weight + second[j] * (1 - weight);
+		p[i] = v[0] * r[0] + v[1] * r[1] + v[2] * r[2] + r[3];
+	}
+	y = p[0] * c[1][0] + p[1] * c[1][1] + p[2] * c[1][2] + c[1][3];
+	w = p[0] * c[3][0] + p[1] * c[3][1] + p[2] * c[3][2] + c[3][3];
+	if (!(w > 0)) return 0;
+	y = (y * c[58][1] + (c[59][1] + 0.5f - state->offset[1]) * w) / state->scale[1];
+	y = height * 0.5f - y / w * (height * 0.5f);
+	if (!(y > 0 && y < height)) return 0;
+	row = (int)y + 0.5f;
+	return fabsf(y - row) <= 1.0f / 512 ? row : 0;
+}
+
+static void vulkan_strip_edges(struct vulkan_layout *layout, struct vulkan_state *state, unsigned height,
+	unsigned first, unsigned size, const WORD *source, unsigned elements, unsigned low)
+{
+	const uint32_t (*code)[4] = state->shader.program;
+	const unsigned char *vertices;
+	/* The device submits one strip at a time. Every referenced row is
+	overwritten before use and vulkan_stream copies it before returning. */
+	static float rows[UINT16_MAX + 1];
+	unsigned i, j;
+	BOOL found = FALSE;
+
+	/* Position, two normalised node indices and their blend weight.
+	Check the indexed matrix reads and the position transform. */
+	if (size > UINT16_MAX + 1u || layout->count != 1 || layout->stride[0] != 32 || layout->attribute[15].format ||
+		layout->attribute[0].format != VK_FORMAT_R32G32B32_SFLOAT || layout->attribute[0].offset ||
+		layout->attribute[5].format != VK_FORMAT_R8G8_UNORM || layout->attribute[5].offset != 28 ||
+		layout->attribute[6].format != VK_FORMAT_R16_SNORM || layout->attribute[6].offset != 30 ||
+		!device.streams[0].data || device.streams[0].stride != 32 || !height || !state->scale[1] ||
+		!(state->shader.c[7][3] > 0 && state->shader.c[7][3] <= 256) || state->shader.length < 13 ||
+		(code[0][0] & 15) != 2 || code[0][1] != 0x3615 || code[0][2] != 0x1fe27) return;
+	for (i = 0; i < 3; i++)
+		if ((code[2 + i][0] & 15) != 2 || code[2 + i][2] != 0x375c + i ||
+			(code[7 + i][0] & 15) != 4 || code[7 + i][2] != 0x375c + i ||
+			(code[10 + i][0] & 15) != 6 || code[10 + i][1] != 0x3610 || code[10 + i][2] != 0x3607 + i) return;
+	for (i = 0; i < state->shader.length; i++)
+		for (j = 1; j <= 3; j++)
+			if ((code[i][j] & 255) == 31) return;
+
+	vertices = (const unsigned char *)PLATFORM_PHYSICAL_TO_VIRTUAL(device.streams[0].data) + first * 32;
+	for (i = 0; i < size; i++) rows[i] = vulkan_model_row(state, vertices + i * 32, height);
+	for (i = 2; i < elements; i++)
+	{
+		unsigned a = source[i - 2] - low, b = source[i - 1] - low, c = source[i] - low;
+
+		if (a == b || b == c || a == c) continue;
+		for (j = 0; j < 3; j++)
+		{
+			unsigned next = a;
+
+			if (rows[a] && fabsf(rows[a]) == fabsf(rows[b]))
+			{
+				rows[a] = rows[b] = -fabsf(rows[a]);
+				found = TRUE;
+			}
+			a = b;
+			b = c;
+			c = next;
+		}
+	}
+	if (found)
+	{
+		/* Negative rows mark the endpoints. Only a draw with a tie needs
+		an extra stream. Register 15 is unused by this program. */
+		layout->attribute[15].format = VK_FORMAT_R32_SFLOAT;
+		layout->attribute[15].binding = layout->count;
+		layout->stride[layout->count] = sizeof(*rows);
+		vulkan_upload_range(layout->count++, rows, size * sizeof(*rows));
+		state->formats[3] = height;
+	}
+}
+
 static BOOL vulkan_streams(struct vulkan_draw *draw, struct vulkan_state *state, unsigned first,
 	unsigned size, const WORD *source, unsigned elements, unsigned low)
 {
@@ -425,6 +548,9 @@ static BOOL vulkan_streams(struct vulkan_draw *draw, struct vulkan_state *state,
 		if (e->type == D3DVSDT_NORMPACKED3) packed |= 1u << e->reg;
 		if (e->type == D3DVSDT_D3DCOLOR) colours |= 1u << e->reg;
 	}
+	if (source && binding[0] == 1 && draw->pipeline.topology == VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP &&
+		vulkan_bottom_edge_rule())
+		vulkan_strip_edges(&layout, state, draw->viewport[3], first, size, source, elements, low);
 	vulkan_constants(&layout);
 	for (i = 0; i < 16; i++)
 		if (binding[i])
@@ -463,6 +589,7 @@ static void vulkan_draw_vertices(D3DPRIMITIVETYPE type, unsigned first, unsigned
 	if (!immediate && !device.vertex_shader) return;
 	if (!vulkan_program(&draw, &state)) return;
 	draw.pipeline.topology = topology[type];
+	vulkan_raster(&draw);
 	if (source)
 	{
 		unsigned long generation = memory_watch_protected_generation((unsigned long)source, count * sizeof(*source));
@@ -524,7 +651,6 @@ static void vulkan_draw_vertices(D3DPRIMITIVETYPE type, unsigned first, unsigned
 		}
 		stats.streamed_bytes += elements * sizeof(*indices);
 	}
-	vulkan_raster(&draw);
 	vulkan_submit(&draw, &state);
 	if (immediate) stats.immediate_draws++;
 	else stats.draws++;

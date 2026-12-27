@@ -58,14 +58,20 @@ int vulkan_initialize(struct SDL_Window *window, int frames_in_flight, int stati
 unsigned vulkan_max_anisotropy(void);
 void vulkan_swap_interval(int interval);
 void vulkan_present(void);
+void vulkan_visibility_begin(void);
+void vulkan_visibility_end(unsigned slot, uint64_t test, float area);
+void vulkan_visibility_read(unsigned *samples, uint64_t *counted);
 void vulkan_back_buffer(unsigned texture, const char *capture);
-unsigned vulkan_target(unsigned address, unsigned width, unsigned height, int depth);
-unsigned vulkan_target_find(unsigned address);
+unsigned vulkan_target(unsigned address, unsigned width, unsigned height, int depth, unsigned scale, unsigned slot);
+unsigned vulkan_target_find(unsigned address, unsigned scale, unsigned slot);
+void vulkan_evict_shadows(unsigned maximum_scale);
+int vulkan_shadow_blur(unsigned source, unsigned destination);
 void vulkan_reset_targets(void);
 void vulkan_bind(unsigned colour, unsigned depth);
 void vulkan_copy(unsigned source, unsigned destination, unsigned width);
 void vulkan_clear(unsigned mask, const float *colour, float depth, unsigned stencil, int x, int y, int w, int h);
 int vulkan_vertex_format(unsigned format);
+int vulkan_bottom_edge_rule(void);
 unsigned vulkan_stream(unsigned slot, const void *source, unsigned bytes, unsigned generation);
 void vulkan_range(unsigned count, unsigned elements, int base);
 void *vulkan_vertices(unsigned count, unsigned stride, unsigned indices, uint16_t **out);
@@ -79,5 +85,6 @@ void vulkan_upload(unsigned texture, unsigned kind, unsigned face, unsigned leve
 	unsigned width, unsigned height, unsigned depth, unsigned format, unsigned x, unsigned y,
 	const void *data);
 void vulkan_mipmap(unsigned texture);
+unsigned vulkan_target_mips(const unsigned *targets, unsigned levels, unsigned width, unsigned height);
 
 #endif

@@ -2,17 +2,13 @@
 #define VARYING in
 #include "draw.glsl"
 
-#ifndef HALO_VULKAN
-layout(constant_id=0) const bool reverse_dot_order = false;
-#else
-const bool reverse_dot_order = false;
-#endif
-
 #ifdef HALO_VULKAN
 /* The live pipeline knows the NV2A program. Keep changing colours,
 matrices and texture sizes in the uniform block. IDs follow draw_state
 from modes through the last combiner, in order. */
 layout(constant_id=0) const uint features = 0;
+const bool llvmpipe = (features & 8192u) != 0;
+const bool nvidia = (features & (1u << 22)) != 0;
 layout(constant_id=1) const uint modes = 0;
 WORDS(operation, 2)
 WORDS(mapping_flags, 6)
@@ -30,6 +26,7 @@ layout(binding=0) uniform sampler2D images[4];
 layout(binding=1) uniform sampler3D volumes[4];
 layout(binding=2) uniform samplerCube cubes[4];
 #else
+layout(constant_id=0) const bool llvmpipe = false;
 #define operation pixel
 #define mapping_flags flags
 #define modes control.w
@@ -55,22 +52,39 @@ vec4 stage_input(int i)
 	return reg[8 + source];
 }
 
+float dot3(vec3 a, vec3 b)
+{
+	/* llvmpipe's GL reduction starts at Z. A one-ulp difference can
+	   move a nearest sample to the adjacent texel. */
+	if (llvmpipe)
+	{
+		precise vec3 p = a * b;
+		precise float value = p.x + (p.y + p.z);
+		return value;
+	}
+	return dot(a,b);
+}
+
 float stage_dot(int i)
 {
 	vec4 v = stage_input(i);
 	uint mapping = (mapping_flags.x >> (4 * (i - 1))) & 7;
+#ifdef HALO_VULKAN
+	/* NVIDIA GL rounds the signed components after the
+	   subtraction, then scales each product as it accumulates the normal.
+	   Reassociating the scale moves water reflections across cube texels. */
+	if (mapping == 1 && nvidia)
+	{
+		vec3 normal = fma(v.xyz, vec3(255), vec3(-128));
+		precise vec3 p = fma(texcoord[i].xyz, normal, vec3(0));
+		const float scale = 1.0 / 127;
+		return fma(p.z, scale, fma(p.y, scale, p.x * scale));
+	}
+#endif
 	if (mapping == 1) v = (v * 255 - 128) / 127;
 	else if (mapping == 3) v = signed_bytes(v);
 	else if (mapping != 0) v = v * 2 - 1;
-	/* (llvmpipe's GL reduction starts at Z. A one-ulp difference can
-	   move a nearest sample to the adjacent texel.) */
-	if (reverse_dot_order)
-	{
-		precise vec3 p = texcoord[i].xyz * v.xyz;
-		precise float value = p.x + (p.y + p.z);
-		return value;
-	}
-	return dot(texcoord[i].xyz, v.xyz);
+	return dot3(texcoord[i].xyz, v.xyz);
 }
 
 /* Linear 2D textures use texel coordinates. Scale the final sample
@@ -101,7 +115,24 @@ vec4 texture_stage(int i, uint mode)
 	if (mode == 1)
 	{
 		p.xy = sample_position(i, p.xy);
-		vec4 value = textureLod(surface, p.xy, 0);
+		vec4 value;
+#ifdef HALO_VULKAN
+		uint repeat_axes = (features >> (14 + 2*i)) & 3u;
+		if (repeat_axes != 0)
+		{
+			/* Adding one to a negative coordinate can round onto
+			   a subtexel tie. Preserve the side of the tie. */
+			precise vec2 wrapped = p.xy + 1;
+			precise vec2 lost = p.xy - (wrapped - 1);
+			vec2 adjusted = p.xy + sign(lost) * exp2(-24.0);
+			bvec2 axes = notEqual(uvec2(repeat_axes) & uvec2(1,2), uvec2(0));
+			vec2 subtexel = wrapped * vec2(textureSize(surface, 0)) * 512;
+			vec2 uv = mix(p.xy, adjusted, equal(fract(subtexel), vec2(0)));
+			uv = mix(p.xy, uv, lessThan(abs(p.xy+0.25), vec2(0.25)));
+			p.xy = mix(p.xy, uv, axes);
+		}
+#endif
+		value = textureLod(surface, p.xy, 0);
 #ifdef HALO_VULKAN
 		if ((features & (16u << i)) != 0)
 		{
@@ -161,7 +192,8 @@ vec4 texture_stage(int i, uint mode)
 		{
 			vec3 n = dots.yzw;
 			vec3 e = mode == 12 ? vec3(texcoord[1].w, texcoord[2].w, texcoord[3].w) : c0[0].xyz;
-			return textureLod(environment, 2*n*dot(n,e)/max(dot(n,n),1e-20) - e, 0);
+			precise vec3 reflected = 2*n*dot3(n,e)/max(dot3(n,n),1e-20) - e;
+			return textureLod(environment, reflected, 0);
 		}
 	}
 	return vec4(0);
@@ -198,10 +230,23 @@ mat3 combine(uint inputs, uint outputs, bool alpha)
 	vec3 c = operand(inputs >> 8, alpha);
 	vec3 d = operand(inputs, alpha);
 	uint bits = outputs >> 12;
-	vec3 ab = !alpha && (bits & 2) != 0 ? vec3(dot(a,b)) : a*b;
-	vec3 cd = !alpha && (bits & 1) != 0 ? vec3(dot(c,d)) : c*d;
+	vec3 ab = !alpha && (bits & 2) != 0 ? vec3(dot3(a,b)) : a*b;
+	vec3 cd = !alpha && (bits & 1) != 0 ? vec3(dot3(c,d)) : c*d;
 	bool mux = (operation.x & 256) != 0 ? reg[12].a >= 0.5 : (int(reg[12].a * 255 + 0.5) & 1) != 0;
 	mat3 result = mat3(ab, cd, (bits & 4) != 0 ? (mux ? cd : ab) : ab + cd);
+#ifdef HALO_VULKAN
+	/* On llvmpipe, GL factors a common multiplier before rounding.
+	   Summing the products instead changes half-way alpha values in water. */
+	uint weight = (inputs >> 8) & 255;
+	if (llvmpipe && (bits & 7) == 0 && (inputs >> 24) == weight)
+		result[2] = a * (b + d);
+	/* NVIDIA GL turns complementary alpha weights into interpolation. */
+	if (nvidia && alpha && (bits & 4) == 0 && weight < 32 && (inputs >> 24) == (weight | 32))
+	{
+		precise vec3 delta = c * (d - b);
+		result[2] = b + delta;
+	}
+#endif
 	for (int i = 0; i < 3; i++)
 	{
 		switch (bits & 56)
@@ -313,8 +358,36 @@ void shade()
 	colour.a = final_input(efg >> 8).b;
 }
 
+#ifdef HALO_VULKAN
+/* Each linear tap combines adjacent texels with the weights of
+the Xbox shadow filter. A half-scale pass only averages the centre. */
+vec3 shadow_blur()
+{
+	vec2 uv = gl_FragCoord.xy * uv_scale[0].xy;
+	float width = 2.0 * uv_scale[1].z;
+	vec3 sum = texture(images[0], uv).rgb * width;
+	for (int pair = 0; pair < int(uv_scale[1].z); pair++)
+	{
+		float step1 = float(2 * pair + 1);
+		float weight1 = width - step1;
+		float weight2 = max(weight1 - 1.0, 0.0);
+		float weight = weight1 + weight2;
+		vec2 delta = uv_scale[1].xy * (step1 + weight2 / weight);
+		sum += (texture(images[0], uv + delta).rgb + texture(images[0], uv - delta).rgb) * weight;
+	}
+	return sum / (width * width);
+}
+#endif
+
 void main()
 {
+#ifdef HALO_VULKAN
+	if ((features & 4096u) != 0)
+	{
+		colour = vec4(shadow_blur(), 1);
+		return;
+	}
+#endif
 	shade();
 #ifdef HALO_VULKAN
 	if ((features & 2) != 0) colour.a = mix(1, colour.a, reg[8].g);
