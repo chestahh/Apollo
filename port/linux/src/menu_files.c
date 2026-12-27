@@ -23,6 +23,9 @@ high-res HUD's are (hud_hires.c).
 #include "platform.h"
 #include "port_config.h"
 #include "xgpu.h"
+#ifdef HALO_VULKAN
+#include "texture_upload.h"
+#endif
 
 #include "expat.h"
 

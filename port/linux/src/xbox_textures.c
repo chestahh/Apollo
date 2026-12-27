@@ -1427,9 +1427,9 @@ BOOL xgpu_mcc_texture_upload(GLuint texture, GLenum target, struct xgpu_texture_
 	}
 	glBindTexture(target, texture);
 	xgpu_gl_state_invalidate();
-	/* The bridge owns a fresh texture for this whole mip chain. Allocate it
-	   once so the driver needn't redefine storage as each level arrives. */
-#ifndef HALO_GLES
+	/* Desktop GL allocates the mip chain here. Vulkan allocates all
+	levels on the first upload, using the converted pixels' BGRA format. */
+#if !defined(HALO_GLES) && !defined(HALO_VULKAN)
 	if (target == GL_TEXTURE_2D && !description->compressed &&
 		description->levels <= 1 + floor_log2(description->width > description->height ?
 			description->width : description->height))
@@ -1440,7 +1440,7 @@ BOOL xgpu_mcc_texture_upload(GLuint texture, GLenum target, struct xgpu_texture_
 	}
 #endif
 	/* WebGL has no texture swizzle; converted channels are ordered below. */
-#ifndef HALO_WEB
+#if !defined(HALO_WEB) && !defined(HALO_VULKAN)
 	{
 		GLint channels[4] = { GL_RED, GL_GREEN, GL_BLUE, GL_ALPHA };
 

@@ -18,7 +18,7 @@ def loading_pattern():
                           for c in (x % 256, y, 255 if (x // 32 + y // 24) % 2 else 0))
 
 
-def capture(exe, maps, output, vulkan, level, pacing=False, long_pacing=False):
+def capture(exe, maps, output, vulkan, level, pacing=False, long_pacing=False, transitions=False):
     output.mkdir()
     with TemporaryDirectory() as tmp:
         root = Path(tmp)
@@ -46,6 +46,9 @@ def capture(exe, maps, output, vulkan, level, pacing=False, long_pacing=False):
                    HALO_FIXED_STEP="1", HALO_NO_VSYNC="1", HALO_MAX_FPS="30", HALO_EXIT_AFTER="45",
                    HALO_GPU_STATS="1",
                    HALO_SCREENSHOT_DIR=str(output), HALO_SCREENSHOT_EVERY="20", SDL_AUDIO_DRIVER="dummy")
+        if transitions:
+            env.update(HALO_CAPTURE_TRANSITIONS="1", HALO_CUSTOM_EDITION_DISCOVERY="false",
+                       HALO_EXIT_AFTER="80")
         if pacing:
             env.update(HALO_SCREENSHOT_EVERY="0", HALO_MAX_FPS="-1", HALO_EXIT_AFTER="90")
             if long_pacing:
@@ -67,6 +70,11 @@ def capture(exe, maps, output, vulkan, level, pacing=False, long_pacing=False):
             raise RuntimeError(f"Renderer error. See {output / 'run.log'}")
         if (b"Vulkan:" if vulkan else b"OpenGL 4.") not in log:
             raise RuntimeError(f"Unexpected renderer. See {output / 'run.log'}")
+        if transitions:
+            menus = re.findall(rb"transition \d+ menu (\d+)", log)
+            debug = (output / "debug.txt").read_bytes()
+            if menus != b"0 0 1 1 0 1".split() or b"custom edition: refused 'custom_maps\\missing'" not in debug:
+                raise RuntimeError(f"Failed map transition. See {output}")
 
 
 def samples(directory):
@@ -135,9 +143,10 @@ def check_pacing(args, output):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    timing = parser.add_mutually_exclusive_group()
-    timing.add_argument("--pacing", action="store_true", help="Time 300 uncapped Blood Gulch frame intervals")
-    timing.add_argument("--long-pacing", action="store_true", help="Time 6,000 intervals on faster devices")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--pacing", action="store_true", help="Time 300 uncapped Blood Gulch frame intervals")
+    mode.add_argument("--long-pacing", action="store_true", help="Time 6,000 intervals on faster devices")
+    mode.add_argument("--transitions", action="store_true", help="Restart, unload and recover from a refused map")
     for name in ("opengl", "vulkan", "maps", "output"):
         parser.add_argument(name, type=Path)
     args = parser.parse_args()
@@ -149,6 +158,11 @@ def main():
         print(name, sha256((args.maps / name).read_bytes()).hexdigest())
     if args.pacing or args.long_pacing:
         return check_pacing(args, output)
+    if args.transitions:
+        for api, exe in (("gl", args.opengl), ("vk", args.vulkan)):
+            capture(exe, args.maps, output / api, api == "vk", True, transitions=True)
+            print(f"{api} restarted Blood Gulch, recovered from a refused map and returned to the menu")
+        return
     different = False
     for level in ("menu", "bloodgulch"):
         runs = []

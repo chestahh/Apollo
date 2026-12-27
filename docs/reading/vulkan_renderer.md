@@ -352,7 +352,10 @@ the SDK's 32-bit layer directory for diagnostics. On Linux use an i386
 loader, driver and layers for the 32-bit game. The current device needs
 Vulkan 1.3, dynamic rendering, sampled image array indexing, BC textures,
 D32 float with stencil, an SDR transfer destination and one queue that
-supports graphics and presentation.
+supports graphics and presentation. The prototype also requires
+`VK_EXT_non_seamless_cube_map` with `nonSeamlessCubeMap`. Without it
+the device cannot reproduce the desktop GL cube filter. On llvmpipe
+`VK_EXT_provoking_vertex` selects the last vertex as in GL when supported.
 
 ```sh
 python configure.py --release --portable --vulkan
@@ -417,6 +420,12 @@ validation errors. The count above four channel levels is diagnostic.
 One changed channel still fails. Compare the actual back buffers and
 inspect presentation separately. A matching tick and seeds cannot prove
 that every draw input was identical.
+
+Use the same command with `--transitions` and a fresh output directory to
+exercise map changes. It restarts Blood Gulch, returns to the menu, tries
+to load a missing Custom Edition map, checks the refusal and reloads
+Blood Gulch before returning to the menu. Both renderers must reach
+tick 60 in each scene in order. The test needs only the two Xbox maps.
 
 #### M4.2 Match the device state
 
@@ -716,17 +725,64 @@ In each pair the left half is OpenGL and the right half is Vulkan.
 | --- | --- |
 | ![Weapon edge before](../images/vulkan-weapon-edge-before.png) | ![Weapon edge after](../images/vulkan-weapon-edge-after.png) |
 
-Both Windows repeats matched within each renderer. The four loading
-images matched between renderers. The menu differed at 850, 828 and 831
-pixels and Blood Gulch at 2,132, 2,078 and 2,113. The largest gameplay
-channel difference was 15 at (357, 251) on all three ticks. Twenty pixels
-per tick differed by more than four levels and 19 of those positions
-recurred on every tick. Their cause is still unknown.
+After the vertex change the Windows menu still differed at 850, 828
+and 831 pixels and Blood Gulch at 2,132, 2,078 and 2,113. The largest
+gameplay channel difference was 15 at (357, 251) on all three ticks.
+The coordinates matched. The Vulkan sampler blended across cube faces,
+whereas desktop GL filtered within the selected face. Changing just this
+sampler flag removed every Blood Gulch difference. The presentation test
+now samples near the edge of a white face next to a black face. It failed
+with the old filter.
 
-Linux menu differences fell to 28,707, 28,016 and 28,041
-pixels. Blood Gulch still differed at 52,555, 52,180 and 52,548. Linux
-loading images also differed. The largest Linux gameplay difference was
-15 levels. Both platforms failed exact comparison.
+At tick 60 the sample at (357, 251) changed from RGB (71, 58, 39) to
+the OpenGL value (86, 68, 45). Each crop shows OpenGL, Vulkan and
+the absolute channel differences amplified 16 times, from left to right.
+
+| Before the cube filter change | After the change |
+| --- | --- |
+| ![Cube edge before](../images/vulkan-cube-filter-before.png) | ![Cube edge after](../images/vulkan-cube-filter-after.png) |
+
+Two menu pixels still differed by one level. Rounding the vertex
+multiply-add once for the diffuse and specular outputs removed those
+differences. Applying it to temporary registers too changed the weapon
+geometry, so position calculations retain their previous rounding.
+Both Windows repeats matched exactly across renderers on all four loading
+frames and six menu and gameplay captures.
+
+On Linux the cube filter alone left 1,193 menu pixels and 2,132 Blood
+Gulch pixels different at tick 60. Selecting the last vertex as in GL
+matched the loading frames and reduced those counts to 266 and 181.
+The remaining errors appeared in the samples before the register
+combiners. A direct lookup without projection matched the menu.
+
+The vertex decoder tracks which texture coordinates retain the initial
+W of one. For Mesa llvmpipe only, the fragment pipeline uses one directly
+in the projection for those coordinates. Interpolating the constant and
+then dividing by it changed the colour by up to two levels. Applying
+the same shortcut on the GeForce introduced 921 different Blood Gulch
+pixels at tick 60, so other drivers keep the interpolated divisor.
+Fixed-function draws and programs that write W retain projection.
+Both Linux repeats matched exactly on all ten comparisons. The decoder
+test checks the masks for all four coordinates, including a partial
+write after a W write.
+
+Run the same two capture executables with `--transitions` and a fresh
+output directory to check map changes. The test restarts Blood Gulch,
+returns to the menu, requests a missing Custom Edition map and checks
+the refusal in the game's log. It then reloads Blood Gulch, returns to
+the menu and quits. Both renderers completed that sequence on Windows
+and Linux.
+
+A longer Windows run exposed two calls into GL without a context.
+Unloading the menu deleted its artwork through GL. Loading an MCC map
+created textures through GL. Both now use the selected renderer's
+texture functions. The desktop GL path still allocates the mip chain
+before upload and sets the channel order. Vulkan allocates it on the
+first upload. The Windows Vulkan run also went from Blood Gulch to
+Snowcast (Custom Edition) and back, then to Bigass Tropical (MCC) and
+back in the same process. Each map reached tick 65 and the game
+returned to the menu without a validation error. This checks texture
+lifetime. The additional maps have no image comparison in this test.
 
 The M4.6 review against AGENTS.md and CODINGSTANDARDS.md covered the
 branch relative to testing, including new files, build tools, fixtures
@@ -740,7 +796,7 @@ a host write, a remap and failed protection. Android and web builds linked
 after the shared header change. OpenGL remains the default. No game,
 tag, map format or network code changed.
 
-**M4 remains open for exact image parity and physical display checks.**
+**M4 remains open for performance and presentation checks.**
 The hidden-window checks do not measure scanout, minimisation, fullscreen
 transitions or display loss. The live Vulkan path renders single-sample
 SDR with a vertex interpreter for longer programs. Shader warm-up and batching still need

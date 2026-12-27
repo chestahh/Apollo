@@ -42,6 +42,32 @@ CAPTURE = """{
                 }
             }
         }
+        else if (getenv("HALO_CAPTURE_TRANSITIONS"))
+        {
+            extern unsigned char game_time_menu_scene(void);
+            extern void main_set_map_name(const char *);
+            extern void main_reset_map(void);
+            extern void main_goto_main_menu(void);
+            static long previous = -1;
+            static int step;
+
+            /* Wait for the new scene's clock. A fade can leave the
+            old scene drawing for several more ticks. */
+            if (tick == 60 && previous != tick && !feedback)
+            {
+                platform_log("transition %d menu %d", step, game_time_menu_scene());
+                switch (step++)
+                {
+                case 0: main_reset_map(); break;
+                case 1: main_goto_main_menu(); break;
+                case 2: main_set_map_name("custom_maps\\\\missing"); break;
+                case 3: main_set_map_name("levels\\\\test\\\\bloodgulch\\\\bloodgulch"); break;
+                case 4: main_goto_main_menu(); break;
+                case 5: platform_request_quit(); break;
+                }
+            }
+            if (!feedback) previous = tick;
+        }
         else
         {
             if (tick == 60 || tick == 100 || tick == 140 || (tick < 0 && feedback && ++loading <= 2))
