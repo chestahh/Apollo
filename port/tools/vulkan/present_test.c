@@ -137,6 +137,85 @@ static void stripe(unsigned x, unsigned channel, unsigned group)
 	vulkan_submit(&draw, &state);
 }
 
+/* Redraw each stripe from a point inside itself. A white substitute
+or a copy left over from the previous frame changes the colours. */
+static void sample_target(unsigned image, unsigned x, unsigned level, int alpha)
+{
+	struct vulkan_draw draw = {0};
+	struct vulkan_state state = {0};
+	struct draw_vertex *vertices;
+	uint16_t *indices;
+	unsigned i;
+
+	draw.texture[0] = image;
+	draw.sampler[0].mip = level != 0;
+	draw.sampler[0].minimum_lod = level;
+	draw.viewport[0] = x;
+	draw.viewport[2] = draw.viewport[3] = 32;
+	draw.far_z = 1;
+	draw.pipeline.topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
+	draw.pipeline.colour = 15;
+	state.shader.modes = 1;
+	state.shader.abcd = (alpha ? 0x18 : 8) << 8;
+	state.uv[0][0] = state.uv[0][1] = 1;
+	vertices = vulkan_vertices(3, sizeof(*vertices), 0, &indices);
+	SDL_memset(vertices, 0, 3 * sizeof(*vertices));
+	for (i = 0; i < 3; i++)
+	{
+		vertices[i].value[0][0] = i == 1 ? 3 : -1;
+		vertices[i].value[0][1] = i == 2 ? 3 : -1;
+		vertices[i].value[0][3] = 1;
+		vertices[i].value[9][0] = x ? 0.75f : 0.25f;
+		vertices[i].value[9][1] = 0.5f;
+		vertices[i].value[9][3] = 1;
+	}
+	vulkan_submit(&draw, &state);
+}
+
+static int shadow_maps(void)
+{
+	static const float black[4] = { 0, 0, 0, 0.25f };
+	static const float white[4] = { 1, 1, 1, 1 }, red[4] = { 1, 0, 0, 1 };
+	unsigned scale;
+
+	for (scale = 2; scale <= 8; scale *= 2)
+	{
+		unsigned width = 128 * scale;
+		unsigned blur = scale < 4 ? scale : scale / 2;
+		unsigned source = vulkan_target(1, width, width, 0, scale, 0);
+		unsigned dest = vulkan_target(2, 128 * blur, 128 * blur, 0, blur, 1);
+		unsigned alpha = vulkan_target(3, 32, 32, 0, 0, 0);
+		SDL_Surface *picture;
+		Uint8 r, g, b, a;
+		int valid;
+		char path[32];
+
+		vulkan_bind(source, 0);
+		vulkan_clear(1, black, 0, 0, 0, 0, width, width);
+		vulkan_clear(1, white, 0, 0, 0, 0, width / 2 + 1, width - 5);
+		vulkan_clear(1, red, 0, 0, width - 7, 1, 7, width - 1);
+		vulkan_bind(dest, 0);
+		vulkan_clear(1, black, 0, 0, 0, 0, width, width);
+		if (!vulkan_shadow_blur(source, dest)) return 1;
+		SDL_snprintf(path, sizeof(path), "shadow-%u.bmp", scale);
+		vulkan_back_buffer(dest, path);
+		vulkan_present();
+		vulkan_bind(alpha, 0);
+		sample_target(dest, 0, 0, 1);
+		vulkan_back_buffer(alpha, "alpha.bmp");
+		vulkan_present();
+		picture = SDL_LoadBMP("alpha.bmp");
+		valid = picture && SDL_ReadSurfacePixel(picture, 16, 16, &r, &g, &b, &a) && r == 64 && g == r && b == r;
+		SDL_DestroySurface(picture);
+		if (!valid)
+		{
+			SDL_Log("Classic blur changed alpha at scale %u", scale);
+			return 1;
+		}
+	}
+	return 0;
+}
+
 static int check_picture(const char *path, unsigned first)
 {
 	SDL_Surface *picture = SDL_LoadBMP(path);
@@ -164,13 +243,15 @@ int main(int argc, char **argv)
 	static const uint32_t fill[] = { 0xff000000, 0x000000ff };
 	/* BC2. The first two texels are transparent white and opaque black. */
 	static const uint32_t blank[4] = {0}, colour[] = { 0xf0, 0, 0xffff, 4 };
-	unsigned i;
+	uint64_t counted[3] = {0};
+	unsigned i, samples[3] = {0, 0, 1};
 
 	if (argc != 2 || !SDL_Init(SDL_INIT_VIDEO)) return 1;
 	window = SDL_CreateWindow("Vulkan presentation", 320, 240, SDL_WINDOW_VULKAN | SDL_WINDOW_HIDDEN);
 	if (!window) return 1;
 	atexit(close_window);
 	if (!vulkan_initialize(window, SDL_atoi(argv[1]), 1)) return 1;
+	if (!SDL_strcmp(argv[1], "--shadows")) return shadow_maps();
 	mask = vulkan_texture();
 	/* Read the fill order from alpha. Later reuse the texture name
 	for ordinary artwork with the opposite values in RGB. */
@@ -182,6 +263,7 @@ int main(int argc, char **argv)
 	for (i = 0; i < 120; i++)
 	{
 		unsigned source, feedback, depth;
+		unsigned left, right, large;
 		const char *path = i % 30 == 29 ? "feedback.bmp" : NULL;
 
 		if (!(i % 30))
@@ -201,17 +283,87 @@ int main(int argc, char **argv)
 		if (i % 7 == 0)
 		{
 			vulkan_reset_targets();
-			if (vulkan_target_find(1) || vulkan_target_find(2) || vulkan_target_find(3)) return 1;
+			if (vulkan_target_find(1, 0, 0) || vulkan_target_find(2, 0, 0) || vulkan_target_find(3, 0, 0)) return 1;
 		}
-		source = vulkan_target(1, 64, 32, 0);
-		depth = vulkan_target(2, 64, 32, 1);
-		feedback = vulkan_target(3, 32, 32, 0);
+		source = vulkan_target(1, 64, 32, 0, 0, 0);
+		depth = vulkan_target(2, 64, 32, 1, 0, 0);
+		if (vulkan_target_find(2, 0, 0)) return 1;
+		feedback = vulkan_target(3, 32, 32, 0, 0, 0);
+		left = vulkan_target(4, 32, 32, 0, 1, 0);
+		right = vulkan_target(4, 32, 32, 0, 1, 1);
+		large = vulkan_target(4, 64, 64, 0, 2, 0);
+		if (left == right || left == large || right == large ||
+			vulkan_target_find(4, 1, 0) != left || vulkan_target_find(4, 1, 1) != right ||
+			vulkan_target_find(4, 2, 0) != large) return 1;
 		vulkan_bind(source, depth);
+		if (!(i / 30 % 2))
+		{
+			/* The first test at slot zero passes no samples. The next
+			one covers half a stripe and reports four samples per pixel. */
+			vulkan_clear(VK_IMAGE_ASPECT_DEPTH_BIT, NULL, 0, 0, 0, 0, 64, 32);
+			vulkan_visibility_begin();
+			stripe(0, 0, i / 30);
+			vulkan_visibility_end(0, i * 2 + 1, 1);
+			vulkan_visibility_begin();
+			stripe(0, 0, i / 30);
+			vulkan_visibility_end(2, i + 1, 1);
+			vulkan_clear(VK_IMAGE_ASPECT_DEPTH_BIT, NULL, 0.5f, 0, 0, 0, 16, 32);
+			vulkan_visibility_begin();
+			stripe(0, 0, i / 30);
+			vulkan_visibility_end(0, i * 2 + 2, 4);
+		}
 		vulkan_clear(VK_IMAGE_ASPECT_DEPTH_BIT, NULL, 0.5f, 0, 0, 0, 64, 32);
+		vulkan_visibility_begin();
 		stripe(0, (i + i / 30) % 3, i / 30);
 		stripe(32, (i + i / 30 + 1) % 3, i / 30);
+		vulkan_visibility_end(1, i + 1, 1);
+		if (i == 10)
+		{
+			unsigned j;
+
+			/* A test larger than the pool must never publish a partial
+			result over the last fully occluded one. */
+			vulkan_visibility_begin();
+			for (j = 0; j < 4097; j++) stripe(0, 0, 0);
+			vulkan_visibility_end(2, i + 1, 1);
+		}
+		sample_target(source, 0, 0, 0);
+		sample_target(source, 32, 0, 0);
 		vulkan_copy(source, feedback, 32);
+		{
+			/* Black level zero, rendered stripes at level one and
+			a generated level two. The stripes change every frame. */
+			static const float black[4] = {0};
+			unsigned levels[] = { large, feedback, 0 };
+			unsigned texture;
+
+			vulkan_bind(large, 0);
+			if (i % 7 == 0 || i % 5 == 1) vulkan_clear(1, black, 0, 0, 0, 0, 64, 64);
+			texture = vulkan_target_mips(levels, 3, 64, 64);
+			if (texture == large || texture != vulkan_target_mips(levels, 3, 64, 64)) return 1;
+			vulkan_bind(source, depth);
+			sample_target(texture, 0, 1, 0);
+			sample_target(texture, 32, 2, 0);
+			vulkan_copy(source, feedback, 32);
+		}
+		if (i % 5 == 0)
+		{
+			vulkan_evict_shadows(1);
+			if (vulkan_target_find(4, 1, 0) != left || vulkan_target_find(4, 1, 1) ||
+				vulkan_target_find(4, 2, 0) || vulkan_target_find(3, 0, 0) != feedback) return 1;
+		}
 		vulkan_back_buffer(feedback, path);
+		vulkan_visibility_read(samples, counted);
+		if ((counted[0] && ((counted[0] & 1) || samples[0] != 128)) ||
+			(counted[1] && samples[1] != 2048) || counted[1] > i ||
+			(counted[2] && samples[2]) ||
+			(i == 119 && (counted[0] <= 120 || counted[1] <= 90 || counted[2] <= 60)))
+		{
+			SDL_Log("Visibility tests %u, %u and %u returned %u, %u and %u samples",
+				(unsigned)counted[0], (unsigned)counted[1], (unsigned)counted[2],
+				samples[0], samples[1], samples[2]);
+			return 1;
+		}
 		vulkan_present();
 		if (path && !check_picture(path, (i + i / 30) % 3)) return 1;
 	}

@@ -4051,6 +4051,9 @@ long halo_screen_commit(void)
 			shadow_reuse = reuse;
 			shadow_scale_current = 0;
 			shadow_slots_evicted = TRUE;
+#ifdef HALO_VULKAN
+			if (vulkan_ready) vulkan_evict_shadows(shadow_scale_maximum());
+#endif
 			render_targets_evict();
 			shadow_slots_evicted = FALSE;
 			shadow_slots_freed++;
@@ -4325,6 +4328,14 @@ static BOOL visibility_readback_gl_ok(const char *phase)
 
 void WINAPI D3DDevice_BeginVisibilityTest(void)
 {
+#ifdef HALO_VULKAN
+	if (vulkan_ready && !device.visibility_test_active)
+	{
+		device.visibility_test_active = TRUE;
+		vulkan_visibility_begin();
+	}
+	return;
+#endif
 	if (!device.gl_ready || device.visibility_test_active)
 		return;
 	/* the test's slot is given only when it ends */
@@ -4376,12 +4387,20 @@ HRESULT WINAPI D3DDevice_EndVisibilityTest(DWORD index)
 	GLuint scratch;
 #endif
 
+#ifdef HALO_VULKAN
+	if (!vulkan_ready || !device.visibility_test_active)
+#else
 	if (!device.gl_ready || !device.visibility_test_active)
+#endif
 		return S_OK;
 	device.visibility_test_active = FALSE;
 	index %= VISIBILITY_TEST_SLOTS;
 	/* (numbered whether its count will come or not) */
 	test = ++device.visibility_ended[index];
+#ifdef HALO_VULKAN
+	vulkan_visibility_end(index, test, target_scale[0] * target_scale[1]);
+	return S_OK;
+#endif
 #ifdef HALO_GLES
 	if (xgpu_capabilities.atomic_counters)
 	{
@@ -4450,6 +4469,10 @@ HRESULT WINAPI D3DDevice_GetVisibilityTestResult(DWORD index, UINT *result, ULON
 	if (time_stamp)
 		*time_stamp = 0;
 	index %= VISIBILITY_TEST_SLOTS;
+#ifdef HALO_VULKAN
+	if (result) *result = vulkan_ready ? device.visibility_known[index] : 0;
+	return S_OK;
+#endif
 	if (!device.gl_ready || !device.query_pending[index])
 	{
 		if (result)
@@ -9564,7 +9587,10 @@ half size first, and blurred at that size. FALSE where it is not drawn so:
 the game's passes draw it. */
 int halo_shadow_map_blur(const void *source, const void *destination)
 {
-#ifdef HALO_GLES
+#ifdef HALO_VULKAN
+	if (!vulkan_ready || !source || !destination) return FALSE;
+	return vulkan_shadow_blur(vulkan_surface(source), vulkan_surface(destination));
+#elif defined(HALO_GLES)
 	(void)source;
 	(void)destination;
 	return FALSE;
@@ -10060,7 +10086,7 @@ static BOOL front_buffer_ready(void)
 	}
 #ifdef HALO_VULKAN
 	if (!device.front_buffer_taken || device.front_buffer_taken != device.frame ||
-		!vulkan_target_find(device.front_buffer.Data))
+		!vulkan_target_find(device.front_buffer.Data, 0, 0))
 	{
 		const float black[4] = { 0, 0, 0, 1 };
 
@@ -10187,6 +10213,7 @@ void WINAPI D3DDevice_Present(CONST RECT *source_rectangle, CONST RECT *destinat
 			*config_string("debug.screenshot_directory"))
 			snprintf(path, sizeof(path), "%s/frame%05lu.bmp", config_string("debug.screenshot_directory"), device.frame);
 		vulkan_back_buffer(vulkan_surface(&device.back_buffer), *path ? path : NULL);
+		vulkan_visibility_read(device.visibility_known, device.visibility_counted);
 		platform_video_swap();
 		hud_hires_mod_end_frame();
 		memory_watch_begin_frame();

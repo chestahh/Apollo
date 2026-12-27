@@ -114,7 +114,9 @@ void execute_instruction(uvec4 instruction)
 	{
 		uint row = (instruction.z & 255) - 32;
 		vec4 delta = c[row + 1] - c[row];
-		reversed_z = m == 6 ? dot(a.xyz, delta.xyz) + delta.w : dot(a, delta);
+		/* The mirror plane clips triangles here. Accumulate the reversed
+		   row in the same order as the other position components. */
+		reversed_z = mac(m, a, delta, vec4(0)).x;
 		reversed_rows = true;
 	}
 	if (s == 3 && (instruction.w & 255) == 12)
@@ -141,9 +143,10 @@ void execute_instruction(uvec4 instruction)
 		uint output_index = (bits >> 7) & 15;
 		vec4 value = from_ilu ? scalar : product;
 #ifdef HALO_VULKAN
-		/* GL rounds the diffuse and specular MAD once. Keep the
+		/* GL rounds colour and texture coordinate MADs once. Keep the
 		temporary result separate for invariant position transforms. */
-		if (!from_ilu && m == 4 && (output_index == 3 || output_index == 4))
+		if (!from_ilu && m == 4 && (output_index == 3 || output_index == 4 ||
+			(output_index >= 9 && output_index <= 12)))
 			value = fma(a, b, d);
 #endif
 		masked_write(o[output_index], bits >> 12, value);
@@ -153,7 +156,8 @@ void execute_instruction(uvec4 instruction)
 #ifdef HALO_VULKAN
 /* Resolve short programs at pipeline creation. Longer programs use
 the same instruction handler with operands from the uniform block. */
-layout(constant_id=0) const uint length_hint = 0;
+layout(constant_id=0) const uint program_flags = 0;
+const uint length_hint = program_flags & 65535u;
 #define FOUR(n) STEP(n,0) STEP(n,1) STEP(n,2) STEP(n,3)
 #define PROGRAM FOUR(0) FOUR(4) FOUR(8) FOUR(12) FOUR(16) FOUR(20) \
 	FOUR(24) FOUR(28) FOUR(32) FOUR(36) FOUR(40) FOUR(44)
@@ -215,6 +219,20 @@ void main()
 #endif
 	if (!(abs(clip_position.w) > 0)) clip_position = vec4(0, 0, 0, -1);
 	gl_Position = control.y != 0 ? attribute_register(0) : clip_position;
+#ifdef HALO_VULKAN
+	/* Mesa's GL framebuffer includes the bottom edge. Move ties just
+	past half a raster step. A strip marks only connected endpoints. */
+	bool fan = (program_flags & 65536u) != 0 && gl_Position.w == 1;
+	bool edge = (program_flags & 131072u) != 0 && attribute_value[15].x < 0;
+	if ((fan || edge) && formats.w != 0 && gl_Position.w > 0)
+	{
+		float h = float(formats.w) * 0.5;
+		float y = h - gl_Position.y / gl_Position.w * h;
+		float centre_y = floor(y) + 0.5;
+		if (fan ? y == centre_y : abs(y - centre_y) <= 1.0 / 512.0)
+			gl_Position.y = (h - centre_y - 0.002) / h * gl_Position.w;
+	}
+#endif
 	gl_PointSize = 1;
 	diffuse = clamp(o[3], 0, 1);
 	specular = clamp(o[4], 0, 1);

@@ -1,5 +1,6 @@
 """Build a private, fixed-input copy of the configured desktop renderer for check_game.py."""
 
+import argparse
 import os
 from pathlib import Path
 import shutil
@@ -103,13 +104,93 @@ def instrument(graph, build, scratch, source, *changes, prefix=""):
             " -I" + source.parent.as_posix() + graph[flags:])
 
 
+PASSES = {
+    "render_sky()": "sky",
+    "render_objects()": "objects",
+    "structure_render_lightmaps()": "lightmaps",
+    "render_object_shadows()": "shadows",
+    "structure_render_diffuse_texture()": "diffuse",
+    "lights_render_specular()": "decals",
+    "structure_render_reflection_mirrors()": "mirrors",
+    "structure_render_reflections()": "reflections",
+    "structure_render_fog()": "fog",
+    "render_particles()": "particles",
+    "rasterizer_transparent_geometry_draw(TRUE)": "water",
+    "rasterizer_transparent_geometry_draw(FALSE)": "transparent",
+    "structure_render_fog_screen()": "fogscreen",
+    "rasterizer_lens_flares_draw()": "flares",
+    "interface_draw_screen()": "interface",
+    "rasterizer_screen_flash()": "flash",
+}
+
+
+def effects(graph, build, scratch, vulkan):
+    hooks = []
+    for call, label in PASSES.items():
+        marker = f"\t\t{call};"
+        capture = f'capture_effect("{label}", rasterizer_target, render.window_index);'
+        # The primary and secondary decal layers end just before specular lighting.
+        if label == "decals":
+            hooks.append((marker, "\t\t" + capture + "\n" + marker, 1))
+        else:
+            hooks.append((marker, marker + "\n\t\t" + capture, 1))
+    graph = instrument(graph, build, scratch, "source/render/render.c", *hooks,
+                       prefix="extern void capture_effect(const char *, int, int);\n")
+    # Supply a known flash at the window boundary without damaging a player.
+    marker = "struct render_screen_flash *screen_flash)\n{"
+    flash = """
+    if (capture_fire() && game_time_initialized() && game_time_get() == 100)
+    {
+        screen_flash->type = _render_screen_flash_type_lighten;
+        screen_flash->intensity = 0.25f;
+        screen_flash->color.alpha = 1.f;
+        screen_flash->color.red = 1.f;
+        screen_flash->color.green = 0.5f;
+        screen_flash->color.blue = 0.f;
+        return;
+    }"""
+    graph = instrument(graph, build, scratch, "source/effects/player_effects.c", (marker, marker + flash, 1),
+                       prefix="extern int capture_fire(void);\n")
+    # Aim down and hold the trigger. Use the game's firing, impact and particle paths.
+    marker = "player_control_action_test_check_reset_input_blob(input);"
+    fire = """if (game_time_initialized() && capture_fire())
+    {
+        long tick = game_time_get();
+        if (tick >= 60 && tick < 70) input->facing_delta.pitch = -0.08f;
+        if (tick >= 80 && tick < 110)
+        {
+            input->primary_trigger = 1.f;
+            SET_FLAG(input->unit_control_flags, _unit_control_weapon_primary_trigger_bit, TRUE);
+        }
+    }
+    """
+    graph = instrument(graph, build, scratch, "source/game/player_control.c", (marker, fire + marker, 1),
+                       prefix="extern int capture_fire(void);\n")
+    # Particle sprites are queued here and drawn later with the transparent geometry.
+    graph = instrument(graph, build, scratch, "source/render/render_particles.c",
+                       ("built_particle_count++;", "built_particle_count++; capture_particle_count++;", 1),
+                       prefix="extern unsigned capture_particle_count;\n")
+    if vulkan:
+        source = Path(__file__).with_name("capture_effects_vk.inl").read_text(encoding="utf-8")
+        present = "void vulkan_present(void)"
+        graph = instrument(graph, build, scratch, "port/linux/vulkan/vulkan.c",
+                           (present, source + "\n" + present, 1),
+                           ("if (present_thread && !vsync", "if (!snapshot_count && present_thread && !vsync", 1),
+                           ("if (statistics && ++presents", "save_snapshots();\n\tif (statistics && ++presents", 1))
+    return graph
+
+
 def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--effects", action="store_true", help="Capture each view at tick 100 and log visibility tests")
+    args = parser.parse_args()
     graph = Path("build.ninja").read_text(encoding="utf-8")
     windows = os.name == "nt"
     platform = "windows" if windows else "linux"
     build = Path("build") / platform
     vulkan = f"rule {platform}_vulkan_shader" in graph
-    output = Path("build/vulkan") / (platform + ("-vk" if vulkan else "-gl") + "-capture")
+    suffix = "-effects" if args.effects else "-capture"
+    output = Path("build/vulkan") / (platform + ("-vk" if vulkan else "-gl") + suffix)
     output.mkdir(parents=True, exist_ok=True)
     exe = "OpenCE.exe" if windows else "opence"
     shaders = ["draw.vert.spv", "draw.frag.spv", "draw.depth.frag.spv"] if vulkan else []
@@ -134,9 +215,16 @@ def main():
         graph = instrument(graph, build, scratch, "source/interface/progress_bar.c",
                            ("last_t= progress;", "progress= 0.5f;\n\tlast_t= progress;", 1),
                            ("current_time= GetTickCount();", "current_time= 10000;", 1))
-        graph = instrument(graph, build, scratch, "port/linux/src/d3d8_gl.c",
-                           ('if (screenshot_every < 0)\n\t\tscreenshot_every = config_integer("debug.screenshot_every");',
-                            CAPTURE, 1))
+        hook = 'if (screenshot_every < 0)\n\t\tscreenshot_every = config_integer("debug.screenshot_every");'
+        capture = CAPTURE
+        changes = []
+        if args.effects:
+            graph = effects(graph, build, scratch, vulkan)
+            source = Path(__file__).with_name("capture_effects.inl").read_text(encoding="utf-8")
+            write = "static void write_screenshot(struct render_target_entry *target)"
+            changes.append((write, source + "\n" + write, 1))
+            capture = capture.replace("screenshot_every = 0;", "capture_visibility(tick);\n        screenshot_every = 0;")
+        graph = instrument(graph, build, scratch, "port/linux/src/d3d8_gl.c", *changes, (hook, capture, 1))
         graph = graph.replace(str(build / exe), str(output / exe))
         ninja = scratch / "capture.ninja"
         ninja.write_text(graph, encoding="utf-8")

@@ -350,7 +350,7 @@ beside the game executable when staging a build.
 Use the usual desktop toolchain and SDL3 dependencies. On Windows use
 the SDK's 32-bit layer directory for diagnostics. On Linux use an i386
 loader, driver and layers for the 32-bit game. The current device needs
-Vulkan 1.3, dynamic rendering, sampled image array indexing, BC textures,
+Vulkan 1.3, dynamic rendering, precise occlusion queries, sampled image array indexing, BC textures,
 D32 float with stencil, an SDR transfer destination and one queue that
 supports graphics and presentation. The prototype also requires
 `VK_EXT_non_seamless_cube_map` with `nonSeamlessCubeMap`. Without it
@@ -877,6 +877,125 @@ warm-up and batching still need comparison in heavy scenes. Later
 milestones cover the remaining effects, dynamic lighting and Modern
 shadows. The twelve M0 performance targets remain unchanged and
 unmeasured on this build.
+
+### M5 Render targets and Classic effects
+
+The desktop device keeps the game's render order. A texture lookup checks
+the selected Classic shadow slot and scale before ordinary colour surfaces.
+A draw that samples its own output snapshots the previous pixels once, even
+if two stages read them. The copy belongs to the target and retires with it.
+The water renderer writes successive mip levels to separate surfaces.
+Vulkan copies the levels from the first changed generation and builds only
+the missing tail. Repeated draws reuse the assembled texture.
+
+The presentation test draws two stripes and samples the active colour
+target. The previous implementation substituted white. The test checks
+every pixel, including the boundary between stripes.
+
+| Before | After |
+| --- | --- |
+| ![White fallback](../images/vulkan-feedback-before.png) | ![Blue and red stripes](../images/vulkan-feedback-after.png) |
+
+Classic shadows use the desktop GL filter's black border, optional reduction
+and two separable passes. The filter writes RGB and preserves destination
+alpha. One scratch image per scale serves all slots. With the desktop
+presentation test built, run it with `--shadows` from its staging directory,
+then run `python port/tools/vulkan/check_shadows.py <staging-directory>`
+from the checkout with ModernGL installed. This compiles the actual desktop
+GL filter and compares every channel of the three RGB captures. The native
+test checks alpha separately.
+
+Flare tests count passing samples across all draws in each test. A batch
+records the slot, test number and target scale. At presentation, Vulkan
+checks older submissions in order and publishes only completed results.
+While the device is busy the game retains the last known count. If a query
+pool fills within a test, discard the partial result. No flare waits for
+the GPU to finish the current frame.
+
+#### Rounding and coverage
+
+The first different pass helps separate sampling differences from missing
+geometry. On the GeForce, signed texture components and the order of the
+multiply-adds changed which cube texel the water sampled. On llvmpipe,
+rounding the mip bias and wrapping negative coordinates before filtering
+changed samples. Preserve the GL order of operations and the side of a
+subtexel tie on the affected sampler axes.
+
+On Mesa 25.0.7, the same projected vertices produced different coverage
+when a horizontal edge crossed pixel centres. GL included the bottom edge
+and Vulkan included the top. This moved one row of a motion sensor blip
+and put three model pixels over the sky. Moving every vertex near a pixel
+centre also changed unrelated surfaces. The software path checks exact
+ties for screen-space fans. For skinned triangle strips it checks connected
+endpoints and supplies the marked rows only on draws with a tie. The
+vertex shader checks the projected position again. This keeps the normal
+vertex streams on hardware and avoids a geometry stage, which changed
+interpolation on the software driver.
+
+#### Comparing the effects
+
+Run `python port/tools/vulkan/build_capture.py --effects` once after
+configuring each renderer. Use separate output directories for each run.
+The Windows command from the checkout is
+
+```sh
+python port/tools/vulkan/check_game.py --effects build/vulkan/windows-gl-effects/OpenCE.exe build/vulkan/windows-vk-effects/OpenCE.exe <maps> <output>
+```
+
+On Linux use `build/vulkan/linux-gl-effects/opence` and
+`build/vulkan/linux-vk-effects/opence`. Supply the local Xbox UI, Blood
+Gulch, Beaver Creek, Chill Out, Derelict (`carousel`), Sidewinder,
+`a30`, `b30` and `c40` caches. Keep the output local.
+
+The private builds record 16 RGBA images per view on tick 100, including
+the secondary view on Two Betrayals and every split on Blood Gulch.
+Particle submission queues sprites for the later transparency pass. A
+second Chill Out run aims down and fires, checks sprite submission and
+visible impact decals, and supplies a known flash to the window on tick
+100. The test changes only temporary source copies. It compares two runs
+per renderer, the two random streams, the pass images, final RGB at ticks
+60, 100 and 140 and each visibility slot's history. Slot numbers depend
+on process addresses, so compare the histories with their multiplicities.
+These builds read back intermediate surfaces and cannot measure frame time.
+
+All 12 cases matched in two runs per renderer on Windows with a GeForce
+RTX 5070 Ti and on Linux i386 with Mesa llvmpipe 25.0.7. Each sweep
+compared 304 intermediate RGBA images, 36 final RGB images and 60
+visibility histories. Two Betrayals contributed 32 of the images and
+40 histories. The Windows firing case submitted 353 particle sprites.
+The regular menu and Blood Gulch comparison matched all ten images on
+both systems. Both renderers restarted Blood Gulch, recovered from a
+refused map and returned to the menu. The Classic shadow test matched
+OpenGL at scales 2, 4 and 8.
+
+Windows ran OpenCE.exe with threaded optimisation confirmed for OpenGL.
+Linux ran under Xvfb in an offline guest with software rendering. These
+are Classic effects checks at 640 by 480. The twelve M0 performance
+targets remain separate.
+
+#### Classic frame times
+
+Use the regular capture builds and `check_game.py --long-pacing` for
+uncapped Blood Gulch on Windows. Two pairs in each order gave four runs
+of 6,000 gameplay intervals per renderer. The table uses the number of
+frames divided by elapsed time, including the longest frame. The samples
+measure the game loop with VSync off. They cannot measure display latency.
+
+| Windows | FPS by run | Overall FPS | p99 ms | Longest ms | Time below 240 FPS |
+| --- | --- | ---: | ---: | ---: | ---: |
+| OpenGL | 2420, 2535, 2393, 2551 | 2473 | 0.681 | 7.743 | 7.743 ms |
+| Vulkan | 2817, 2842, 2862, 2875 | 2849 | 0.581 | 1.368 | 0 ms |
+
+With a 240 FPS limit, 300 intervals averaged 239.97 FPS on GL and
+240.01 on Vulkan. The capped p99 was 4.375 ms on GL and 4.519 ms on
+Vulkan. Requesting VSync in the hidden window exercised the unfocused
+limiter and immediate presentation on Vulkan.
+
+On Linux the same offline guest used a fixed set of host cores for
+two 300-interval runs per renderer. GL averaged 39.9 and 39.8 FPS,
+Vulkan 42.8 and 41.2. The p99 was 25.969 and 25.941 ms on GL, 24.476
+and 25.103 ms on Vulkan. Vulkan had the longest single interval at
+40.513 ms against 37.860 on GL. Both held the 30 FPS cap on average.
 
 ## Device and frame lifetime
 
