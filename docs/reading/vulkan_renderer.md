@@ -678,6 +678,8 @@ FPS is total frames divided by elapsed time. The percentiles use nearest
 rank. These are application intervals at 640 by 480, including queue
 waits. They cannot establish scanout timing or sustained combat performance.
 
+These runs preceded the final sampling fixes.
+
 | System | Renderer | FPS, runs 1 and 2 | 95th percentile (ms) | 99th percentile (ms) |
 | --- | --- | ---: | ---: | ---: |
 | Windows, RTX 5070 Ti | OpenGL | 2253.9 / 2222.5 | 0.663 / 0.695 | 0.802 / 0.941 |
@@ -784,25 +786,97 @@ back in the same process. Each map reached tick 65 and the game
 returned to the menu without a validation error. This checks texture
 lifetime. The additional maps have no image comparison in this test.
 
+Custom Edition also assigns different channel orders to multipurpose
+textures and HUD meters. The Vulkan upload used to ignore those orders.
+The image view now uses the same channel table as GL. When the order
+changes, the previous image stays alive until the frame fence signals.
+In the presentation test, two texels hold opposite masks in RGB and
+alpha. The test reads alpha first, then reuses the name for two BC2
+uploads. Only the second upload has the expected RGB mask. Ignoring
+the channel order failed the first image comparison.
+
+Both desktop builds also started a dedicated server on loopback with
+the dummy video driver and no shaders in the game directory. On Windows
+and Linux the status file reported a lobby, `sv_status` listed the
+rotation and `quit` exited successfully without opening a renderer.
+
+The following runs include the sampling fixes. Selecting the last
+vertex on the GeForce as well as llvmpipe produced only 2,135.6 and
+2,215.1 FPS on Vulkan against 2,410.1 and 2,378.8 on OpenGL. The GeForce
+matched without that change. Only llvmpipe requests the last vertex.
+
+| System | Renderer | FPS, runs 1 and 2 | 95th percentile (ms) | 99th percentile (ms) |
+| --- | --- | ---: | ---: | ---: |
+| Windows, RTX 5070 Ti | OpenGL | 2358.4 / 2338.3 | 0.639 / 0.636 | 0.799 / 0.776 |
+| Windows, RTX 5070 Ti | Vulkan | 2720.4 / 2702.4 | 0.528 / 0.504 | 0.667 / 0.610 |
+| Linux i386, llvmpipe | OpenGL | 38.2 / 38.8 | 29.608 / 27.999 | 34.493 / 31.336 |
+| Linux i386, llvmpipe | Vulkan | 37.0 / 35.9 | 28.907 / 29.423 | 35.705 / 31.633 |
+
+Sampling compressed textures accounted for the remaining deficit on
+llvmpipe. Decoding on the CPU improved throughput but changed pixels.
+Instead, on llvmpipe only, the driver now blits each mip level once
+after upload. This keeps the driver's conversion and rounding. The
+renderer limits this to 2D BC1, BC2 and BC3 images of up to 1,048,576
+base texels when both formats support the blit. Decoded texels across
+all levels have a 32 MiB budget, including images awaiting a fence.
+Other textures and hardware drivers keep the compressed images.
+
+With the guest pinned to the same eight host cores for both renderers,
+two runs of 300 intervals in GL, Vulkan, Vulkan, GL order gave the
+following results. The guest used six virtual CPUs and three llvmpipe
+workers. These are software rendering results.
+
+| Linux i386 | FPS, runs 1 and 2 | 95th percentile (ms) | 99th percentile (ms) |
+| --- | ---: | ---: | ---: |
+| OpenGL | 38.9 / 39.1 | 27.004 / 27.188 | 29.157 / 28.649 |
+| Vulkan | 45.7 / 44.2 | 22.945 / 24.602 | 24.546 / 27.655 |
+
+With a 240 FPS cap, 300 Windows application intervals averaged 239.99
+FPS on GL and 240.02 on Vulkan. With VSync enabled the hidden window
+used the unfocused frame limiter at 359.97 and 359.72 FPS respectively.
+In this case the Vulkan swapchain used immediate presentation.
+
+Windows timings varied in later runs. The same Vulkan executable reached
+2,397.6 and 2,366.9 FPS against 2,163.2 and 2,261.0 on GL. Its 99th
+percentiles were worse at 1.744 and 1.642 ms against 0.859 and 0.822 ms.
+A separate instrumented build measured 2,293.4 and 2,660.6 FPS with the
+presentation thread and 1,184.5 and 1,182.7 on the synchronous path.
+The synchronous path spent about 0.4 ms per frame waiting on the fence.
+The slower 99th percentiles did not recur in the threaded diagnostic runs.
+
+A separate 210-frame test under Xvfb with JWM checked pixels from the
+X11 window after presentation. The two stripe colours and black borders
+matched at all seven checkpoints, including 1024 by 768 fullscreen,
+return to windowed mode and an unscaled 32 by 32 window. The window
+also minimised and restored. This checks composition on a virtual display.
+
+On Windows, a separate noninteractive desktop hosted the entire test
+process. Over 180 frames the test minimised and restored the window,
+entered 2560 by 1440 borderless fullscreen and returned to a 640 by
+360 window. The six feedback images matched, the window flags changed
+as expected and Vulkan validation reported no errors. This checks the
+swapchain and its input, without measuring physical scanout.
+
 The M4.6 review against AGENTS.md and CODINGSTANDARDS.md covered the
 branch relative to testing, including new files, build tools, fixtures
 and documentation. The review corrected the range lookup and shutdown
 issues described above. The existing memory watch reports a generation
 even when a page is writable. Vulkan needs to distinguish a successful
 watch from a failed or partial one before trusting cached bytes. A separate
-desktop query checks every page. The original callers retain their existing
-query. Windows tests covered a partial watch, a write to the second page,
-a host write, a remap and failed protection. Android and web builds linked
-after the shared header change. OpenGL remains the default. No game,
+desktop query checks every page and compiles only for Vulkan. The
+original callers retain their existing query. Windows tests covered a
+partial watch, a write to the second page, a host write, a remap and
+failed protection. Android and web builds linked after the shared
+header change. OpenGL remains the default. No game,
 tag, map format or network code changed.
 
-**M4 remains open for performance and presentation checks.**
-The hidden-window checks do not measure scanout, minimisation, fullscreen
-transitions or display loss. The live Vulkan path renders single-sample
-SDR with a vertex interpreter for longer programs. Shader warm-up and batching still need
-comparison with OpenGL. Later milestones cover the remaining effects,
-dynamic lighting and Modern shadows. The twelve M0 performance targets
-remain unchanged and unmeasured on this build.
+**Scope of the M4 checks.** Physical scanout, display loss and a
+hardware Linux driver remain untested. The live Vulkan path renders
+single-sample SDR with a vertex interpreter for longer programs. Shader
+warm-up and batching still need comparison in heavy scenes. Later
+milestones cover the remaining effects, dynamic lighting and Modern
+shadows. The twelve M0 performance targets remain unchanged and
+unmeasured on this build.
 
 ## Device and frame lifetime
 

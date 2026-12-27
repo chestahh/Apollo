@@ -72,6 +72,7 @@ void *vulkan_vertices(unsigned count, unsigned stride, unsigned indices, uint16_
 void vulkan_submit(const struct vulkan_draw *draw, const struct vulkan_state *state);
 
 unsigned vulkan_texture(void);
+void vulkan_texture_channels(unsigned texture, const unsigned char *channels);
 unsigned vulkan_limit(int volume);
 void vulkan_delete(unsigned texture);
 void vulkan_upload(unsigned texture, unsigned kind, unsigned face, unsigned levels, unsigned level,

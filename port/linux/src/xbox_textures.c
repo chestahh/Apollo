@@ -1205,7 +1205,9 @@ static void upload(GLuint texture, GLenum target, struct xgpu_texture_descriptio
 	texture swizzle: the converted texels' channels are put in order before
 	they are uploaded instead, below; there it is only mods' textures, as
 	Custom Edition maps do not run there) */
-#ifndef HALO_WEB
+#ifdef HALO_VULKAN
+	vulkan_texture_channels(texture, custom_edition_channel_sources[channel_order]);
+#elif !defined(HALO_WEB)
 	{
 		GLint channels[4] = { GL_RED, GL_GREEN, GL_BLUE, GL_ALPHA };
 

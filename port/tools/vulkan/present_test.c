@@ -160,6 +160,10 @@ int main(int argc, char **argv)
 {
 	static const int sizes[][2] = { { 320, 240 }, { 640, 360 }, { 256, 384 }, { 320, 240 } };
 	static const uint32_t texels[] = { 0xffffffff, 0xff000000 };
+	static const unsigned char meter[] = { 3, 3, 3, 0 }, rgba[] = { 0, 1, 2, 3 };
+	static const uint32_t fill[] = { 0xff000000, 0x000000ff };
+	/* BC2. The first two texels are transparent white and opaque black. */
+	static const uint32_t blank[4] = {0}, colour[] = { 0xf0, 0, 0xffff, 4 };
 	unsigned i;
 
 	if (argc != 2 || !SDL_Init(SDL_INIT_VIDEO)) return 1;
@@ -168,7 +172,10 @@ int main(int argc, char **argv)
 	atexit(close_window);
 	if (!vulkan_initialize(window, SDL_atoi(argv[1]), 1)) return 1;
 	mask = vulkan_texture();
-	vulkan_upload(mask, 0, 0, 1, 0, 2, 1, 1, 0, 0, 0, texels);
+	/* Read the fill order from alpha. Later reuse the texture name
+	for ordinary artwork with the opposite values in RGB. */
+	vulkan_texture_channels(mask, meter);
+	vulkan_upload(mask, 0, 0, 1, 0, 2, 1, 1, 0, 0, 0, fill);
 	cube = vulkan_texture();
 	for (i = 0; i < 6; i++)
 		vulkan_upload(cube, 2, i, 1, 0, 1, 1, 1, 0, 0, 0, &texels[i != 0]);
@@ -184,6 +191,12 @@ int main(int argc, char **argv)
 			if (!SDL_SetWindowSize(window, size[0], size[1])) return 1;
 			SDL_PumpEvents();
 			vulkan_swap_interval((i / 30) % 2);
+		}
+		if (i == 60)
+		{
+			vulkan_texture_channels(mask, rgba);
+			vulkan_upload(mask, 0, 0, 1, 0, 2, 1, 1, 3, 0, 0, blank);
+			vulkan_upload(mask, 0, 0, 1, 0, 2, 1, 1, 3, 0, 0, colour);
 		}
 		if (i % 7 == 0)
 		{

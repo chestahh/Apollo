@@ -121,6 +121,7 @@ unsigned long memory_watch_serial(void)
 	return (unsigned long)current_generation;
 }
 
+#ifdef HALO_VULKAN
 unsigned long memory_watch_protected_generation(unsigned long address, unsigned long size)
 {
 	unsigned long page, last, newest = 1;
@@ -138,6 +139,7 @@ unsigned long memory_watch_protected_generation(unsigned long address, unsigned 
 	}
 	return newest;
 }
+#endif
 
 unsigned long memory_watch_generation(unsigned long address, unsigned long size)
 {

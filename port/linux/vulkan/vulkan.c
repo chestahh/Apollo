@@ -24,6 +24,7 @@ Desktop Vulkan 1.3. Keep native driver structures out of the game's
 #define GEOMETRY_PROBES 8
 #define GEOMETRY_BYTES (4 * 1024 * 1024)
 #define MAX_IMAGES 16384
+#define DECODED_TEXTURE_BYTES (32 * 1024 * 1024)
 #define SET_COUNT 2048
 #define STREAM_SIZE (8 * 1024 * 1024)
 #define COLOUR VK_FORMAT_R8G8B8A8_UNORM
@@ -39,8 +40,9 @@ struct image
 	VkDeviceMemory memory;
 	VkImageLayout layout;
 	VkImageSubresourceRange range;
+	VkComponentMapping channels;
 	VkExtent3D size;
-	unsigned kind, address;
+	unsigned kind, address, decoded_bytes;
 	struct image *next;
 };
 
@@ -206,6 +208,7 @@ static int statistics;
 static unsigned draws, allocated_sets, pipeline_binds, copies, presents;
 static VkCommandBuffer commands;
 static struct image *images[MAX_IMAGES], *colour, *depth;
+static unsigned decoded_bytes;
 static unsigned next_image, white[3], back;
 static unsigned *targets;
 static unsigned target_count;
@@ -334,6 +337,7 @@ static VkDeviceMemory allocate(VkMemoryRequirements *needs, VkMemoryPropertyFlag
 
 static void destroy_image(struct image *image)
 {
+	decoded_bytes -= image->decoded_bytes;
 	vkDestroyImageView(device, image->view, NULL);
 	vkDestroyImage(device, image->image, NULL);
 	vkFreeMemory(device, image->memory, NULL);
@@ -573,6 +577,7 @@ static struct image *create_image(unsigned id, VkFormat format, unsigned kind, u
 	image->memory = allocate(&needs, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
 	CHECK(vkBindImageMemory(device, image->image, image->memory, 0));
 	view.image = image->image;
+	view.components = image->channels;
 	if (format == VK_FORMAT_R8_UNORM) view.components.a = VK_COMPONENT_SWIZZLE_R;
 	view.viewType = kind == 2 ? VK_IMAGE_VIEW_TYPE_CUBE : kind == 1 ? VK_IMAGE_VIEW_TYPE_3D : VK_IMAGE_VIEW_TYPE_2D;
 	view.subresourceRange = image->range;
@@ -587,6 +592,12 @@ unsigned vulkan_limit(int volume)
 	return volume ? max_3d : max_2d;
 }
 
+static void new_texture(unsigned id)
+{
+	images[id] = SDL_calloc(1, sizeof(struct image));
+	if (!images[id]) failure("texture", id);
+}
+
 unsigned vulkan_texture(void)
 {
 	unsigned i;
@@ -596,8 +607,7 @@ unsigned vulkan_texture(void)
 		if (++next_image == MAX_IMAGES) next_image = 1;
 		if (!images[next_image])
 		{
-			images[next_image] = SDL_calloc(1, sizeof(struct image));
-			if (!images[next_image]) failure("texture", next_image);
+			new_texture(next_image);
 			return next_image;
 		}
 	}
@@ -618,6 +628,28 @@ void vulkan_delete(unsigned id)
 	image->next = frame->retired;
 	frame->retired = image;
 	images[id] = NULL;
+}
+
+/* A new upload can reuse the name while a submitted frame still
+samples the previous view. Keep that view until its frame retires. */
+static void replace_texture(unsigned id)
+{
+	VkComponentMapping channels = images[id]->channels;
+
+	vulkan_delete(id);
+	new_texture(id);
+	images[id]->channels = channels;
+}
+
+void vulkan_texture_channels(unsigned id, const unsigned char *channels)
+{
+	static const VkComponentSwizzle source[] = {
+		VK_COMPONENT_SWIZZLE_R, VK_COMPONENT_SWIZZLE_G, VK_COMPONENT_SWIZZLE_B, VK_COMPONENT_SWIZZLE_A };
+	VkComponentMapping mapping = { source[channels[0]], source[channels[1]], source[channels[2]], source[channels[3]] };
+
+	if (!memcmp(&images[id]->channels, &mapping, sizeof(mapping))) return;
+	if (images[id]->view) replace_texture(id);
+	images[id]->channels = mapping;
 }
 
 unsigned vulkan_target_find(unsigned address)
@@ -747,17 +779,57 @@ void vulkan_copy(unsigned source, unsigned destination, unsigned width)
 	queue_blit(src->image, dst->image, &b);
 }
 
+/* On llvmpipe, decode once at upload instead of decoding blocks on
+every sample. Let the driver do the conversion so it rounds the same
+way as the sampler. Count all mip levels, including textures still in
+use by earlier frames. Leave larger textures compressed. */
+static void decode_texture(unsigned id, VkFormat format)
+{
+	struct image *source = images[id], *target;
+	unsigned width = source->size.width, height = source->size.height;
+	unsigned levels = source->range.levelCount, i, bytes = 0;
+	VkImageBlit regions[16];
+	VkFormatProperties properties;
+
+	if (levels > SDL_arraysize(regions) || width > 1024 * 1024 / height) return;
+	for (i = 0; i < levels; i++)
+	{
+		bytes += width * height * 4;
+		regions[i] = blit_region(width, height, width, height);
+		regions[i].srcSubresource.mipLevel = regions[i].dstSubresource.mipLevel = i;
+		width = SDL_max(width / 2, 1);
+		height = SDL_max(height / 2, 1);
+	}
+	if (bytes > DECODED_TEXTURE_BYTES - decoded_bytes) return;
+	vkGetPhysicalDeviceFormatProperties(gpu, format, &properties);
+	if (!(properties.optimalTilingFeatures & VK_FORMAT_FEATURE_BLIT_SRC_BIT)) return;
+	vkGetPhysicalDeviceFormatProperties(gpu, COLOUR, &properties);
+	if (!(properties.optimalTilingFeatures & VK_FORMAT_FEATURE_BLIT_DST_BIT)) return;
+
+	transition(source, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+	replace_texture(id);
+	target = create_image(id, COLOUR, 0, levels, source->size.width, source->size.height, 1, 0);
+	target->decoded_bytes = bytes;
+	decoded_bytes += bytes;
+	transition(target, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+	record_commands(frame);
+	vkCmdBlitImage(commands, source->image, source->layout, target->image, target->layout,
+		levels, regions, VK_FILTER_NEAREST);
+}
+
 void vulkan_upload(unsigned id, unsigned kind, unsigned face, unsigned levels, unsigned level,
 	unsigned width, unsigned height, unsigned slices, unsigned format, unsigned x, unsigned y, const void *data)
 {
 	static const VkFormat formats[] = { COLOUR, VK_FORMAT_B8G8R8A8_UNORM, VK_FORMAT_BC1_RGBA_UNORM_BLOCK,
 		VK_FORMAT_BC2_UNORM_BLOCK, VK_FORMAT_BC3_UNORM_BLOCK, VK_FORMAT_R8_UNORM };
-	struct image *image = images[id];
+	struct image *image;
 	VkBufferImageCopy copy = {0};
 	VkBuffer buffer;
 	unsigned bytes;
 	void *mapped;
 
+	if (!level && images[id]->decoded_bytes) replace_texture(id);
+	image = images[id];
 	if (!image->image)
 		create_image(id, formats[format], kind, levels, width, height, slices, 0);
 	if (!data) return;
@@ -778,6 +850,8 @@ void vulkan_upload(unsigned id, unsigned kind, unsigned face, unsigned levels, u
 		transition(image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
 	record_commands(frame);
 	vkCmdCopyBufferToImage(commands, buffer, image->image, image->layout, 1, &copy);
+	if (driver_id == VK_DRIVER_ID_MESA_LLVMPIPE && !kind && format >= 2 && format <= 4 && level + 1 == levels)
+		decode_texture(id, formats[format]);
 }
 
 void vulkan_mipmap(unsigned id)

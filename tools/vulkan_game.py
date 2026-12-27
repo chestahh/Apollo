@@ -18,6 +18,8 @@ def headers():
 
 
 def flags(source):
+    if source.name in ("memory_watch.c", "win32_memory_watch.c"):
+        return " -DHALO_VULKAN"
     if source.name in ("d3d8_gl.c", "sdl_platform.c", "hud_hires.c", "text_hires.c",
                        "menu_files.c", "mcc_texture_bridge.c", "xbox_textures.c", "xgpu_texture_names.c"):
         return FLAGS + (headers() if source.name == "d3d8_gl.c" else "")

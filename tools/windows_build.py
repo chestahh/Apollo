@@ -464,7 +464,8 @@ def generate_windows_build(n: Writer, sln: Any) -> None:
                 # the build's number and configuration name its crash reports
                 add_object(source, f"{win32_cflags} {updater_defines(getattr(sln, 'port_release', False))}")
             else:
-                add_object(source, win32_cflags if source.name.startswith("win32_") else platform_cflags)
+                flags = vulkan_game.flags(source) if shaders else ""
+                add_object(source, (win32_cflags if source.name.startswith("win32_") else platform_cflags) + flags)
         # internet play's UPnP (port/third_party/miniupnpc), on Winsock, as
         # its own build has it
         for source in miniupnpc_sources():

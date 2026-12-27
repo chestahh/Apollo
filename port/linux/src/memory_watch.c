@@ -329,6 +329,7 @@ void memory_watch_protect(unsigned long address, unsigned long size)
 	protect_run(run, last + 1 - run);
 }
 
+#ifdef HALO_VULKAN
 unsigned long memory_watch_protected_generation(unsigned long address, unsigned long size)
 {
 	unsigned long page, last, newest = 1;
@@ -346,6 +347,7 @@ unsigned long memory_watch_protected_generation(unsigned long address, unsigned 
 	}
 	return newest;
 }
+#endif
 
 unsigned long memory_watch_generation(unsigned long address, unsigned long size)
 {
