@@ -679,8 +679,10 @@ waits. They cannot establish scanout timing or sustained combat performance.
 Windows ran OpenCE.exe with NVIDIA threaded optimisation confirmed in
 the OpenGL logs. Linux ran under Xvfb in a disconnected Debian guest.
 The Linux timings include software rendering and are sensitive to host
-load. The Linux suite overlapped a Windows build. The Windows timing
-runs started after the build and Linux suite had finished.
+load. The Linux suite overlapped a Windows build. A repeat with the
+Linux guest running alone measured 39.5 and 39.5 FPS on OpenGL and
+35.9 and 34.8 FPS on Vulkan. The Windows timing runs started after
+the build and Linux suite had finished.
 In both repeats on both systems, frames 61 to 120 of Blood Gulch
 averaged 471 to 472 KiB of geometry reused and 8 KiB streamed per frame on
 Vulkan. OpenGL reused 440 KiB and streamed 17 KiB. The layouts differ.
@@ -696,7 +698,10 @@ passed 480 frames on each platform with validation enabled.
 Reverting the sampler calculation in a separate build failed the feedback
 image check. Restricting the lookup to one candidate failed the range
 reuse check. Omitting the program from the pipeline lookup failed the
-two-stripe test. No tolerance was added to the game comparisons.
+two-stripe test. Draining the command list after each command still
+passed. Bypassing depth replacement, ignoring the alpha test in the
+pipeline key or ignoring write generations each failed the image check
+in a private build. No tolerance was added to the game comparisons.
 
 On Windows, changing vertex multiply-add instructions, requesting finer
 texture gradients or removing fragment depth writes did not fix the
