@@ -227,12 +227,12 @@ static void vulkan_stage(struct vulkan_draw *draw, struct vulkan_state *state, u
 
 /* Cache only the translation of the instruction words. A new device
 can reuse a shader ID, so always check the input before using a translation. */
-static void vulkan_instructions(struct draw_state *state, const struct vertex_shader_object *program)
+static unsigned vulkan_instructions(struct draw_state *state, const struct vertex_shader_object *program)
 {
 	static struct
 	{
 		uint32_t input[DRAW_INSTRUCTIONS][4], output[DRAW_INSTRUCTIONS][4];
-		unsigned length;
+		unsigned length, unit_w;
 	} cache[16];
 	unsigned slot = program->id % (sizeof(cache) / sizeof(cache[0]));
 	unsigned bytes = program->instruction_count * sizeof(state->program[0]);
@@ -244,10 +244,11 @@ static void vulkan_instructions(struct draw_state *state, const struct vertex_sh
 	{
 		memcpy(state->program, program->instructions, bytes);
 		memcpy(cache[slot].input, state->program, bytes);
-		nv2a_compile_state(state, state);
+		cache[slot].unit_w = nv2a_compile_state(state, state);
 		memcpy(cache[slot].output, state->program, bytes);
 		cache[slot].length = state->length;
 	}
+	return cache[slot].unit_w;
 }
 
 static int vulkan_program(struct vulkan_draw *draw, struct vulkan_state *state)
@@ -260,7 +261,7 @@ static int vulkan_program(struct vulkan_draw *draw, struct vulkan_state *state)
 	if (!device.fixed_function)
 	{
 		if (!program || !program->instructions || program->instruction_count > DRAW_INSTRUCTIONS) return FALSE;
-		vulkan_instructions(raw, program);
+		state->formats[2] = vulkan_instructions(raw, program);
 	}
 	raw->reversed = xgpu_reversed_depth;
 	raw->modes = rs[D3DRS_PSTEXTUREMODES];

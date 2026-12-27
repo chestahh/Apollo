@@ -199,6 +199,8 @@ static struct pipeline *pipelines[256];
 static struct sampler *samplers[64];
 static struct frame frames[MAX_FRAMES], *frame;
 static unsigned frame_count, max_anisotropy;
+static VkBool32 provoking_vertex_last;
+static VkDriverId driver_id;
 static VkPipeline bound_pipeline;
 static int statistics;
 static unsigned draws, allocated_sets, pipeline_binds, copies, presents;
@@ -280,10 +282,10 @@ static unsigned vertex_count, index_count;
 	X(vkGetBufferMemoryRequirements) \
 	X(vkGetDeviceQueue) \
 	X(vkGetImageMemoryRequirements) \
-	X(vkGetPhysicalDeviceFeatures) \
+	X(vkGetPhysicalDeviceFeatures2) \
 	X(vkGetPhysicalDeviceFormatProperties) \
 	X(vkGetPhysicalDeviceMemoryProperties) \
-	X(vkGetPhysicalDeviceProperties) \
+	X(vkGetPhysicalDeviceProperties2) \
 	X(vkGetPhysicalDeviceQueueFamilyProperties) \
 	X(vkGetPhysicalDeviceSurfaceCapabilitiesKHR) \
 	X(vkGetPhysicalDeviceSurfaceFormatsKHR) \
@@ -813,6 +815,8 @@ static VkPipeline create_pipeline(struct pipeline *entry, unsigned size, unsigne
 	VkPipelineInputAssemblyStateCreateInfo assembly = { VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO };
 	VkPipelineViewportStateCreateInfo viewport = { VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO };
 	VkPipelineRasterizationStateCreateInfo raster = { VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO };
+	VkPipelineRasterizationProvokingVertexStateCreateInfoEXT provoking = {
+		VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_PROVOKING_VERTEX_STATE_CREATE_INFO_EXT };
 	VkPipelineMultisampleStateCreateInfo samples = { VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO };
 	VkPipelineDepthStencilStateCreateInfo z = { VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO };
 	VkPipelineColorBlendStateCreateInfo blend = { VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO };
@@ -855,6 +859,13 @@ static VkPipeline create_pipeline(struct pipeline *entry, unsigned size, unsigne
 	assembly.topology = key->topology;
 	viewport.viewportCount = viewport.scissorCount = 1;
 	raster.lineWidth = 1;
+	/* On llvmpipe the provoking vertex affects interpolation even
+	for smooth coordinates. GL uses the last vertex. */
+	if (provoking_vertex_last)
+	{
+		provoking.provokingVertexMode = VK_PROVOKING_VERTEX_MODE_LAST_VERTEX_EXT;
+		raster.pNext = &provoking;
+	}
 	raster.cullMode = key->cull;
 	raster.frontFace = VK_FRONT_FACE_COUNTER_CLOCKWISE;
 	raster.depthBiasEnable = VK_TRUE;
@@ -942,6 +953,9 @@ static VkPipeline get_pipeline(const struct vulkan_pipeline *key, const struct v
 
 	for (i = 0; i < 4; i++)
 		if (uniform->border[i]) features |= 16u << i;
+	/* llvmpipe's GL linker folds an unwritten texture W to one.
+	The NVIDIA GL driver interpolates it before projection. */
+	if (driver_id == VK_DRIVER_ID_MESA_LLVMPIPE) features |= uniform->formats[2] << 8;
 	for (entry = pipelines[slot]; entry; entry = entry->next)
 		if (entry->instructions[0] == length && entry->program[0] == features && !memcmp(key, &entry->key, sizeof(*key)) &&
 			!memcmp(program, entry->program + 1, size) && !memcmp(state->program, entry->instructions + 1, bytes))
@@ -973,6 +987,9 @@ static VkSampler get_sampler(const struct vulkan_sampler *key)
 	entry->key = *key;
 	entry->next = samplers[slot];
 	samplers[slot] = entry;
+	/* Desktop GL filters within the selected face. Blending neighbouring
+	faces changes the light on the level's surfaces. */
+	info.flags = VK_SAMPLER_CREATE_NON_SEAMLESS_CUBE_MAP_BIT_EXT;
 	info.addressModeU = key->address[0];
 	info.addressModeV = key->address[1];
 	info.addressModeW = key->address[2];
@@ -1651,16 +1668,32 @@ static void shutdown_device(void)
 
 static int choose_gpu(VkPhysicalDevice candidate)
 {
-	VkPhysicalDeviceProperties properties;
-	VkPhysicalDeviceFeatures features;
+	VkPhysicalDeviceDriverProperties driver = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DRIVER_PROPERTIES };
+	VkPhysicalDeviceProperties2 properties = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2 };
+	const VkPhysicalDeviceLimits *limits = &properties.properties.limits;
+	VkPhysicalDeviceProvokingVertexFeaturesEXT provoking = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROVOKING_VERTEX_FEATURES_EXT };
+	VkPhysicalDeviceNonSeamlessCubeMapFeaturesEXT cube = {
+		VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_NON_SEAMLESS_CUBE_MAP_FEATURES_EXT };
+	VkPhysicalDeviceDynamicRenderingFeatures dynamic = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DYNAMIC_RENDERING_FEATURES };
+	VkPhysicalDeviceFeatures2 features = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2 };
 	VkQueueFamilyProperties *queues;
 	uint32_t count, i;
 	VkBool32 supported;
 
-	vkGetPhysicalDeviceProperties(candidate, &properties);
-	vkGetPhysicalDeviceFeatures(candidate, &features);
-	if (properties.apiVersion < VK_API_VERSION_1_3 || !features.textureCompressionBC ||
-		!features.shaderSampledImageArrayDynamicIndexing) return 0;
+	properties.pNext = &driver;
+	vkGetPhysicalDeviceProperties2(candidate, &properties);
+	if (properties.properties.apiVersion < VK_API_VERSION_1_3) return 0;
+	features.pNext = &dynamic;
+	dynamic.pNext = &cube;
+	cube.pNext = &provoking;
+	vkGetPhysicalDeviceFeatures2(candidate, &features);
+	if (!dynamic.dynamicRendering || !features.features.textureCompressionBC ||
+		!features.features.shaderSampledImageArrayDynamicIndexing) return 0;
+	if (!cube.nonSeamlessCubeMap)
+	{
+		SDL_Log("Vulkan: %s lacks %s", properties.properties.deviceName, VK_EXT_NON_SEAMLESS_CUBE_MAP_EXTENSION_NAME);
+		return 0;
+	}
 	vkGetPhysicalDeviceQueueFamilyProperties(candidate, &count, NULL);
 	queues = SDL_calloc(count, sizeof(*queues));
 	if (!queues) return 0;
@@ -1673,12 +1706,14 @@ static int choose_gpu(VkPhysicalDevice candidate)
 	SDL_free(queues);
 	if (i == count) return 0;
 	family = i;
-	max_2d = properties.limits.maxImageDimension2D;
-	max_3d = properties.limits.maxImageDimension3D;
+	max_2d = limits->maxImageDimension2D;
+	max_3d = limits->maxImageDimension3D;
 	gpu = candidate;
-	max_anisotropy = features.samplerAnisotropy ? (unsigned)properties.limits.maxSamplerAnisotropy : 1;
-	alignment = SDL_max(16, properties.limits.minUniformBufferOffsetAlignment);
-	SDL_Log("Vulkan: %s", properties.deviceName);
+	driver_id = driver.driverID;
+	provoking_vertex_last = driver_id == VK_DRIVER_ID_MESA_LLVMPIPE && provoking.provokingVertexLast;
+	max_anisotropy = features.features.samplerAnisotropy ? (unsigned)limits->maxSamplerAnisotropy : 1;
+	alignment = SDL_max(16, limits->minUniformBufferOffsetAlignment);
+	SDL_Log("Vulkan: %s", properties.properties.deviceName);
 	return 1;
 }
 
@@ -1699,7 +1734,11 @@ int vulkan_initialize(struct SDL_Window *owner, int frames_in_flight, int log_st
 	VkDescriptorSetLayoutBinding slots[4] = {0};
 	VkDescriptorSetLayoutCreateInfo set = { VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO };
 	VkPipelineLayoutCreateInfo pipe = { VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO };
-	const char *extension = VK_KHR_SWAPCHAIN_EXTENSION_NAME;
+	const char *extensions[] = { VK_KHR_SWAPCHAIN_EXTENSION_NAME, VK_EXT_NON_SEAMLESS_CUBE_MAP_EXTENSION_NAME,
+		VK_EXT_PROVOKING_VERTEX_EXTENSION_NAME };
+	VkPhysicalDeviceProvokingVertexFeaturesEXT provoking = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROVOKING_VERTEX_FEATURES_EXT };
+	VkPhysicalDeviceNonSeamlessCubeMapFeaturesEXT cube = {
+		VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_NON_SEAMLESS_CUBE_MAP_FEATURES_EXT };
 	VkPhysicalDevice *devices;
 	float priority = 1;
 	uint32_t count, i;
@@ -1744,8 +1783,15 @@ int vulkan_initialize(struct SDL_Window *owner, int frames_in_flight, int log_st
 	q.pQueuePriorities = &priority;
 	info.queueCreateInfoCount = 1;
 	info.pQueueCreateInfos = &q;
-	info.enabledExtensionCount = 1;
-	info.ppEnabledExtensionNames = &extension;
+	info.enabledExtensionCount = provoking_vertex_last ? 3 : 2;
+	info.ppEnabledExtensionNames = extensions;
+	if (provoking_vertex_last)
+	{
+		provoking.provokingVertexLast = VK_TRUE;
+		cube.pNext = &provoking;
+	}
+	cube.nonSeamlessCubeMap = VK_TRUE;
+	dynamic.pNext = &cube;
 	dynamic.dynamicRendering = VK_TRUE;
 	info.pNext = &dynamic;
 	features.textureCompressionBC = features.shaderSampledImageArrayDynamicIndexing = VK_TRUE;

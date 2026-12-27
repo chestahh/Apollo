@@ -324,12 +324,42 @@ static int check_locks(void)
 		copy.size == sizeof(upload.geometry) && batch.states == 2 && batch.geometries == 5 && batch.textures == 5;
 }
 
+static int check_projection(void)
+{
+	struct draw_state state = {0}, compiled;
+	unsigned i;
+
+	if (nv2a_compile_state(&state, &compiled)) return 0;
+	/* MOV oT0.w, v0 followed by MOV oT0.xy, v0. The second write
+	must not reinstate the default W. Repeat for each coordinate. */
+	state.length = 2;
+	for (i = 0; i < 4; i++)
+	{
+		unsigned dest = 0x800 | ((9 + i) << 3);
+
+		state.program[0][0] = state.program[1][0] = 0;
+		state.program[0][1] = state.program[1][1] = 1 << 21;
+		state.program[0][2] = state.program[1][2] = (2 << 26) | (2 << 11);
+		state.program[0][3] = (2 << 28) | 0x1000 | dest;
+		state.program[1][3] = (2 << 28) | 0xc000 | dest | 1;
+		if (nv2a_compile_state(&state, &compiled) != (15u ^ (1u << i))) return 0;
+		state.program[0][3] = (2 << 28) | 0x2000 | dest;
+		if (nv2a_compile_state(&state, &state) != 15) return 0;
+	}
+	return 1;
+}
+
 /* ---------- public code */
 
 int main(void)
 {
 	int i, success;
 
+	if (!check_projection())
+	{
+		fprintf(stderr, "Incorrect vertex texture projection mask\n");
+		return 1;
+	}
 	if (!check_locks())
 	{
 		fprintf(stderr, "Resource lock or mirror check failed\n");

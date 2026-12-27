@@ -187,9 +187,11 @@ int nv2a_draw_valid(const struct draw_input *draw)
 	return 1;
 }
 
-void nv2a_compile_state(const struct draw_state *state, struct draw_state *compiled)
+/* Return the mask of oT0 through oT3 whose W stays at one.
+Fixed-function draws take W from the vertex attributes. */
+unsigned nv2a_compile_state(const struct draw_state *state, struct draw_state *compiled)
 {
-	unsigned i;
+	unsigned i, unit_w = state->length ? 15 : 0;
 
 	/* The live device fills the upload directly. Read each instruction
 	before overwriting it with the decoded operands. */
@@ -203,10 +205,13 @@ void nv2a_compile_state(const struct draw_state *state, struct draw_state *compi
 		unsigned relative = (output >> 1) & 1;
 		unsigned dest = (output & 0xf000) ? (output >> 3) & 15 : 0;
 
+		if ((output & 0x1000) && dest >= 9 && dest <= 12)
+			unit_w &= ~(1u << (dest - 9));
 		code[0] = (op >> 21) | (dest << 7) | ((output & 4) << 9) | (output & 0x0ffff000);
 		code[1] = source_operand(inputs >> 26, op & 511, op, relative);
 		code[2] = source_operand((inputs >> 11) & 63, (inputs >> 17) & 511, op, relative);
 		code[3] = source_operand(((inputs & 3) << 4) | (output >> 28), (inputs >> 2) & 511, op, relative);
 	}
 	mark_reversed_depth(compiled);
+	return unit_w;
 }

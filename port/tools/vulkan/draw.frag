@@ -93,7 +93,11 @@ vec4 texture_stage(int i, uint mode)
 #define textureLod(s,coord,lod) texture(s,coord)
 #endif
 	vec4 uv = texcoord[i];
-	vec3 p = uv.xyz / (uv.w != 0 ? uv.w : 1);
+	float w = uv.w;
+#ifdef HALO_VULKAN
+	if ((features & (256u << i)) != 0) w = 1;
+#endif
+	vec3 p = uv.xyz / (w != 0 ? w : 1);
 	if (mode == 1)
 	{
 		p.xy = sample_position(i, p.xy);

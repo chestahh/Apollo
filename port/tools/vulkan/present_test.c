@@ -12,7 +12,7 @@ retiring the targets and check both colours after submission.
 #include "vulkan_game.h"
 
 static SDL_Window *window;
-static unsigned mask;
+static unsigned mask, cube;
 
 static void close_window(void)
 {
@@ -99,6 +99,20 @@ static void stripe(unsigned x, unsigned channel, unsigned group)
 	state.shader.program[0][1] = 16 | (0x1b << 9);
 	state.shader.program[state.shader.length - 1][0] = 1 | (9 << 7) | (15 << 12);
 	state.shader.program[state.shader.length - 1][1] = (16 + coordinate) | (0x1b << 9);
+	if (group == 2)
+	{
+		/* Sample close enough to the edge of the white +X face that
+		filtering across faces would mix in black from +Y. */
+		draw.texture[3] = cube;
+		draw.sampler[3].min = draw.sampler[3].mag = VK_FILTER_LINEAR;
+		state.shader.modes |= 3 << 15;
+		state.shader.program[1][0] = 1 | (12 << 7) | (15 << 12);
+		state.shader.program[1][1] = (16 + coordinate) | (0x1b << 9);
+		state.shader.stages = 1;
+		state.shader.combiner[0][0] = (9 << 24) | (11 << 16);
+		state.shader.combiner[0][1] = 12 << 4;
+		state.shader.abcd = (12 << 24) | (1 << 16);
+	}
 	vertices = vulkan_vertices(3, sizeof(*vertices), 0, &indices);
 	SDL_memset(vertices, 0, 3 * sizeof(*vertices));
 	for (i = 0; i < 3; i++)
@@ -107,6 +121,7 @@ static void stripe(unsigned x, unsigned channel, unsigned group)
 		vertices[i].value[0][1] = i == 2 ? 3 : -1;
 		vertices[i].value[0][3] = 1;
 		vertices[i].value[coordinate][0] = 0.5f;
+		vertices[i].value[coordinate][1] = 0.4375f;
 		vertices[i].value[coordinate][3] = 0.75f;
 		vertices[i].value[x ? 9 : 10][3] = 1;
 	}
@@ -154,6 +169,9 @@ int main(int argc, char **argv)
 	if (!vulkan_initialize(window, SDL_atoi(argv[1]), 1)) return 1;
 	mask = vulkan_texture();
 	vulkan_upload(mask, 0, 0, 1, 0, 2, 1, 1, 0, 0, 0, texels);
+	cube = vulkan_texture();
+	for (i = 0; i < 6; i++)
+		vulkan_upload(cube, 2, i, 1, 0, 1, 1, 1, 0, 0, 0, &texels[i != 0]);
 	for (i = 0; i < 120; i++)
 	{
 		unsigned source, feedback, depth;
@@ -184,6 +202,7 @@ int main(int argc, char **argv)
 		vulkan_present();
 		if (path && !check_picture(path, (i + i / 30) % 3)) return 1;
 	}
+	vulkan_delete(cube);
 	vulkan_delete(mask);
 	return 0;
 }

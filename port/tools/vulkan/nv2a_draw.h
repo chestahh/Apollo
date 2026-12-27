@@ -81,7 +81,7 @@ struct draw_upload
 int nv2a_attribute(unsigned type, const void *bytes, float *value);
 void *nv2a_lock(struct draw_input *draw, enum draw_resource resource, unsigned offset, unsigned size, unsigned flags);
 int nv2a_draw_valid(const struct draw_input *draw);
-void nv2a_compile_state(const struct draw_state *state, struct draw_state *compiled);
+unsigned nv2a_compile_state(const struct draw_state *state, struct draw_state *compiled);
 int nv2a_geometry(const struct draw_input *draw, struct draw_geometry *geometry, struct draw_range *range);
 int nv2a_texture(unsigned format, const uint8_t *source, unsigned bytes,
 	const uint32_t *palette, uint32_t *pixels);

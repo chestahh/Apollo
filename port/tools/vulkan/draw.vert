@@ -137,7 +137,17 @@ void execute_instruction(uvec4 instruction)
 	}
 	bool from_ilu = (bits & 2048) != 0;
 	if ((from_ilu ? s : m) != 0)
-		masked_write(o[(bits >> 7) & 15], bits >> 12, from_ilu ? scalar : product);
+	{
+		uint output_index = (bits >> 7) & 15;
+		vec4 value = from_ilu ? scalar : product;
+#ifdef HALO_VULKAN
+		/* GL rounds the diffuse and specular MAD once. Keep the
+		temporary result separate for invariant position transforms. */
+		if (!from_ilu && m == 4 && (output_index == 3 || output_index == 4))
+			value = fma(a, b, d);
+#endif
+		masked_write(o[output_index], bits >> 12, value);
+	}
 }
 
 #ifdef HALO_VULKAN
