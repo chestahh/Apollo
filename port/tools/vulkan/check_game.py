@@ -1,0 +1,178 @@
+"""Compare two runs of each build_capture.py executable with local game data."""
+
+import argparse
+from hashlib import sha256
+import os
+from pathlib import Path
+import re
+import shutil
+import struct
+import subprocess
+from tempfile import TemporaryDirectory
+
+
+def loading_pattern():
+    """A 24-bit TGA with edges and gradients so missing feedback cannot hide in black."""
+    header = struct.pack("<BBB9xHHBB", 0, 0, 2, 320, 240, 24, 0)
+    return header + bytes(c for y in range(240) for x in range(320)
+                          for c in (x % 256, y, 255 if (x // 32 + y // 24) % 2 else 0))
+
+
+def capture(exe, maps, output, vulkan, level, pacing=False, long_pacing=False):
+    output.mkdir()
+    with TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        (root / "maps").mkdir()
+        game = root / exe.name
+        shutil.copy2(exe, game)
+        for name in ("SDL3.dll", "libSDL3.so.0", "talking-timer.bin"):
+            if (exe.parent / name).is_file():
+                shutil.copy2(exe.parent / name, root / name)
+        if vulkan:
+            for name in ("draw.vert.spv", "draw.frag.spv", "draw.depth.frag.spv"):
+                shutil.copy2(exe.parent / name, root / name)
+        for name in ("ui.map", "bloodgulch.map"):
+            shutil.copy2(maps / name, root / "maps" / name)
+        (root / "maps" / "loading.tga").write_bytes(loading_pattern())
+        if level:
+            (root / "init.txt").write_text("map_name levels\\test\\bloodgulch\\bloodgulch\n")
+        env = {k: v for k, v in os.environ.items() if not k.startswith("HALO_")}
+        env.update(HALO_DATA_ROOT=tmp, HALO_SAVE_ROOT=tmp, HALO_LOG_ROOT=tmp,
+                   HALO_NET_ONLINE="false", HALO_NET_JOIN_FROM_CLIPBOARD="false",
+                   HALO_NET_ALLOW_UPNP="false", HALO_COMMUNITY_MAPS_ONLINE="false",
+                   HALO_NET_PUBLIC_LOBBY="false", HALO_NET_ADDRESS="127.0.0.1",
+                   HALO_NET_BROADCAST="127.0.0.2", HALO_UPDATE_AUTO="false", HALO_DISCORD_APPLICATION="",
+                   HALO_HIDDEN_WINDOW="1", HALO_DISPLAY_MODE="windowed", HALO_WINDOW_SIZE="640x480",
+                   HALO_FIXED_STEP="1", HALO_NO_VSYNC="1", HALO_MAX_FPS="30", HALO_EXIT_AFTER="45",
+                   HALO_GPU_STATS="1",
+                   HALO_SCREENSHOT_DIR=str(output), HALO_SCREENSHOT_EVERY="20", SDL_AUDIO_DRIVER="dummy")
+        if pacing:
+            env.update(HALO_SCREENSHOT_EVERY="0", HALO_MAX_FPS="-1", HALO_EXIT_AFTER="90")
+            if long_pacing:
+                env["HALO_CAPTURE_LONG_PACING"] = "1"
+            env.pop("VK_INSTANCE_LAYERS", None)
+            env.pop("VK_LAYER_ENABLES", None)
+        elif vulkan:
+            env["VK_INSTANCE_LAYERS"] = "VK_LAYER_KHRONOS_validation"
+            env["VK_LAYER_ENABLES"] = "VK_VALIDATION_FEATURE_ENABLE_SYNCHRONIZATION_VALIDATION_EXT"
+        with (output / "run.log").open("wb") as log_file:
+            result = subprocess.run([game], cwd=root, env=env, stdout=log_file,
+                                    stderr=subprocess.STDOUT, timeout=100,
+                                    creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+        log = (output / "run.log").read_bytes()
+        if (root / "debug.txt").exists():
+            shutil.copy2(root / "debug.txt", output)
+        result.check_returncode()
+        if any(s in log for s in (b"VUID-", b"SYNC-HAZARD", b"Validation Error", b"crash:")):
+            raise RuntimeError(f"Renderer error. See {output / 'run.log'}")
+        if (b"Vulkan:" if vulkan else b"OpenGL 4.") not in log:
+            raise RuntimeError(f"Unexpected renderer. See {output / 'run.log'}")
+
+
+def samples(directory):
+    records = {}
+    log = (directory / "run.log").read_bytes()
+    for frame, tick, seeds, feedback in re.findall(
+            rb"capture (\d+) tick (-?\d+) seeds ([0-9a-f]+ [0-9a-f]+) feedback ([01])", log):
+        tick = int(tick)
+        if tick in records or (tick < 0) != (feedback == b"1"):
+            raise RuntimeError(f"Unexpected capture at tick {tick} in {directory}")
+        records[tick] = seeds, directory / f"frame{int(frame):05}.bmp"
+    if list(records) != [-1, -2, 60, 100, 140]:
+        raise RuntimeError(f"Missing capture points in {directory}. Use build_capture.py and check the log.")
+    return records
+
+
+def rgb(path):
+    if not path.is_file():
+        raise RuntimeError(f"Missing {path}. Check the run log and capture duration.")
+    data = path.read_bytes()
+    offset = struct.unpack_from("<I", data, 10)[0]
+    width, height, planes, bits = struct.unpack_from("<iiHH", data, 18)
+    if data[:2] != b"BM" or (width, abs(height), planes) != (640, 480, 1) or bits not in (24, 32):
+        raise ValueError(f"Unexpected capture format in {path}")
+    stride = width * (bits // 8)
+    rows = [data[offset + i * stride:offset + (i + 1) * stride] for i in range(abs(height))]
+    if height > 0:
+        rows.reverse()
+    pixels = b"".join(rows)
+    if len(pixels) != stride * abs(height) or len(set(pixels[::bits // 8])) < 16:
+        raise ValueError(f"Missing or blank image in {path}")
+    return [pixels[i::bits // 8] for i in range(3)]
+
+
+def compare(reference, candidate):
+    left, right = rgb(reference), rgb(candidate)
+    maximum = bytearray(640 * 480)
+    total = 0
+    for a, b in zip(left, right):
+        for i, (x, y) in enumerate(zip(a, b)):
+            difference = abs(x - y)
+            total += difference
+            if difference > maximum[i]:
+                maximum[i] = difference
+    return total / (len(maximum) * 3), max(maximum), len(maximum) - maximum.count(0), sum(x > 4 for x in maximum)
+
+
+def check_pacing(args, output):
+    count = 6000 if args.long_pacing else 300
+    for n in (1, 2):
+        runs = [("gl", args.opengl), ("vk", args.vulkan)]
+        if n == 2:
+            runs.reverse()
+        for api, exe in runs:
+            directory = output / f"bloodgulch-{api}-{n}"
+            capture(exe, args.maps, directory, api == "vk", True, pacing=True, long_pacing=args.long_pacing)
+            log = (directory / "run.log").read_bytes()
+            times = sorted(int(t) / 1e6 for t in re.findall(rb"frame interval (\d+) ns", log))
+            if len(times) != count or not times[0]:
+                raise RuntimeError(f"Invalid frame intervals in {directory}")
+            print(f"{api} run {n}  {1000 * count / sum(times):.1f} FPS  "
+                  f"p50 {times[count // 2 - 1]:.3f}  p95 {times[count * 95 // 100 - 1]:.3f}  "
+                  f"p99 {times[count * 99 // 100 - 1]:.3f}  "
+                  f"max {times[-1]:.3f} ms", flush=True)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    timing = parser.add_mutually_exclusive_group()
+    timing.add_argument("--pacing", action="store_true", help="Time 300 uncapped Blood Gulch frame intervals")
+    timing.add_argument("--long-pacing", action="store_true", help="Time 6,000 intervals on faster devices")
+    for name in ("opengl", "vulkan", "maps", "output"):
+        parser.add_argument(name, type=Path)
+    args = parser.parse_args()
+    if os.name == "nt" and any(p.name.lower() != "opence.exe" for p in (args.opengl, args.vulkan)):
+        parser.error("Use OpenCE.exe for both builds so the driver profile applies.")
+    output = args.output.resolve()
+    output.mkdir()
+    for name in ("ui.map", "bloodgulch.map"):
+        print(name, sha256((args.maps / name).read_bytes()).hexdigest())
+    if args.pacing or args.long_pacing:
+        return check_pacing(args, output)
+    different = False
+    for level in ("menu", "bloodgulch"):
+        runs = []
+        for api, exe in (("gl", args.opengl), ("vk", args.vulkan)):
+            for n in (1, 2):
+                directory = output / f"{level}-{api}-{n}"
+                capture(exe, args.maps, directory, api == "vk", level != "menu")
+                runs.append(samples(directory))
+        for tick in runs[0]:
+            if len({run[tick][0] for run in runs}) != 1:
+                print(f"Random streams differ at {level} tick {tick}. No cross-renderer result.")
+                different = True
+                continue
+            gl, gl_control, vk, vk_control = [run[tick][1] for run in runs]
+            if rgb(gl) != rgb(gl_control) or rgb(vk) != rgb(vk_control):
+                print(f"{level} tick {tick} is not repeatable. No cross-renderer result.")
+                different = True
+                continue
+            mean, worst, changed, above = compare(gl, vk)
+            print(f"{level} tick {tick}  mean {mean:.5f}  max {worst}  pixels changed {changed}  above 4 {above}")
+            different |= changed != 0
+    if different:
+        raise SystemExit("The captures differ. Inspect the images before sign-off.")
+
+
+if __name__ == "__main__":
+    main()

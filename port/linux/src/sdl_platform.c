@@ -49,7 +49,13 @@ int win32_display_color_bits(SDL_DisplayID display);
 #endif
 
 static SDL_Window *platform_window;
+#ifdef HALO_VULKAN
+#include "vulkan_game.h"
+#define DESKTOP_GRAPHICS SDL_WINDOW_VULKAN
+#else
 static SDL_GLContext platform_gl_context;
+#define DESKTOP_GRAPHICS SDL_WINDOW_OPENGL
+#endif
 static SDL_ThreadID platform_event_thread;
 static BOOL platform_sdl_started = FALSE;
 /* the game's window was asked for (platform_video_initialize): without one
@@ -253,7 +259,7 @@ BOOL platform_sdl_initialize(void)
 	one already running, and goes */
 	if (p2p_hand_off_invite())
 		exit(EXIT_SUCCESS);
-#if !defined(HALO_ANDROID) && !defined(HALO_WEB)
+#if !defined(HALO_ANDROID) && !defined(HALO_WEB) && !defined(HALO_VULKAN)
 	if (!driver_threading_start())
 	{
 		const char *message = "Another copy of OpenCE is still setting up its graphics driver. Try again shortly.";
@@ -569,7 +575,7 @@ BOOL platform_offer_game_data(const char *destination)
 	/* not for runs nobody is watching */
 	if (config_boolean("debug.hidden_window") || config_real("debug.exit_after") > 0.0)
 		return FALSE;
-#ifndef _WIN32
+#if !defined(_WIN32) && !defined(HALO_VULKAN)
 	/* On Linux even the file picker can load EGL. Windows' file
 	picker needs no OpenGL profile while the player imports data. */
 	driver_threading_start();
@@ -1386,7 +1392,11 @@ static void platform_swap_interval(int interval)
 {
 	if (platform_swap_interval_applied == interval)
 		return;
+#ifdef HALO_VULKAN
+	vulkan_swap_interval(interval);
+#else
 	SDL_GL_SetSwapInterval(interval);
+#endif
 	platform_swap_interval_applied = interval;
 }
 
@@ -1397,6 +1407,7 @@ BOOL platform_video_initialize(unsigned long width, unsigned long height)
 	platform_video_tried = TRUE;
 	if (!platform_sdl_initialize())
 		return FALSE;
+#ifndef HALO_VULKAN
 #ifndef HALO_ANDROID
 	if (platform_window_color == _window_color_none)
 		platform_window_color = platform_window_color_setting();
@@ -1431,6 +1442,7 @@ BOOL platform_video_initialize(unsigned long width, unsigned long height)
 	explicit mesa_glthread setting alone and other drivers ignore it. */
 	setenv("mesa_glthread", "true", 0);
 #endif
+#endif
 
 #ifdef HALO_ANDROID
 	{
@@ -1450,7 +1462,7 @@ BOOL platform_video_initialize(unsigned long width, unsigned long height)
 	(void)height;
 	platform_window_size_setting(&platform_window_width, &platform_window_height);
 	platform_window = SDL_CreateWindow("Halo", (int)platform_window_width, (int)platform_window_height,
-		SDL_WINDOW_OPENGL | SDL_WINDOW_RESIZABLE | SDL_WINDOW_HIGH_PIXEL_DENSITY |
+		DESKTOP_GRAPHICS | SDL_WINDOW_RESIZABLE | SDL_WINDOW_HIGH_PIXEL_DENSITY |
 		(config_boolean("debug.hidden_window") || platform_window_color == _window_color_10_bit ? SDL_WINDOW_HIDDEN : 0) |
 		(platform_fullscreen_setting() ? SDL_WINDOW_FULLSCREEN : 0));
 #endif
@@ -1500,6 +1512,15 @@ BOOL platform_video_initialize(unsigned long width, unsigned long height)
 #ifdef HALO_WINDOWS
 	win32_window_borderless_apply(platform_window);
 #endif
+#ifdef HALO_VULKAN
+	if (!vulkan_initialize(platform_window, config_integer("display.frames_in_flight"), config_boolean("debug.gpu_stats")))
+	{
+		platform_log("cannot initialise Vulkan 1.3: %s", SDL_GetError());
+		SDL_DestroyWindow(platform_window);
+		platform_window = NULL;
+		return FALSE;
+	}
+#else
 	platform_gl_context = SDL_GL_CreateContext(platform_window);
 #ifdef HALO_GLES
 	/* ES 3.2 where the driver has it, otherwise the renderer makes do with
@@ -1527,6 +1548,7 @@ BOOL platform_video_initialize(unsigned long width, unsigned long height)
 		return FALSE;
 	}
 	driver_threading_context((const char *)glGetString(GL_VENDOR));
+#endif
 	platform_swap_interval(config_boolean("display.vsync") ? 1 : 0);
 	platform_event_thread = SDL_GetCurrentThreadID();
 #ifdef HALO_WINDOWS
@@ -1539,6 +1561,7 @@ BOOL platform_video_initialize(unsigned long width, unsigned long height)
 			SDL_free(SDL_GetFullscreenDisplayModes(display, NULL));
 	}
 #endif
+#ifndef HALO_VULKAN
 	platform_log("OpenGL %s on %s", (const char *)glGetString(GL_VERSION), (const char *)glGetString(GL_RENDERER));
 #if defined(__linux__) && !defined(HALO_ANDROID)
 	{
@@ -1563,6 +1586,7 @@ BOOL platform_video_initialize(unsigned long width, unsigned long height)
 			hdr ? "on" : "off", sdr_white, headroom, platform_display_color_bits(SDL_GetDisplayForWindow(platform_window)),
 			platform_window_color == _window_color_float ? "floating-point " : "", bits);
 	}
+#endif
 #endif
 	/* (init.txt can start a map without ever opening a menu) */
 	platform_mouse_capture(TRUE);
@@ -1813,7 +1837,11 @@ void platform_video_swap(void)
 	platform_swap_interval((vsync && focused) ? 1 : 0);
 	swap_sound_begin();
 	swap_start = SDL_GetTicks();
+#ifdef HALO_VULKAN
+	vulkan_present();
+#else
 	SDL_GL_SwapWindow(platform_window);
+#endif
 	swap_time = SDL_GetTicks() - swap_start;
 	swap_sound_end();
 	if (swap_time >= 2000)

@@ -132,6 +132,7 @@ if not is_windows():
         "folder with `Include` and `Lib`, each with a versioned folder (default: WindowsSdkDir)",
     )
 
+parser.add_argument("--vulkan", action="store_true", help="build the experimental desktop Vulkan renderer")
 args = parser.parse_args()
 try:
     check_profile_options(args.profile, args.pgo)
@@ -140,6 +141,7 @@ except ValueError as error:
 
 # the settings the builds read
 sln = SimpleNamespace(
+    port_vulkan=args.vulkan,
     build_dir=Path("build"),
     linux_cc=args.linux_cc,
     compiler_launcher=args.compiler_launcher,
@@ -195,6 +197,7 @@ n.build(
         configure_script,
         Path("tools/ninja_syntax.py"),
         *linux_configure_inputs(),
+        *([Path("tools/vulkan_game.py")] if args.vulkan else []),
         *android_configure_inputs(),
         *windows_configure_inputs(),
         *web_configure_inputs(),

@@ -32,6 +32,9 @@ zlib (port/third_party/zlib).
 #include "../game/android_ce_texture_cache.h"
 #endif
 #include "xgpu.h"
+#ifdef HALO_VULKAN
+#include "texture_upload.h"
+#endif
 
 #include "zlib_prefixed.h"
 
@@ -449,7 +452,7 @@ static unsigned int png_pixels_texture(unsigned char *pixels, unsigned long widt
 	GLuint texture;
 
 	/* (no OpenGL: a null renderer's postgame scoreboard asks for its icons) */
-	if (!pixels || !xgpu_gl_ready())
+	if (!pixels || !xgpu_texture_ready())
 	{
 		free(pixels);
 		return 0;
@@ -613,7 +616,7 @@ unsigned int hud_hires_upscale_texture(const unsigned char *bgra, unsigned long 
 	GLuint texture;
 	unsigned char *source;
 
-	if (!xgpu_gl_ready() || !bgra)
+	if (!xgpu_texture_ready() || !bgra)
 		return 0;
 	crc = crc32(0L, (const Bytef *)bgra, (uInt)(width * height * 4));
 	for (index = 0; index < UPSCALE_CACHE_SIZE; index++)
@@ -787,7 +790,7 @@ unsigned int hud_hires_mod_texture(long file, unsigned long width, unsigned long
 	unsigned char *png, *pixels = NULL;
 	unsigned long w, h;
 
-	if (file < 0 || !width || !height || !xgpu_gl_ready())
+	if (file < 0 || !width || !height || !xgpu_texture_ready())
 		return 0;
 	picture = mod_picture_get(file);
 	if (!picture || !picture->bytes)
@@ -859,7 +862,7 @@ unsigned int hud_hires_override_texture(long asset, unsigned long *levels)
 {
 	const struct hud_hires_embedded *embedded;
 
-	if (asset < 0 || asset >= hud_hires_asset_count() || textures[asset].failed || !xgpu_gl_ready())
+	if (asset < 0 || asset >= hud_hires_asset_count() || textures[asset].failed || !xgpu_texture_ready())
 		return 0;
 	if (textures[asset].texture)
 	{

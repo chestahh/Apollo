@@ -491,6 +491,10 @@ def generate_linux_build(n: Writer, sln: Any) -> None:
     build_dir: Path = sln.build_dir / "linux"
     obj_dir = build_dir / "obj"
     output = build_dir / "opence"
+    shaders = []
+    if getattr(sln, "port_vulkan", False):
+        from tools import vulkan_game
+        shaders = vulkan_game.shaders(n, "linux", build_dir)
     cc = sln.linux_cc or "clang"
     prefix_header = PORT_DIR / "include" / "halo_linux_prefix.h"
     semantics_header = build_dir / "halo_msvc_semantics.h"
@@ -643,6 +647,8 @@ def generate_linux_build(n: Writer, sln: Any) -> None:
             sdk_flags,
         ])
         posix_cflags = " ".join(POSIX_FLAGS + target + [f"-I{platform_dir}"])
+        if shaders:
+            vulkan_game.objects(add_object, posix_cflags, platform_cflags, posix=True)
         # (with Mbed TLS's own locks, as built from its unchanged config by
         # these defines: on Linux the self-updater's thread (posix_update.c)
         # and internet play's (posix_dtls.c) both use it, and two threads
@@ -659,7 +665,8 @@ def generate_linux_build(n: Writer, sln: Any) -> None:
             elif source.name in ("updater.c", "server_mode.c"):
                 add_object(source, f"{platform_cflags} {updater_defines(getattr(sln, 'port_release', False))}")
             else:
-                add_object(source, platform_cflags)
+                flags = vulkan_game.flags(source) if shaders else ""
+                add_object(source, platform_cflags + flags)
         for source in embedded_assets:
             add_object(source, platform_cflags)
         # the self-updater's TLS and internet play's DTLS with browsers
@@ -765,5 +772,5 @@ def generate_linux_build(n: Writer, sln: Any) -> None:
     n.build(outputs=masters, rule="linux_copy", inputs=Path("port/assets/network/masters.txt"))
     timer = talking_timer_pack.build(n, "linux", build_dir)
     n.build(outputs="linux", rule="phony",
-            inputs=[output, launcher, brokers, masters, timer, validator, *sdl_outputs])
+            inputs=[output, launcher, brokers, masters, timer, validator, *sdl_outputs, *shaders])
     n.newline()

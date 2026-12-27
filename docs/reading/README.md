@@ -35,6 +35,17 @@ controller, Xbox-menu and disabled-feature paths.
 
 [DualSense feedback](dualsense.md) covers physical trigger mappings, player lights and feedback cleanup.
 
+## Rendering
+
+- [How Apollo draws a frame](opengl_renderer.md) traces the OpenGL renderer,
+  its optimizations and the conditions that invalidate cached work.
+- [Vulkan architecture and migration plan](vulkan_renderer.md) covers desktop
+  and Android Vulkan, browser WebGPU and the order of implementation.
+- [Renderer validation](renderer_validation.md) defines the visual comparisons,
+  heavy combat benchmarks and Radeon Soft shadow checks.
+- [M0 Windows OpenGL performance targets](opengl_m0.md) records the frozen averages
+  for Bigass Tropical and the Two Betrayals firefight.
+
 ## Shared audio processing
 
 [Sound channels and variation selection](audio_channels.md) explains music/speech

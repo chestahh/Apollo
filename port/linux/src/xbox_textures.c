@@ -17,6 +17,9 @@ memory_watch.c detects that by write-protecting the pages.
 */
 
 #include "xgpu.h"
+#ifdef HALO_VULKAN
+#include "texture_upload.h"
+#endif
 #include "hud_hires.h"
 #include "menu_files.h"
 #include "text_hires.h"
@@ -857,7 +860,7 @@ static GLenum compressed_format(unsigned char kind)
 /* debug.texture_dump_directory writes level 0 of every upload as a TGA, read back from GL */
 static void texture_dump(GLenum target, const struct xgpu_texture_description *description, GLenum format)
 {
-#ifdef HALO_GLES
+#if defined(HALO_GLES) || defined(HALO_VULKAN)
 	/* ES cannot read textures back */
 	(void)target;
 	(void)description;

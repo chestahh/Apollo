@@ -190,6 +190,10 @@ void memory_watch_initialize(void);
 void memory_watch_protect(unsigned long address, unsigned long size);
 /* newest write generation of any page in the range */
 unsigned long memory_watch_generation(unsigned long address, unsigned long size);
+#ifdef HALO_VULKAN
+/* Zero if even one page could be written without notifying the watch. */
+unsigned long memory_watch_protected_generation(unsigned long address, unsigned long size);
+#endif
 /* changes whenever any page's generation does: while it stays the same, so
 do all generations */
 unsigned long memory_watch_serial(void);

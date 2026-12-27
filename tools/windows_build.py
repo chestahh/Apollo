@@ -272,6 +272,10 @@ def generate_windows_build(n: Writer, sln: Any) -> None:
     tags_header = BUILD / "halo_msvc_tags.h"
     obj_dir = BUILD / "obj"
     output = BUILD / "OpenCE.exe"
+    shaders = []
+    if getattr(sln, "port_vulkan", False):
+        from tools import vulkan_game
+        shaders = vulkan_game.shaders(n, "windows", BUILD)
     sdl_dll = BUILD / "SDL3.dll"
     cc = getattr(sln, "windows_cc", None) or "clang"
     prefix_header = PORT_DIR / "include" / "halo_windows_prefix.h"
@@ -435,6 +439,8 @@ def generate_windows_build(n: Writer, sln: Any) -> None:
             f"-I{linux_platform}",
             f"-I{quote_path(sdl_include)}",
         ])
+        if shaders:
+            vulkan_game.objects(add_object, win32_cflags, platform_cflags)
         replaced = set(config.get("replaced_platform_sources", []))
         mbedtls_include = f"-I{MBEDTLS_DIR / 'include'}"
         for source in sorted(linux_platform.glob("*.c")):
@@ -448,7 +454,8 @@ def generate_windows_build(n: Writer, sln: Any) -> None:
             elif source.name in ("updater.c", "server_mode.c"):
                 add_object(source, f"{platform_cflags} {updater_defines(getattr(sln, 'port_release', False))}")
             else:
-                add_object(source, platform_cflags)
+                flags = vulkan_game.flags(source) if shaders else ""
+                add_object(source, platform_cflags + flags)
         miniupnpc_include = f"-I{MINIUPNPC_DIR / 'include'} -DMINIUPNP_STATICLIB"
         for source in sorted((PORT_DIR / "src").glob("*.c")):
             if source.name == "win32_upnp.c":
@@ -555,5 +562,5 @@ def generate_windows_build(n: Writer, sln: Any) -> None:
     masters = BUILD / "masters.txt"
     n.build(outputs=masters, rule="windows_copy", inputs=Path("port/assets/network/masters.txt"))
     timer = talking_timer_pack.build(n, "windows", BUILD)
-    n.build(outputs="windows", rule="phony", inputs=[output, launcher, sdl_dll, brokers, masters, timer])
+    n.build(outputs="windows", rule="phony", inputs=[output, launcher, sdl_dll, brokers, masters, timer, *shaders])
     n.newline()

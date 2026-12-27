@@ -65,6 +65,11 @@ void xgpu_gl_state_invalidate(void);
 /* whether there is an OpenGL context (not with debug.null_renderer, a
 dedicated server's): textures are made only then */
 int xgpu_gl_ready(void);
+#ifdef HALO_VULKAN
+int xgpu_texture_ready(void);
+#else
+#define xgpu_texture_ready xgpu_gl_ready
+#endif
 #ifndef HALO_GLES
 /* Return from a desktop feature pass to the device's scratch vertex array.
    The next draw/clear binds its own targets and reapplies invalidated state. */
