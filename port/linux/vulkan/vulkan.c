@@ -1191,6 +1191,7 @@ static VkPipeline get_pipeline(const struct vulkan_pipeline *key, const struct v
 	const unsigned char *program = (const unsigned char *)state + offsetof(struct draw_state, modes);
 	unsigned length = SDL_min(state->length, VULKAN_SHORT_PROGRAM + 1);
 	unsigned bytes = length > VULKAN_SHORT_PROGRAM ? 0 : length * sizeof(state->program[0]);
+	unsigned vertex_flags = length;
 	unsigned count = SDL_min(state->stages & 255, SDL_arraysize(state->combiner));
 	unsigned size = offsetof(struct draw_state, combiner) - offsetof(struct draw_state, modes) +
 		count * sizeof(state->combiner[0]);
@@ -1208,11 +1209,12 @@ static VkPipeline get_pipeline(const struct vulkan_pipeline *key, const struct v
 	if (driver_id == VK_DRIVER_ID_MESA_LLVMPIPE)
 	{
 		features |= (uniform->formats[2] << 8) | (1u << 13) | (repeat_axes(draw) << 14);
-		if (key->topology == VK_PRIMITIVE_TOPOLOGY_TRIANGLE_FAN) length |= 1u << 16;
-		else if (uniform->formats[3]) length |= 1u << 17;
+		if (key->topology == VK_PRIMITIVE_TOPOLOGY_TRIANGLE_FAN) vertex_flags |= 1u << 16;
+		else if (uniform->formats[3]) vertex_flags |= 1u << 17;
 	}
+	else if (driver_id == VK_DRIVER_ID_NVIDIA_PROPRIETARY) features |= 1u << 22;
 	for (entry = pipelines[slot]; entry; entry = entry->next)
-		if (entry->instructions[0] == length && entry->program[0] == features && !memcmp(key, &entry->key, sizeof(*key)) &&
+		if (entry->instructions[0] == vertex_flags && entry->program[0] == features && !memcmp(key, &entry->key, sizeof(*key)) &&
 			!memcmp(program, entry->program + 1, size) && !memcmp(state->program, entry->instructions + 1, bytes))
 			return entry->handle;
 	entry = SDL_calloc(1, sizeof(*entry));
@@ -1220,7 +1222,7 @@ static VkPipeline get_pipeline(const struct vulkan_pipeline *key, const struct v
 	entry->key = *key;
 	entry->program[0] = features;
 	memcpy(entry->program + 1, program, size);
-	entry->instructions[0] = length;
+	entry->instructions[0] = vertex_flags;
 	memcpy(entry->instructions + 1, state->program, bytes);
 	entry->next = pipelines[slot];
 	pipelines[slot] = entry;

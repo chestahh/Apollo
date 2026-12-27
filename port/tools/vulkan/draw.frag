@@ -8,6 +8,7 @@ matrices and texture sizes in the uniform block. IDs follow draw_state
 from modes through the last combiner, in order. */
 layout(constant_id=0) const uint features = 0;
 const bool llvmpipe = (features & 8192u) != 0;
+const bool nvidia = (features & (1u << 22)) != 0;
 layout(constant_id=1) const uint modes = 0;
 WORDS(operation, 2)
 WORDS(mapping_flags, 6)
@@ -72,7 +73,7 @@ float stage_dot(int i)
 	/* NVIDIA GL rounds the signed components after the
 	   subtraction, then scales each product as it accumulates the normal.
 	   Reassociating the scale moves water reflections across cube texels. */
-	if (mapping == 1 && !llvmpipe)
+	if (mapping == 1 && nvidia)
 	{
 		vec3 normal = fma(v.xyz, vec3(255), vec3(-128));
 		precise vec3 p = fma(texcoord[i].xyz, normal, vec3(0));
@@ -240,7 +241,7 @@ mat3 combine(uint inputs, uint outputs, bool alpha)
 	if (llvmpipe && (bits & 7) == 0 && (inputs >> 24) == weight)
 		result[2] = a * (b + d);
 	/* NVIDIA GL turns complementary alpha weights into interpolation. */
-	if (!llvmpipe && alpha && (bits & 4) == 0 && weight < 32 && (inputs >> 24) == (weight | 32))
+	if (nvidia && alpha && (bits & 4) == 0 && weight < 32 && (inputs >> 24) == (weight | 32))
 	{
 		precise vec3 delta = c * (d - b);
 		result[2] = b + delta;

@@ -229,7 +229,7 @@ void main()
 		float h = float(formats.w) * 0.5;
 		float y = h - gl_Position.y / gl_Position.w * h;
 		float centre_y = floor(y) + 0.5;
-		if (fan ? y == centre_y : abs(y - centre_y) <= 1.0 / 512.0)
+		if (fan ? y == centre_y : (centre_y == -attribute_value[15].x && abs(y - centre_y) <= 1.0 / 512.0))
 			gl_Position.y = (h - centre_y - 0.002) / h * gl_Position.w;
 	}
 #endif

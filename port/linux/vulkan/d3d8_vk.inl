@@ -462,29 +462,30 @@ static void vulkan_strip_edges(struct vulkan_layout *layout, struct vulkan_state
 {
 	const uint32_t (*code)[4] = state->shader.program;
 	const unsigned char *vertices;
-	float *rows;
+	/* The device submits one strip at a time. Every referenced row is
+	overwritten before use and vulkan_stream copies it before returning. */
+	static float rows[UINT16_MAX + 1];
 	unsigned i, j;
 	BOOL found = FALSE;
 
 	/* Position, two normalised node indices and their blend weight.
 	Check the indexed matrix reads and the position transform. */
-	if (layout->count != 1 || layout->stride[0] != 32 || layout->attribute[15].format ||
+	if (size > UINT16_MAX + 1u || layout->count != 1 || layout->stride[0] != 32 || layout->attribute[15].format ||
 		layout->attribute[0].format != VK_FORMAT_R32G32B32_SFLOAT || layout->attribute[0].offset ||
 		layout->attribute[5].format != VK_FORMAT_R8G8_UNORM || layout->attribute[5].offset != 28 ||
 		layout->attribute[6].format != VK_FORMAT_R16_SNORM || layout->attribute[6].offset != 30 ||
 		!device.streams[0].data || device.streams[0].stride != 32 || !height || !state->scale[1] ||
 		!(state->shader.c[7][3] > 0 && state->shader.c[7][3] <= 256) || state->shader.length < 13 ||
-		code[0][1] != 0x3615 || code[0][2] != 0x1fe27) return;
+		(code[0][0] & 15) != 2 || code[0][1] != 0x3615 || code[0][2] != 0x1fe27) return;
 	for (i = 0; i < 3; i++)
-		if (code[2 + i][2] != 0x375c + i || code[7 + i][2] != 0x375c + i ||
-			code[10 + i][1] != 0x3610 || code[10 + i][2] != 0x3607 + i) return;
+		if ((code[2 + i][0] & 15) != 2 || code[2 + i][2] != 0x375c + i ||
+			(code[7 + i][0] & 15) != 4 || code[7 + i][2] != 0x375c + i ||
+			(code[10 + i][0] & 15) != 6 || code[10 + i][1] != 0x3610 || code[10 + i][2] != 0x3607 + i) return;
 	for (i = 0; i < state->shader.length; i++)
 		for (j = 1; j <= 3; j++)
 			if ((code[i][j] & 255) == 31) return;
 
 	vertices = (const unsigned char *)PLATFORM_PHYSICAL_TO_VIRTUAL(device.streams[0].data) + first * 32;
-	rows = malloc(size * sizeof(*rows));
-	if (!rows) return;
 	for (i = 0; i < size; i++) rows[i] = vulkan_model_row(state, vertices + i * 32, height);
 	for (i = 2; i < elements; i++)
 	{
@@ -515,7 +516,6 @@ static void vulkan_strip_edges(struct vulkan_layout *layout, struct vulkan_state
 		vulkan_upload_range(layout->count++, rows, size * sizeof(*rows));
 		state->formats[3] = height;
 	}
-	free(rows);
 }
 
 static BOOL vulkan_streams(struct vulkan_draw *draw, struct vulkan_state *state, unsigned first,
