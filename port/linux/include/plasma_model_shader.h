@@ -6,6 +6,7 @@ struct nv2a_vertex_lighting;
 void plasma_model_lighting_reset(void);
 void plasma_model_lighting_slot(long light_index, short slot);
 unsigned int plasma_model_lighting_mask(void);
+int plasma_model_vertex_slot(const unsigned long *instruction);
 void plasma_model_emit_uniform(struct xgpu_text *text);
 void plasma_model_emit_vertex(struct xgpu_text *text, const unsigned long *instruction,
 	unsigned long index, const struct nv2a_vertex_lighting *lighting);

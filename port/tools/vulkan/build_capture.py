@@ -164,12 +164,71 @@ def effects(graph, build, scratch, vulkan):
         }
     }
     """
+    # Put the camera beside a vehicle before the first capture. Keep its
+    # original pose, attachments and materials throughout the burst.
+    facing = "action.desired_facing = player->desired_angles;"
+    actor = """if (game_time_initialized())
+        {
+            long tick = game_time_get();
+            if (tick == 70 && capture_actor("camouflage"))
+                cheat_active_camouflage_local_player(local_player_index);
+            if (tick >= 55 && capture_actor("vehicle"))
+            {
+                if (tick == 55)
+                {
+                    struct object_iterator iterator;
+                    struct object_datum *vehicle;
+                    long index = player_get(local_player_get_player_index(local_player_index))->unit_index;
+                    object_iterator_new(&iterator, _object_mask_vehicle, 0);
+                    vehicle = object_iterator_next(&iterator);
+                    if (index != NONE && vehicle)
+                    {
+                        real_point3d position = vehicle->object.position;
+                        position.x -= 2.5f;
+                        position.z += 0.3f;
+                        object_set_position(index, &position, NULL, NULL);
+                    }
+                }
+                player->desired_angles.yaw = 0;
+                player->desired_angles.pitch = -0.2f;
+            }
+        }
+        """
     graph = instrument(graph, build, scratch, "source/game/player_control.c", (marker, fire + marker, 1),
-                       prefix="extern int capture_fire(void);\n")
+                       (facing, actor + facing, 1),
+                       prefix="extern int capture_fire(void);\nextern int capture_actor(const char *);\n"
+                              "extern void cheat_active_camouflage_local_player(short);\n")
     # Particle sprites are queued here and drawn later with the transparent geometry.
     graph = instrument(graph, build, scratch, "source/render/render_particles.c",
                        ("built_particle_count++;", "built_particle_count++; capture_particle_count++;", 1),
                        prefix="extern unsigned capture_particle_count;\n")
+    # Occlusion fades use elapsed milliseconds. A slow screenshot must
+    # not advance the fade between identical fixed-step lighting draws.
+    graph = instrument(graph, build, scratch, "port/linux/game/plasma_occlusion.c",
+                       ('#include "cseries.h"', '#include "cseries.h"\n#include "game/game.h"', 1),
+                       ("unsigned long now = GetTickCount();",
+                        "unsigned long now = (unsigned long)game_time_get() * 1000 / TICKS_PER_SECOND;", 1))
+    # Invalidate only the local light's saved faces. Keep light selection, caster
+    # culling and the first-person exclusions identical in the two runs.
+    reset = """if (getenv("HALO_CAPTURE_REDRAW"))
+    {
+        map->tracked_faces = map->enclosure.count = map->view.valid = 0;
+        map->clear_faces = map->view_clear_faces = 0;
+    }"""
+    order = "shadow_face_order(&order, bit, views, shared && !redraw, serial);"
+    material = "draws[draw_count].camouflage = camouflage;"
+    vehicle = "if (!object_model_caster(iterator.index"
+    graph = instrument(graph, build, scratch, "port/linux/game/modern_shadows.c",
+                       (vehicle, 'if (TEST_FLAG(_object_mask_vehicle, object->object.type)) '
+                        'platform_log("vehicle caster");\n        ' + vehicle, 1))
+    graph = instrument(graph, build, scratch, "port/linux/src/modern_shadows_gl.c",
+                       (material, 'if (alpha && !opaque) platform_log("cutout caster");\n    ' + material, 1),
+                       ("map->valid = 0;", "map->valid = 0;\n    " + reset, 1),
+                       ("int redraw_faces = 0;", "int redraw_faces = 0, world_faces = 0;", 1),
+                       (order, order + "\n                if (!pass) world_faces++;", 1),
+                       ("return map->valid;", 'platform_log("local cube %d %d %d %d", map->valid, draw_count, '
+                        'world_faces, map->view_map);\n    return map->valid;', 1),
+                       prefix="#include <stdlib.h>\n")
     if vulkan:
         source = Path(__file__).with_name("capture_effects_vk.inl").read_text(encoding="utf-8")
         present = "void vulkan_present(void)"
@@ -193,7 +252,8 @@ def main():
     output = Path("build/vulkan") / (platform + ("-vk" if vulkan else "-gl") + suffix)
     output.mkdir(parents=True, exist_ok=True)
     exe = "OpenCE.exe" if windows else "opence"
-    shaders = ["draw.vert.spv", "draw.frag.spv", "draw.depth.frag.spv"] if vulkan else []
+    shaders = ["draw.vert.spv", "draw.frag.spv", "draw.depth.frag.spv", "shadow.vert.spv",
+               "shadow.frag.spv", "projector.vert.spv", "projector.frag.spv"] if vulkan else []
     with TemporaryDirectory(dir=output) as tmp:
         scratch = Path(tmp).resolve().relative_to(Path.cwd())
         graph = instrument(graph, build, scratch, "source/math/random_math.c",

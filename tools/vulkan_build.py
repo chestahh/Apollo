@@ -178,6 +178,8 @@ def build(sdk, check, gl):
                 dependencies.append(BUILD / "shadow_filter.glsl")
             if name.startswith("draw."):
                 dependencies.append(SOURCE / "draw.glsl")
+            if name == "draw.frag":
+                dependencies.append(SOURCE / "dot.glsl")
             ninja.build(shader, "glsl", SOURCE / name, implicit=dependencies)
             shaders.append(shader)
     subprocess.run(["ninja", "-f", graph], check=True)

@@ -10,6 +10,7 @@ retiring the targets and check both colours after submission.
 #include <SDL3/SDL.h>
 #include <vulkan/vulkan_core.h>
 #include "vulkan_game.h"
+#include "../../linux/include/modern_shadows.h"
 
 static SDL_Window *window;
 static unsigned mask, cube;
@@ -172,6 +173,127 @@ static void sample_target(unsigned image, unsigned x, unsigned level, int alpha)
 	vulkan_submit(&draw, &state);
 }
 
+/* Draw a white plane twice as far from the light as the caster.
+   Match pixel centres to the centres of the +Z face's texels. */
+static void local_receiver(unsigned view, const float light[4])
+{
+	struct vulkan_draw draw = {0};
+	struct vulkan_state state = {0};
+	struct draw_vertex *vertices;
+	uint16_t *indices;
+	int i;
+
+	draw.viewport[2] = draw.viewport[3] = 16;
+	draw.far_z = 1;
+	draw.pipeline.topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
+	draw.pipeline.colour = 15;
+	draw.shadow[0] = view;
+	state.lighting[2] = 1;
+	state.extent[0] = 8;
+	SDL_memcpy(state.light[0], light, 4 * sizeof(float));
+	state.shader.modes = 1 << 5;
+	state.shader.abcd = 9 << 8;
+	state.uv[1][0] = state.uv[1][1] = 1;
+	vertices = vulkan_vertices(3, sizeof(*vertices), 0, &indices);
+	SDL_memset(vertices, 0, 3 * sizeof(*vertices));
+	for (i = 0; i < 3; i++)
+	{
+		vertices[i].value[0][0] = i == 1 ? 3 : -1;
+		vertices[i].value[0][1] = i == 2 ? 3 : -1;
+		vertices[i].value[0][3] = 1;
+		vertices[i].value[10][0] = i == 1 ? 1.25f : 0.25f;
+		vertices[i].value[10][1] = i == 2 ? 1.25f : 0.25f;
+		vertices[i].value[10][2] = 0.75f;
+		vertices[i].value[10][3] = 1;
+	}
+	vulkan_submit(&draw, &state);
+}
+
+/* Cover the +Z face with a square. The texture hides its left half and
+   the ordered camouflage mask discards half the remaining samples. */
+static int local_shadows(void)
+{
+	static const struct modern_shadow_vertex vertices[] = {
+		{ { -1, -1, 1 }, {0}, 1, { 0, 0 } }, { { 1, -1, 1 }, {0}, 1, { 1, 0 } },
+		{ { -1,  1, 1 }, {0}, 1, { 0, 1 } }, { { 1,  1, 1 }, {0}, 1, { 1, 1 } }
+	};
+	static const uint16_t indices[] = { 0, 1, 2, 2, 1, 3 };
+	static const float light[] = { 0, 0, 0, 4 }, black[4] = {0};
+	static const float pose[] = { 1,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,0,1 };
+	static const float uv[] = { 1,0,0,0, 0,1,0,0 };
+	static const uint32_t texels[] = { 0, 0xffffffff };
+	static const unsigned expected[] = { 256, 128, 64, 128 };
+	unsigned world = vulkan_shadow_cube(16), view = vulkan_shadow_cube(16);
+	unsigned alpha = vulkan_texture(), target = vulkan_target(1, 16, 16, 0, 0, 0);
+	struct vulkan_mesh *mesh = vulkan_shadow_mesh(vertices, 4, indices, 6);
+	uint64_t counted[4] = {0};
+	unsigned samples[4] = {0}, i, query;
+	SDL_Surface *picture;
+	int x, y, valid;
+
+	if (!world || !view || !mesh) return 1;
+	vulkan_upload(alpha, 0, 0, 1, 0, 2, 1, 1, 0, 0, 0, texels);
+	for (i = 0; i < 3; i++)
+	{
+		vulkan_shadow_face(i ? view : world, 4, 1);
+		vulkan_visibility_begin();
+		vulkan_shadow_cast(mesh, light, pose, 1, i ? alpha : 0, uv, i == 2 ? 0.5f : 0.f, 0);
+		vulkan_visibility_end(i, 1, 1);
+	}
+	/* The hidden body must not leak into the untouched half of the view.
+	   An equal-depth probe passes only where no depth was copied. */
+	vulkan_shadow_face(view, 4, 1);
+	/* The previous light never sampled its copy before the next light
+	   reused that face. The two writes still need to run in order. */
+	vulkan_shadow_copy(world, view, 4, 1, 0, 0, 4, 16);
+	vulkan_shadow_end();
+	vulkan_shadow_copy(world, view, 4, 1, 0, 0, 8, 16);
+	vulkan_shadow_face(view, 4, 0);
+	vulkan_visibility_begin();
+	vulkan_shadow_cast(mesh, light, pose, 1, 0, NULL, 0, 1);
+	vulkan_visibility_end(3, 1, 1);
+	vulkan_shadow_face(world, 4, 0);
+	vulkan_visibility_begin();
+	vulkan_shadow_cast(mesh, light, pose, 1, 0, NULL, 0, 1);
+	query = vulkan_shadow_query_end();
+	vulkan_shadow_end();
+	vulkan_shadow_release_meshes();
+	vulkan_delete(world);
+	vulkan_delete(alpha);
+	vulkan_bind(target, 0);
+	vulkan_clear(1, black, 0, 0, 0, 0, 16, 16);
+	local_receiver(view, light);
+	vulkan_delete(view);
+	vulkan_back_buffer(target, "local.bmp");
+	vulkan_present();
+	vulkan_visibility_after_swap(samples, counted);
+	vulkan_visibility_read();
+	if (counted[0] || counted[1] || counted[2] || counted[3]) return 1;
+	vulkan_back_buffer(target, NULL);
+	vulkan_present();
+	vulkan_visibility_after_swap(samples, counted);
+	vulkan_visibility_read();
+	for (i = 0; i < SDL_arraysize(expected); i++)
+		if (!counted[i] || samples[i] != expected[i])
+		{
+			SDL_Log("Local shadow test %u covered %u samples, expected %u", i, samples[i], expected[i]);
+			return 1;
+		}
+	picture = SDL_LoadBMP("local.bmp");
+	valid = picture && picture->w == 16 && picture->h == 16;
+	for (y = 0; valid && y < 16; y++)
+		for (x = 0; valid && x < 16; x++)
+		{
+			Uint8 r, g, b, a;
+
+			valid = SDL_ReadSurfacePixel(picture, x, y, &r, &g, &b, &a) &&
+				r == (x < 8 ? 0 : 255) && g == r && b == r;
+		}
+	SDL_DestroySurface(picture);
+	if (!valid) SDL_Log("Incorrect first-person shadow mask");
+	return !valid || !query || vulkan_shadow_result(query) != 0;
+}
+
 static int shadow_maps(void)
 {
 	static const float black[4] = { 0, 0, 0, 0.25f };
@@ -251,6 +373,7 @@ int main(int argc, char **argv)
 	if (!window) return 1;
 	atexit(close_window);
 	if (!vulkan_initialize(window, SDL_atoi(argv[1]), 1)) return 1;
+	if (!SDL_strcmp(argv[1], "--local")) return local_shadows();
 	if (!SDL_strcmp(argv[1], "--shadows")) return shadow_maps();
 	mask = vulkan_texture();
 	/* Read the fill order from alpha. Later reuse the texture name
@@ -353,7 +476,9 @@ int main(int argc, char **argv)
 				vulkan_target_find(4, 2, 0) || vulkan_target_find(3, 0, 0) != feedback) return 1;
 		}
 		vulkan_back_buffer(feedback, path);
-		vulkan_visibility_read(samples, counted);
+		vulkan_present();
+		vulkan_visibility_after_swap(samples, counted);
+		vulkan_visibility_read();
 		if ((counted[0] && ((counted[0] & 1) || samples[0] != 128)) ||
 			(counted[1] && samples[1] != 2048) || counted[1] > i ||
 			(counted[2] && samples[2]) ||
@@ -364,7 +489,6 @@ int main(int argc, char **argv)
 				samples[0], samples[1], samples[2]);
 			return 1;
 		}
-		vulkan_present();
 		if (path && !check_picture(path, (i + i / 30) % 3)) return 1;
 	}
 	vulkan_delete(cube);

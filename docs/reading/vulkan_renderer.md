@@ -344,14 +344,16 @@ existing device. The dedicated server requires no display or Vulkan ICD.
 
 For the desktop build, put `glslc` and `spirv-val` on PATH and install
 Vulkan development headers. Set `VULKAN_SDK` if the compiler cannot find
-them. The build compiles and validates the vertex shader and two fragment
-variants. Keep `draw.vert.spv`, `draw.frag.spv` and `draw.depth.frag.spv`
-beside the game executable when staging a build.
+them. Keep the seven compiled shaders beside the game executable when
+staging a build. These are `draw.vert.spv`, `draw.frag.spv`,
+`draw.depth.frag.spv`, `shadow.vert.spv`, `shadow.frag.spv`,
+`projector.vert.spv` and `projector.frag.spv`.
 Use the usual desktop toolchain and SDL3 dependencies. On Windows use
 the SDK's 32-bit layer directory for diagnostics. On Linux use an i386
 loader, driver and layers for the 32-bit game. The current device needs
 Vulkan 1.3, dynamic rendering, precise occlusion queries, sampled image array indexing, BC textures,
-D32 float with stencil, an SDR transfer destination and one queue that
+D32 float with stencil, 18 sampled images per stage and descriptor set,
+an SDR transfer destination and one queue that
 supports graphics and presentation. The prototype also requires
 `VK_EXT_non_seamless_cube_map` with `nonSeamlessCubeMap`. Without it
 the device cannot reproduce the desktop GL cube filter. On llvmpipe
@@ -635,14 +637,12 @@ dynamic state on the first draw of each command buffer and on changes.
 
 In an instrumented Windows run, the average time inside queue presentation
 was about 0.8 ms per frame. Specialising the pixel shader reduced it to
-about 0.35 ms. Without VSync the desktop device now lets one submission
-and presentation overlap preparation of the next frame. The game thread
-resolves resources and copies draw parameters into the current slot. The
-submission thread records the pending commands in order. The slot holds
-up to 512 commands. A full list or a direct transfer records pending work
-on the game thread before proceeding. Only one thread uses a command pool
-at a time. The game thread waits before acquiring
-another image, resizing, using the queue again or shutting down. A single
+about 0.35 ms. M4 allowed one submission and presentation to overlap
+preparation of the next frame. The game thread resolves resources and
+copies draw parameters into the current slot. The slot holds up to 4,096
+commands, including uploads and shadow face copies. Only one thread uses a
+command pool at a time. See [M6](#command-recording-and-texture-cleanup)
+for the current recording and presentation order. A single
 frame in flight, a screenshot, VSync or an unavailable worker uses the
 synchronous path. The single-frame test caught a crash on destroying
 unallocated semaphores. Only allocated handles are now destroyed.
@@ -996,6 +996,259 @@ two 300-interval runs per renderer. GL averaged 39.9 and 39.8 FPS,
 Vulkan 42.8 and 41.2. The p99 was 25.969 and 25.941 ms on GL, 24.476
 and 25.103 ms on Vulkan. Vulkan had the longest single interval at
 40.513 ms against 37.860 on GL. Both held the 30 FPS cap on average.
+
+### M6 Dynamic lighting and local Hard shadows
+
+The game's light selection, collision fields, caster lists and face cache
+are shared with OpenGL. The desktop Vulkan build uploads the two selected
+model volumes once per view and passes the light slots to the Xbox vertex
+program or to the per-pixel lighting calculation. For vertex lighting,
+round each colour multiply-add once. Changing every multiply-add also
+changes position and normal transforms.
+
+In a map with modern shadows, keep the same per-pixel model pipeline
+when a light drops out. Use the draw's mask to skip its depth reads
+and select the original unshadowed lighting arithmetic. In a Windows
+Two Betrayals trace, splitting these pipelines compiled two more
+variants during combat (134 and 133 ms). Combining the keys reduced
+144 pipelines to 134 and removed both misses.
+
+Two further stalls (142 and 90 ms) came from the first additive and
+multiply impact decals. When the first decal appears, prepare the other
+blend functions on at most two workers. Keep the original draw order and
+require a full key match before using a pipeline. Reclaim completed
+workers before preparing another group, on use or at shutdown. If both
+workers are busy or preparation fails, compile on the drawing thread
+when needed.
+
+To check the limit in a private presentation build, hold the compiler
+threads at a semaphore before creating pipelines. Request the three
+blends for four distinct sets of combiner inputs, then count the
+outstanding thread handles in the pipeline table. Release the workers,
+wait for completion without drawing the results and repeat with four
+new inputs. The original code held 12 handles after the first group.
+The bounded version held two after each group.
+
+To test a cold compile without deleting the driver's cache, use a
+private fragment shader with a discard guarded by an impossible lighting
+mode. Change the unused value between runs. Log pipeline creation times,
+the first draw of each prepared decal and the switch to real time.
+On Windows the two compiles took 91 and 90 ms during setup. The first
+draws waited 0.015 and 0.007 ms. The longest creation during play was
+0.324 ms. This checks the timing of compilation on this route. It does
+not establish that every map first draws a decal during setup.
+
+Each local light owns a reversed-depth cube. When the weapon and hands
+need a different set of casters, copy the shared depth into a separate
+view cube before adding the hidden body to the world. The shared cache
+chooses between restoring dirty regions, copying full faces and redrawing.
+The device keeps immutable mesh buffers until the last frame using them
+retires. An unavailable depth cube leaves the existing lighting in place.
+
+A light that needs its first view cube can take one from a slot whose
+view is unused in this window. Keep the world cube and the active view
+cubes in place. Invalidate both slots' saved view coverage. Rebuild the
+new view before sampling it. Track copies by face so a second write to
+the same face waits even when there was no intervening receiver.
+In a short moving firefight trace this reduced the number of cubes from
+16 to 10. At tick 735 allocating a 2048 cube took 3.9 ms. Reusing one
+reduced the longest frame at that tick from 7.7 to 4.6 ms.
+
+Vehicle lighting also uses directional projections. The model receives
+up to two depth maps. Ground shadows reuse one scene depth copy per view
+and the game's stencil mask. OpenGL's receiver returned an integer from
+a floating-point function on an out-of-bounds sample. Mesa rejected the
+shader and skipped these passes. Returning a floating-point zero restores
+the intended comparison. The game also enables polygon offset for both
+lines and filled polygons. Clear both settings before drawing shadows.
+Leaving the line setting on biased filled casters on Mesa llvmpipe.
+
+Calculate the receiver slope before rejecting fragments outside the
+projection. A neighbouring fragment can fall outside even when the
+receiver is inside. Taking derivatives after that return gave undefined
+values at the boundary. On Windows the two-player vehicle test found
+different visibility there even with identical depth maps. Both renderers
+now compute the slope before the return. Fixtures, sun tiles, the
+flashlight and the Soft filters belong to M7.
+
+Each frame slot keeps its descriptor sets. When the first pool fills,
+append another pool if needed. Keep the full pool first so the next
+use of that slot detects exhaustion even after a draw used the second
+pool. Once the slot's fence signals, clear the lookup table and reuse
+the sets, rewriting every binding before drawing. Putting the newest
+pool first let partly filled pools hide all the full ones behind them.
+
+#### Comparing local lighting
+
+Use the two private `--effects` builds described above. Run the following
+from the checkout with local Xbox copies of the UI, Blood Gulch, Chill Out
+and Two Betrayals. On Linux substitute the two Linux executables.
+
+```sh
+python port/tools/vulkan/check_game.py --lighting build/vulkan/windows-gl-effects/OpenCE.exe build/vulkan/windows-vk-effects/OpenCE.exe <maps> <output>
+```
+
+The Chill Out firing sequence must produce distinct object passes with
+vertex lighting, per-pixel lighting and local Hard shadows. The second
+Hard run invalidates the saved faces before each light, leaving the
+selected casters and receiver exclusions in place. The normal run must
+draw fewer faces. Compare both with the same checks as the Classic runs,
+including the secondary view and visibility results on Two Betrayals.
+The private builds also enable active camouflage during firing and
+place the camera near a vehicle on Blood Gulch in separate Hard runs.
+The two-player vehicle run must allocate separate first-person depth
+cubes so the hidden player model cannot shadow the weapon and hands.
+In the private capture build, advance plasma occlusion fades by elapsed
+game ticks. Otherwise a screenshot or a slower draw can change the fade
+before the next frame. Keep the real clock in performance runs.
+
+On Windows (RTX 5070 Ti) and Linux (Mesa llvmpipe), all seven scenes
+matched within each platform across both runs of both renderers. The
+comparisons covered 144 RGBA passes, 21 final RGB frames and 48 visibility
+histories per platform. In the Chill Out Hard run, Vulkan drew 1,044
+of 3,090 world faces and OpenGL drew 1,041. Both matched the full redraw.
+In the two-player vehicle run both used 107 separate view cubes. That
+scene redrew all its world faces even with reuse enabled.
+
+Run the presentation test with `--local` to check the depth passes without
+maps. On a 16 by 16 face the opaque square covers 256 samples, its cutout
+covers 128 and half camouflage leaves 64. Copying half the world face
+into a cleared view must leave exactly 128 samples visible there and
+none visible behind the original square. Sampling the copied face on a
+white plane must darken exactly its left half. The test retires the
+meshes and cubes before submitting their last draws.
+
+| Without the receiver | With the receiver |
+| --- | --- |
+| ![White plane](../images/vulkan-view-shadow-before.png) | ![Shadow on the left half](../images/vulkan-view-shadow-after.png) |
+
+To exercise pool overflow without thousands of textures, build the
+[presentation test](../../port/tools/vulkan/present_test.c) with a
+temporary copy of `vulkan.c` using four sets per pool. Run with one,
+three and eight frame slots under synchronisation validation. Check the
+images and query results as usual. The second 60-frame interval repeats
+the workload with the same slots and should allocate no new sets. With
+eight slots, restoring the old pool order allocated 28 extra sets in
+that interval. All three slot counts allocated zero with the correction.
+
+In separate instrumented runs of the moving Two Betrayals combat minute,
+count calls to `vkAllocateDescriptorSets` and pools visited when a slot
+fills. The old path allocated 461,422 sets and visited up to 74 pools
+in a slot. Reusing sets brought those counts down to 34 and two.
+The counts exclude setup. Time the game without these counters.
+
+#### Command recording and texture cleanup
+
+The game fills a command list in draw order. A worker records batches
+of 256 commands while the game prepares the next draws. Allow one
+outstanding batch per frame slot. Wait on that slot before a direct
+command, list reuse, submission or shutdown. The presentation thread
+waits for the last batch and records any remainder in order. This lets
+the game start the next frame without waiting for that batch. A single frame
+slot keeps the work on the game thread. If worker creation fails, the
+remaining threads can still record all the commands.
+
+Without V-sync the presentation worker acquires the swapchain image,
+records the final blit, submits and presents in order. Each slot keeps
+the source image alive. Before reusing a slot, wait for the worker to
+finish with it and for the GPU fence. Never queue more frames than the
+configured slots allow. Finish outstanding work before rebuilding the
+swapchain, capturing a frame, presenting synchronously or shutting down.
+Schedule older visibility results after the swap and frame limiter, as
+OpenGL does. Polling before the swap delayed some counts by one frame in
+the two-player vehicle run and changed the picture on Two Betrayals at
+tick 140. If the presentation worker is still processing an older frame,
+let simulation run before waiting for that submission. Finish the read
+at the next target binding, query, result lookup or back buffer handoff,
+whichever comes first. Only the game thread writes the result arrays.
+
+Keep the last result while the GPU fence is unsignalled. When a slot
+returns to the game, detach its completed batches before the fence can
+be reused. Never publish the tests from the current swap.
+
+Combine adjacent image barriers only for distinct images. Select the
+stages from the old and new layouts, including vertex reads of the
+lighting volumes. Keep the acquired image's transition after the wait
+on the transfer stage. Never combine two transitions of the same image.
+
+In the moving firefight the texture cache retired 94 images together.
+Freeing them at one fence took the frame to 17.7 and 18.6 ms in two
+runs. Invalidate the descriptor lookups at the fence, then free one
+unused image per frame. Free the excess immediately above 128 images
+or 32 MiB. Decoded images retain their own budget. Drain the list on
+allocation failure before retrying, and at shutdown. The longest frame
+around that sweep in the cold compile test was 5.84 ms.
+
+Prefer coherent, mapped device memory for the reused geometry and
+caster buffers. Fall back to coherent host memory. Leave transient
+draw constants on the host. In four short Windows runs per placement,
+the mean GPU time per frame fell from 1.99–2.08 ms to 1.92–1.96 ms.
+Putting all uploads there instead added about 0.4 ms of CPU work.
+
+#### Windows scheduling
+
+On Windows the Vulkan game and command recording threads request
+[High QoS](https://learn.microsoft.com/en-us/windows/win32/procthread/quality-of-service)
+when the process uses automatic scheduling. Windows chooses the cores.
+The request leaves affinity, priority, the power plan and the NVIDIA
+OpenGL profile alone. At device shutdown the game thread returns to
+automatic scheduling and the worker exits. Leave scheduling alone if the
+process has an explicit execution speed policy or Windows cannot report it.
+The 32-bit build cannot reliably read a separate thread override.
+
+In a private build on an i7-14700K, alternating the request during a
+single moving firefight gave 273.1 FPS under automatic scheduling and
+340.6 FPS with the request. The game thread ended 8,853 of 23,612
+frames on efficiency cores under automatic scheduling and 82 of 31,856
+with the request. These intervals cover different parts of combat.
+Use separate full runs to compare renderers.
+
+Check the state with a 64-bit test launcher. On the test machine the
+32-bit process could set thread power throttling but reading it returned
+`ERROR_INVALID_PARAMETER`. Read the draw thread before device creation,
+after the local shadow test and after device shutdown. Under automatic
+process scheduling expect automatic, High QoS, then automatic again.
+With explicit High QoS or EcoQoS on the test process, expect no thread
+override at any point.
+
+#### Windows local lighting timings
+
+Run the [M0 moving Two Betrayals route](opengl_m0.md) with both
+portable release builds named `OpenCE.exe`. Check that the NVIDIA
+OpenGL profile reports threading on at startup. Use the same fixed
+setup, then measure ticks 450–5850 in real time with three frame slots.
+Use 2560 × 1440, reversed depth, 16× anisotropy, per-pixel dynamic
+lighting and Modern Hard at 2048. Disable fixture, sun, distant sun and
+flashlight shadows, AA, Bloom, Surface Bloom and dithering. Use 8-bit
+colour. This isolates local lighting. The twelve M0 targets still apply
+with the original settings.
+
+On the i7-14700K and RTX 5070 Ti, Vulkan ran first in pair 1 and
+OpenGL first in pair 2. Rates are FPS. The slowest minute
+is the slowest rolling 60 seconds. The last column measures the longest
+uninterrupted stretch below 240 FPS.
+
+| Pair | Renderer | Average | Slowest minute | 1% low | 0.1% low | p99 ms | Worst ms | Time below 240 | Longest ms |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 1 | OpenGL | 329.21 | 319.72 | 201.69 | 120.58 | 4.35 | 30.35 | 2.78% | 212.52 |
+| 1 | Vulkan | 398.21 | 390.78 | 235.56 | 194.91 | 3.89 | 7.42 | 0.83% | 24.38 |
+| 2 | OpenGL | 329.31 | 320.98 | 202.03 | 119.85 | 4.32 | 27.71 | 2.50% | 173.01 |
+| 2 | Vulkan | 397.71 | 390.92 | 238.05 | 198.16 | 3.88 | 7.12 | 0.69% | 12.09 |
+
+The camera, unit and projectile counts and firing state agreed at all
+901 samples per pair. Light counts differed by one at ten samples in
+pair 1, eight in pair 2 and ten between the two OpenGL runs. Each run
+averaged 11.30 lights and reached 22. These intervals measure the game
+loop before presentation. They do not measure display latency.
+
+Both OpenGL runs included clusters of long frames. An earlier OpenGL
+control without any frames over 8 ms averaged 328.94 FPS with 1% and
+0.1% lows of 218.81 and 190.34 FPS. Waiting for the previous presentation
+before starting simulation gave Vulkan 215.61 and 178.22 FPS in that
+pair. In two shorter traces, postponing that wait until the renderer
+needed the results cut the median wait on simulation frames from over
+0.3 ms to less than 0.01 ms. The table uses the final timing in both
+orders.
 
 ## Device and frame lifetime
 

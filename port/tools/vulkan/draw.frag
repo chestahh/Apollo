@@ -1,4 +1,7 @@
 #version 450
+#ifdef HALO_VULKAN
+#extension GL_EXT_samplerless_texture_functions : require
+#endif
 #define VARYING in
 #include "draw.glsl"
 
@@ -25,6 +28,9 @@ WORDS(stage7, 38)
 layout(binding=0) uniform sampler2D images[4];
 layout(binding=1) uniform sampler3D volumes[4];
 layout(binding=2) uniform samplerCube cubes[4];
+layout(binding=5) uniform samplerCube shadow_depth[2];
+layout(binding=6) uniform texture2D environment_depth[2];
+const uint receiver = (features >> 25) & 3u;
 #else
 layout(constant_id=0) const bool llvmpipe = false;
 #define operation pixel
@@ -52,18 +58,7 @@ vec4 stage_input(int i)
 	return reg[8 + source];
 }
 
-float dot3(vec3 a, vec3 b)
-{
-	/* llvmpipe's GL reduction starts at Z. A one-ulp difference can
-	   move a nearest sample to the adjacent texel. */
-	if (llvmpipe)
-	{
-		precise vec3 p = a * b;
-		precise float value = p.x + (p.y + p.z);
-		return value;
-	}
-	return dot(a,b);
-}
+#include "dot.glsl"
 
 float stage_dot(int i)
 {
@@ -152,7 +147,19 @@ vec4 texture_stage(int i, uint mode)
 #endif
 		return value;
 	}
-	if (mode == 2) return textureLod(volume, p, 0);
+	if (mode == 2)
+	{
+		vec4 value = textureLod(volume, p, 0);
+#ifdef HALO_VULKAN
+		if ((features & (16u << i)) != 0)
+		{
+			vec3 edge = min(p, 1 - p) * vec3(textureSize(volume, 0));
+			vec3 inside = 1 - clamp(0.5 - edge, 0, 1) * uv_scale[i].xyz;
+			value += (1 - inside.x * inside.y * inside.z) * unpackUnorm4x8(border_colour[i]).bgra;
+		}
+#endif
+		return value;
+	}
 	if (mode == 3) return textureLod(environment, uv.xyz, 0);
 	if (mode == 4) return clamp(uv, 0, 1);
 	if (mode == 5)
@@ -198,6 +205,13 @@ vec4 texture_stage(int i, uint mode)
 	}
 	return vec4(0);
 }
+
+#ifdef HALO_VULKAN
+#undef textureLod
+#undef surface
+#undef volume
+#undef environment
+#endif
 
 vec3 channel(uint field, bool alpha)
 {
@@ -300,6 +314,60 @@ void run_combiner(uint i, uvec4 stage)
 	write_registers(alpha, stage.w, true);
 }
 
+#ifdef HALO_VULKAN
+const uint model_lights = (features >> 23) & 3u;
+#include "local_shadow.glsl"
+
+/* NVIDIA GL fuses the normal's dot product in X, Y, Z order but
+rounds each distant light's colour before adding ambient light. */
+float distant_facing(vec3 n, vec3 direction)
+{
+	if (nvidia && receiver == 3 && lighting.w != 0)
+		return fma(n.z, direction.z, fma(n.y, direction.y, n.x * direction.x));
+	return dot(n, direction);
+}
+
+/* Match the model programs' c[-82] translucency, c[-79..-74]
+point lights and c[-73..-69] distant and ambient light. */
+vec3 model_lighting()
+{
+	vec3 n = world_normal.xyz * (world_normal.w * inversesqrt(max(dot(world_normal.xyz, world_normal.xyz), 1.0e-24)));
+	float facing = distant_facing(n, -c[23].xyz);
+	vec2 distant = vec2(1);
+	if (receiver == 3)
+		for (uint i = 0; i < 2; i++)
+			if ((lighting.w & (4u << i)) != 0)
+				distant[i] = environment_visibility(environment_depth[i], environment_frame[i], world_position);
+	float first = max(max(facing, -facing * c[14].z), 0);
+	float second = max(distant_facing(n, -c[25].xyz), 0);
+	vec3 light;
+	if (nvidia && receiver == 3 && lighting.w != 0)
+	{
+		precise vec3 base = c[27].xyz + first * c[24].xyz * distant.x + second * c[26].xyz * distant.y;
+		light = base;
+	}
+	else light = c[27].xyz + first * c[24].xyz * distant.x + second * c[26].xyz * distant.y;
+	if (model_lights == 2)
+		for (uint i = 0; i < 2; i++)
+		{
+			uint first = 17 + 3 * i;
+			vec3 delta = c[first].xyz - world_position;
+			float distance_squared = dot(delta, delta);
+			vec3 l = delta * inversesqrt(max(distance_squared, 1.0e-12));
+			float intensity = max(1 - distance_squared * c[first].w, 0);
+			if ((lighting.y & (1u << i)) != 0)
+				intensity = intensity * intensity * plasma_visibility(i, world_position);
+			float cone = clamp(dot(l, -c[first+1].xyz) * c[first+1].w + c[first+2].w, 0, 1);
+			float strength = intensity * clamp(dot(l, n), 0, 1);
+			if (receiver == 3 && (lighting.w & (1u << i)) != 0)
+				strength *= local_visibility(shadow_depth[i], light_position[i], world_position - light_position[i].xyz,
+					strength != 0 && cone != 0);
+			light += strength * cone * c[first+2].xyz;
+		}
+	return clamp(light, 0, 1);
+}
+#endif
+
 void shade()
 {
 #if !defined(HALO_VULKAN) || defined(REPLACE_DEPTH)
@@ -322,11 +390,22 @@ void shade()
 	reg[3] = vec4(fog_colour.rgb, clamp(fog.x, 0, 1));
 #endif
 	reg[4] = diffuse;
+#ifdef HALO_VULKAN
+	if (model_lights != 0) reg[4].rgb = model_lighting();
+#endif
 	reg[5] = specular;
 	sample_stage(0);
 	sample_stage(1);
 	sample_stage(2);
 	sample_stage(3);
+#ifdef HALO_VULKAN
+	if (receiver == 1 || receiver == 2)
+	{
+		vec3 delta = (texcoord[receiver].xyz - vec3(0.5)) * shadow_extent.x;
+		reg[8 + receiver] *= local_visibility(shadow_depth[0], light_position[0], delta,
+			any(notEqual(reg[8 + receiver], vec4(0))));
+	}
+#endif
 	reg[12].a = reg[8].a;
 #ifdef HALO_VULKAN
 	uint count = operation.x & 255;

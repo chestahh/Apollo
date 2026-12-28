@@ -74,6 +74,23 @@ static unsigned vulkan_stencil(DWORD op)
 	}
 }
 
+static void vulkan_viewport(int viewport[4])
+{
+	viewport[0] = target_pixel((float)device.viewport.X, 0);
+	viewport[1] = target_pixel((float)device.viewport.Y, 1);
+	viewport[2] = target_pixel((float)(device.viewport.X + device.viewport.Width), 0) - viewport[0];
+	viewport[3] = target_pixel((float)(device.viewport.Y + device.viewport.Height), 1) - viewport[1];
+}
+
+int vulkan_shadow_view(int viewport[4], float pixel_center[2])
+{
+	if (!device.depth_stencil || !vulkan_targets()) return 0;
+	pixel_center[0] = target_scale[0] * (0.5f + UI_OFFSET);
+	pixel_center[1] = target_scale[1] * 0.5f;
+	vulkan_viewport(viewport);
+	return viewport[2] > 0 && viewport[3] > 0;
+}
+
 static void vulkan_raster(struct vulkan_draw *draw)
 {
 	const DWORD *rs = D3D__RenderState;
@@ -81,10 +98,7 @@ static void vulkan_raster(struct vulkan_draw *draw)
 	DWORD write = rs[D3DRS_COLORWRITEENABLE];
 	DWORD op = rs[D3DRS_BLENDOP];
 
-	draw->viewport[0] = target_pixel((float)device.viewport.X, 0);
-	draw->viewport[1] = target_pixel((float)device.viewport.Y, 1);
-	draw->viewport[2] = target_pixel((float)(device.viewport.X + device.viewport.Width), 0) - draw->viewport[0];
-	draw->viewport[3] = target_pixel((float)(device.viewport.Y + device.viewport.Height), 1) - draw->viewport[1];
+	vulkan_viewport(draw->viewport);
 	draw->near_z = xgpu_reversed_depth ? 1 - device.viewport.MaxZ : device.viewport.MinZ;
 	draw->far_z = xgpu_reversed_depth ? 1 - device.viewport.MinZ : device.viewport.MaxZ;
 	key->depth = device.depth_stencil && rs[D3DRS_ZENABLE];
@@ -111,6 +125,18 @@ static void vulkan_raster(struct vulkan_draw *draw)
 	draw->reference = rs[D3DRS_STENCILREF];
 	draw->read_mask = rs[D3DRS_STENCILMASK];
 	draw->write_mask = rs[D3DRS_STENCILWRITEMASK];
+	/* The environment projector multiplies only world receivers. Bit
+	   zero still distinguishes the stock shadow exclusions. */
+	if (device.depth_stencil && modern_environment_marking())
+	{
+		key->stencil = 1;
+		if (!rs[D3DRS_STENCILENABLE]) key->test = VK_COMPARE_OP_ALWAYS;
+		key->fail = key->zfail = VK_STENCIL_OP_KEEP;
+		key->pass = VK_STENCIL_OP_REPLACE;
+		draw->reference = (draw->reference & 127) | 128;
+		draw->read_mask = rs[D3DRS_STENCILENABLE] ? draw->read_mask & 127 : 0;
+		draw->write_mask = 128;
+	}
 	key->colour = ((write & D3DCOLORWRITEENABLE_RED) ? 1 : 0) | ((write & D3DCOLORWRITEENABLE_GREEN) ? 2 : 0) |
 		((write & D3DCOLORWRITEENABLE_BLUE) ? 4 : 0) | ((write & D3DCOLORWRITEENABLE_ALPHA) ? 8 : 0);
 	key->blend = rs[D3DRS_ALPHABLENDENABLE] != 0;
@@ -223,15 +249,16 @@ static void vulkan_stage(struct vulkan_draw *draw, struct vulkan_state *state, u
 		}
 		if (sampler->anisotropy > vulkan_max_anisotropy()) sampler->anisotropy = vulkan_max_anisotropy();
 	}
-	/* Core Vulkan has only three border colours. For the game's linear
-	2D masks, add the missing colour to a transparent-black sample. */
-	if (!sampler->border && ts[D3DTSS_BORDERCOLOR] && mode == 1 && sampler->min && sampler->mag)
+	/* The loading screen leaves a grey border on stage 1. The next
+	light can sample it on any of the three attenuation volume axes. */
+	if (!sampler->border && ts[D3DTSS_BORDERCOLOR] && (mode == 1 || mode == 2) && sampler->min && sampler->mag)
 	{
-		for (j = 0; j < 2; j++)
+		if (mode == 2) state->uv[i][0] = state->uv[i][1] = 0;
+		for (j = 0; j < (mode == 2 ? 3 : 2); j++)
 			if (sampler->address[j] == VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER)
 			{
 				state->border[i] = ts[D3DTSS_BORDERCOLOR];
-				state->uv[i][2 + j] = 1;
+				state->uv[i][mode == 2 ? j : 2 + j] = 1;
 			}
 	}
 	if (!i)
@@ -250,6 +277,25 @@ static void vulkan_stage(struct vulkan_draw *draw, struct vulkan_state *state, u
 	state->shader.bump[i][3] = dword_to_float(ts[D3DTSS_BUMPENVMAT11]);
 	state->shader.luminance[i][0] = dword_to_float(ts[D3DTSS_BUMPENVLSCALE]);
 	state->shader.luminance[i][1] = dword_to_float(ts[D3DTSS_BUMPENVLOFFSET]);
+}
+
+/* Decoded operands use bits 0..17. Mark the reads of the skinned
+normal and position before the program overwrites their registers. */
+static void vulkan_model_instructions(struct draw_state *state, const struct vertex_shader_object *program)
+{
+	struct nv2a_vertex_lighting lighting;
+	unsigned i;
+
+	if (!nv2a_vertex_shader_lighting(program->instructions, state->length, &lighting)) return;
+	state->program[lighting.normal_instruction][1] |= (1 + lighting.normal_register) << 24;
+	if (lighting.position_instruction == ~0UL) return;
+	state->program[lighting.position_instruction][3] |= (1 + lighting.position_register) << 24;
+	if (lighting.lights == 2)
+		for (i = lighting.position_instruction + 1; i < state->length; i++)
+		{
+			int slot = plasma_model_vertex_slot(program->instructions + i * 4);
+			if (slot >= 0) state->program[i][2] |= (1 + slot) << 24;
+		}
 }
 
 /* Cache only the translation of the instruction words. A new device
@@ -272,10 +318,79 @@ static unsigned vulkan_instructions(struct draw_state *state, const struct verte
 		memcpy(state->program, program->instructions, bytes);
 		memcpy(cache[slot].input, state->program, bytes);
 		cache[slot].unit_w = nv2a_compile_state(state, state);
+		vulkan_model_instructions(state, program);
 		memcpy(cache[slot].output, state->program, bytes);
 		cache[slot].length = state->length;
 	}
 	return cache[slot].unit_w;
+}
+
+/* Collision fields are immutable for one view. Keep the resolved
+textures across materials, including when a light changes slots. */
+static unsigned vulkan_model_volume(const DWORD *resource)
+{
+	static struct { const DWORD *resource; unsigned texture; } resolved[16];
+	static unsigned long view;
+	static unsigned count;
+	unsigned long current = plasma_occlusion_view_serial();
+	struct xgpu_texture_description description;
+	GLenum target;
+	unsigned i, texture;
+
+	if (view != current)
+	{
+		view = current;
+		count = 0;
+	}
+	for (i = 0; i < count; i++)
+		if (resolved[i].resource == resource) return resolved[i].texture;
+	texture = xgpu_texture_get(resource, NULL, &target, &description);
+	if (!texture || target != GL_TEXTURE_3D) return 0;
+	if (count < sizeof(resolved) / sizeof(resolved[0]))
+	{
+		resolved[count].resource = resource;
+		resolved[count++].texture = texture;
+	}
+	return texture;
+}
+
+static void vulkan_model_lighting(struct vulkan_draw *draw, struct vulkan_state *state,
+	const struct vertex_shader_object *program)
+{
+	unsigned mask = program->plasma_model ? plasma_model_lighting_mask() : 0;
+	int stage = modern_shadows_world_stage();
+	int i;
+
+	if (program->shadow_model && (modern_shadows_model_mask() || modern_environment_model_active()))
+	{
+		stage = 3;
+		state->lighting[0] = program->plasma_lighting.lights;
+		vulkan_model_shadows(draw, state);
+	}
+	else if (program->lighting.lights && per_pixel_lighting()) state->lighting[0] = program->lighting.lights;
+	if (stage > 0 && stage <= 3)
+	{
+		for (i = 0; i < (stage == 3 ? 2 : 1); i++)
+		{
+			draw->shadow[i] = vulkan_shadow_receiver(i, state->light[i]);
+			if (draw->shadow[i]) state->lighting[3] |= 1u << i;
+		}
+		if (state->lighting[3]) state->lighting[2] = stage;
+		state->extent[0] = modern_shadows_world_extent();
+	}
+	/* A model can leave a light's shadow during a burst. Keep its
+	   pipeline and let the mask select the active shadows per draw. */
+	if (!state->lighting[2] && state->lighting[0] && program->shadow_model && modern_shadows_enabled())
+		state->lighting[2] = 3;
+	state->lighting[1] = mask;
+	for (i = 0; mask && i < 2; i++)
+		if (mask & (1u << i))
+		{
+			float *transform = state->occlusion[i];
+			const DWORD *resource = plasma_occlusion_model_texture(i, transform);
+			if (resource) draw->volume[i] = vulkan_model_volume(resource);
+			if (!draw->volume[i]) transform[3] = 0;
+		}
 }
 
 static int vulkan_program(struct vulkan_draw *draw, struct vulkan_state *state)
@@ -289,6 +404,7 @@ static int vulkan_program(struct vulkan_draw *draw, struct vulkan_state *state)
 	{
 		if (!program || !program->instructions || program->instruction_count > DRAW_INSTRUCTIONS) return FALSE;
 		state->formats[2] = vulkan_instructions(raw, program);
+		vulkan_model_lighting(draw, state, program);
 	}
 	raw->reversed = xgpu_reversed_depth;
 	raw->modes = rs[D3DRS_PSTEXTUREMODES];

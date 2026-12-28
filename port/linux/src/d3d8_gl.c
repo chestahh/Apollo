@@ -4470,6 +4470,7 @@ HRESULT WINAPI D3DDevice_GetVisibilityTestResult(DWORD index, UINT *result, ULON
 		*time_stamp = 0;
 	index %= VISIBILITY_TEST_SLOTS;
 #ifdef HALO_VULKAN
+	vulkan_visibility_read();
 	if (result) *result = vulkan_ready ? device.visibility_known[index] : 0;
 	return S_OK;
 #endif
@@ -4519,6 +4520,9 @@ unsigned long long xgpu_visibility_tests_ended(unsigned long index)
 
 unsigned long long xgpu_visibility_test_counted(unsigned long index)
 {
+#ifdef HALO_VULKAN
+	vulkan_visibility_read();
+#endif
 	return device.visibility_counted[index % VISIBILITY_TEST_SLOTS];
 }
 
@@ -10213,8 +10217,8 @@ void WINAPI D3DDevice_Present(CONST RECT *source_rectangle, CONST RECT *destinat
 			*config_string("debug.screenshot_directory"))
 			snprintf(path, sizeof(path), "%s/frame%05lu.bmp", config_string("debug.screenshot_directory"), device.frame);
 		vulkan_back_buffer(vulkan_surface(&device.back_buffer), *path ? path : NULL);
-		vulkan_visibility_read(device.visibility_known, device.visibility_counted);
 		platform_video_swap();
+		vulkan_visibility_after_swap(device.visibility_known, device.visibility_counted);
 		hud_hires_mod_end_frame();
 		memory_watch_begin_frame();
 		xgpu_texture_cache_begin_frame();

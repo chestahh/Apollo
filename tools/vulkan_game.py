@@ -20,7 +20,7 @@ def headers():
 def flags(source):
     if source.name in ("memory_watch.c", "win32_memory_watch.c"):
         return " -DHALO_VULKAN"
-    if source.name in ("d3d8_gl.c", "sdl_platform.c", "hud_hires.c", "text_hires.c",
+    if source.name in ("d3d8_gl.c", "modern_shadows_gl.c", "sdl_platform.c", "hud_hires.c", "text_hires.c",
                        "menu_files.c", "mcc_texture_bridge.c", "xbox_textures.c", "xgpu_texture_names.c"):
         return FLAGS + (headers() if source.name == "d3d8_gl.c" else "")
     return ""
@@ -39,10 +39,23 @@ def shaders(n, platform, out):
     n.rule(rule, command=shell + "glslc --target-env=vulkan1.3 -DHALO_VULKAN $defines $in -o $out && "
                          "spirv-val --target-env vulkan1.3 $out")
     outputs = []
-    for name in ("draw.vert", "draw.frag", "draw.depth.frag"):
+    for name in ("draw.vert", "draw.frag", "draw.depth.frag", "shadow.vert", "shadow.frag",
+                 "projector.vert", "projector.frag"):
         output = out / (name + ".spv")
         depth = name == "draw.depth.frag"
+        includes = []
+        if name.startswith("shadow."):
+            includes.append(SOURCE / "shadow.glsl")
+        if name.startswith("draw."):
+            includes.append(SOURCE / "draw.glsl")
+            if name.endswith(".frag"):
+                includes.append(SOURCE / "local_shadow.glsl")
+        if name.endswith(".frag") and name != "shadow.frag":
+            includes.append(SOURCE / "dot.glsl")
+        if name in ("shadow.vert", "draw.frag", "draw.depth.frag", "projector.frag"):
+            includes.append(SOURCE / "projection.glsl")
         n.build(outputs=output, rule=rule, inputs=SOURCE / ("draw.frag" if depth else name),
-                implicit=[SOURCE / "draw.glsl"], variables={"defines": "-DREPLACE_DEPTH" if depth else ""})
+                implicit=includes,
+                variables={"defines": "-DREPLACE_DEPTH" if depth else ""})
         outputs.append(output)
     return outputs

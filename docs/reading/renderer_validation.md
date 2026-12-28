@@ -181,6 +181,74 @@ differences even if a global error metric passes.
   and overlays after a viewport change. Include equivalent content with a
   different name. Capture actual gameplay separately from successful loading.
 
+### Local lighting and Hard shadows
+
+Use the [lighting captures](vulkan_renderer.md#comparing-local-lighting)
+to compare both renderers and both face update policies. Check that the
+object pass changes with the lighting mode, a shadow reaches the ground,
+and cutouts reach the caster list. Count world faces separately from
+view cubes. A run with zero view cubes cannot establish that the weapon
+and hands received their own depth. Exercise the copy and world-only
+draws separately with the presentation test's `--local` option.
+
+For the moving Two Betrayals run, check the tick of the door switches
+and the transition to real time before comparing the combat interval.
+Using the same route file and random seed alone can still produce
+different battles if a frame stall changes when an input takes effect.
+Compare the camera, firing, live units, projectiles and lights at the
+same ticks. Keep the cold run and record any stalls separately. Repeat
+the timed pair if the workloads diverge. Keep isolated local lighting
+results separate from the [frozen Windows runs](opengl_m0.md).
+
+## Graphics settings in M8
+
+Inventory the display settings in `port_config.c` and the video menu
+generator against their actual OpenGL callers. For each supported option
+record the saved value, effective value, application point (immediate,
+map change or restart), inputs and visible effect. Compare the same
+transition on Vulkan and OpenGL, including a return to the original
+setting and a fresh launch. Check defaults, every discrete choice and
+the endpoints and a middle value of each slider. Include unsupported
+combinations and hardware limits. Check the fallback and menu state.
+
+Capture each effect on content where the OpenGL control visibly changes.
+Two unchanged pictures cannot prove that an enabled effect works. Also
+check a negative control where the effect should leave the picture alone.
+Compare intermediate images as well as final output and check the HUD,
+menus and adjacent views for leakage. Repeat with AA, colour depth,
+dithering, resolution scaling and HDR combinations that affect the pass.
+
+For Bloom, test off, default, strong and stronger (0, 1, 1.25 and
+1.5 in the OpenGL renderer) with Surface Bloom off and on, in SDR and
+HDR. Check the menu, saved strings, legacy boolean values in
+`config.toml` and the `HALO_BLOOM` override. Both boolean inputs must
+still select default for true and off for false. Include a bright highlight,
+brightly lit sand and an ineligible surface in the same view. With Bloom off, toggling
+Surface Bloom must leave the picture unchanged. At each active strength
+compare the highlight, surface mask, blur and composite. Disable Bloom
+while Surface Bloom is selected, then re-enable it and change maps.
+Check that the selection survives as it does on OpenGL and no pixels
+remain from the previous mask. Check HDR display output separately on
+capable hardware.
+
+## Checking OpenGL workarounds
+
+Trace the failure which led to each workaround. Reproduce it on the
+affected configuration where possible, keep the working OpenGL run as
+a control and test Vulkan against the same observable result. Record
+the GPU, driver, settings and duration. A different implementation or
+a clean validation log alone cannot close a hardware issue. Leave a
+case open if the original conditions are unavailable.
+
+| Failure and OpenGL control | Vulkan check | Evidence still needed |
+| --- | --- | --- |
+| Radeon RX 9070 firing stalls when replacing stream storage. OpenGL rotates buffers. | Reuse each slot's mapped vertex and index storage only after its fence. Change contents at the same CPU address, wrap the slots, then measure cold and sustained firing. | The presentation stripes and Windows firefight exercise reuse on NVIDIA. Repeat on the RX 9070 with its original driver and record the longest stalls. |
+| AMD query names could repeat or be zero. Copying visibility counts to a buffer also lost lights and flares. OpenGL checks names and reads completed queries on the CPU. | Check pool creation, wait for completion before reading results on the CPU and compare visibility histories. Include repeated slots, a fully hidden target and a 4,097-draw overflow. | Recheck counts and flare stability on the affected AMD driver. |
+| Intel on Windows could stall for 50–60 ms every sixth frame. OpenGL limits queued frames with fences. | Check fence reuse with one, three and eight slots, resize and toggle V-sync. Plot individual intervals and check for a repeating stall. | Capture the Windows Intel trace. A high average on another GPU cannot rule out periodic stalls. |
+| Long uninterrupted runs of small draws could hang Mesa Intel graphics. OpenGL inserts periodic barriers. | Exercise long effects sequences and inspect device status and driver reset logs on an isolated Intel test system. | A short overflow test or a run on llvmpipe cannot establish Intel hardware stability. |
+| NVIDIA OpenGL threading changes draw throughput. The reference uses the profile for OpenCE.exe. | Verify threading in the OpenGL startup log. Compare the same offline workload, frame intervals and queue depth with Vulkan command recording enabled and disabled. | Repeat the full performance matrix with the finished renderer. |
+| Radeon Soft shadows could speckle. OpenGL restricts Soft on affected renderers. | Run the [Soft regression sequence](#vulkan-regression-sequence) with both filters and verify the effective filter in each run. | A Hard fallback cannot count as a Soft pass. Radeon remains unverified. |
+
 ## Radeon Soft shadows
 
 The reported system was an RX 7600 with Adrenalin 26.12.1 and an i5-10400F.

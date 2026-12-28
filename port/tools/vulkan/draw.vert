@@ -5,6 +5,9 @@
 layout(location=0) in vec4 attribute_value[16];
 #ifdef HALO_VULKAN
 invariant gl_Position;
+layout(constant_id=0) const uint program_flags = 0;
+const bool pixel_lights = (program_flags & (1u << 18)) != 0;
+const bool vertex_lights = (program_flags & (1u << 19)) != 0;
 #endif
 
 vec4 r[16];
@@ -107,9 +110,37 @@ void execute_instruction(uvec4 instruction)
 	vec4 a = read_operand(instruction.y);
 	vec4 b = read_operand(instruction.z);
 	vec4 d = read_operand(instruction.w);
+#ifdef HALO_VULKAN
+	/* The upper byte marks a model register or light slot, plus one. */
+	if (pixel_lights && (instruction.y >> 24) != 0)
+	{
+		vec3 n = r[(instruction.y >> 24) - 1].xyz;
+		world_normal = vec4(n, length(n));
+	}
+	if ((pixel_lights || vertex_lights) && (instruction.w >> 24) != 0)
+		world_position = r[(instruction.w >> 24) - 1].xyz;
+	if (vertex_lights && (instruction.z >> 24) != 0)
+	{
+		uint slot = (instruction.z >> 24) - 1;
+		if ((lighting.y & (1u << slot)) != 0)
+		{
+			vec4 light = c[17 + slot * 3];
+			vec3 delta = light.xyz - world_position;
+			b.xyz *= max(1 - dot(delta, delta) * light.w, 0) * plasma_visibility(slot, world_position);
+		}
+	}
+#endif
 	/* Both units read the old registers before either writes. */
 	vec4 product = mac(m, a, b, d);
 	vec4 scalar = ilu(s, d);
+#ifdef HALO_VULKAN
+	/* GL rounds each colour accumulation once, including temporary
+	   registers between the two point lights and the two distant lights.
+	   Keep position and normal transforms on the invariant path. */
+	uint source = instruction.z & 255;
+	if (vertex_lights && m == 4 && ((instruction.z >> 24) != 0 || source == 32 + 24 || source == 32 + 26))
+		product = fma(a, b, d);
+#endif
 	if ((bits & 0x80000000u) != 0)
 	{
 		uint row = (instruction.z & 255) - 32;
@@ -156,7 +187,6 @@ void execute_instruction(uvec4 instruction)
 #ifdef HALO_VULKAN
 /* Resolve short programs at pipeline creation. Longer programs use
 the same instruction handler with operands from the uniform block. */
-layout(constant_id=0) const uint program_flags = 0;
 const uint length_hint = program_flags & 65535u;
 #define FOUR(n) STEP(n,0) STEP(n,1) STEP(n,2) STEP(n,3)
 #define PROGRAM FOUR(0) FOUR(4) FOUR(8) FOUR(12) FOUR(16) FOUR(20) \
@@ -177,6 +207,10 @@ void main()
 	}
 	o[5] = o[6] = vec4(1);
 	clip_position = attribute_register(0);
+#ifdef HALO_VULKAN
+	world_normal = vec4(0);
+	world_position = vec3(0);
+#endif
 	if (control.x == 0)
 	{
 		o[3] = attribute_register(3);
