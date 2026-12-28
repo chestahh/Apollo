@@ -6,6 +6,12 @@ int capture_fire(void)
 	return getenv("HALO_CAPTURE_FIRE") != NULL;
 }
 
+int capture_actor(const char *name)
+{
+	const char *actor = getenv("HALO_CAPTURE_ACTOR");
+	return actor && !strcmp(actor, name);
+}
+
 void capture_effect(const char *name, int target, int window)
 {
 	extern long game_time_get(void);

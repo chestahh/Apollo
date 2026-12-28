@@ -11,6 +11,8 @@ pointer to a D3D object survives submission.
 #include "nv2a_draw.h"
 
 struct SDL_Window;
+struct modern_shadow_vertex;
+struct vulkan_mesh;
 
 #define VULKAN_SHORT_PROGRAM 48
 
@@ -21,6 +23,11 @@ struct vulkan_state
 	uint32_t alpha[4];
 	uint32_t border[4];
 	uint32_t formats[4];
+	uint32_t lighting[4];
+	float occlusion[2][4];
+	float light[2][4];
+	float extent[4];
+	float environment[2][16];
 };
 
 struct vulkan_layout
@@ -49,7 +56,11 @@ struct vulkan_draw
 {
 	struct vulkan_pipeline pipeline;
 	struct vulkan_sampler sampler[4];
-	unsigned texture[4], viewport[4];
+	unsigned texture[4];
+	int viewport[4];
+	unsigned volume[2];
+	unsigned shadow[2];
+	unsigned environment[2];
 	float near_z, far_z, slope, units, blend[4];
 	unsigned reference, read_mask, write_mask;
 };
@@ -60,7 +71,9 @@ void vulkan_swap_interval(int interval);
 void vulkan_present(void);
 void vulkan_visibility_begin(void);
 void vulkan_visibility_end(unsigned slot, uint64_t test, float area);
-void vulkan_visibility_read(unsigned *samples, uint64_t *counted);
+/* The device owns both arrays. Keep them alive through the next read. */
+void vulkan_visibility_after_swap(unsigned *samples, uint64_t *counted);
+void vulkan_visibility_read(void);
 void vulkan_back_buffer(unsigned texture, const char *capture);
 unsigned vulkan_target(unsigned address, unsigned width, unsigned height, int depth, unsigned scale, unsigned slot);
 unsigned vulkan_target_find(unsigned address, unsigned scale, unsigned slot);
@@ -85,6 +98,31 @@ void vulkan_upload(unsigned texture, unsigned kind, unsigned face, unsigned leve
 	unsigned width, unsigned height, unsigned depth, unsigned format, unsigned x, unsigned y,
 	const void *data);
 void vulkan_mipmap(unsigned texture);
+unsigned vulkan_shadow_cube(unsigned side);
+unsigned vulkan_shadow_map(unsigned side);
+void vulkan_shadow_project(unsigned target, const float projection[16]);
+int vulkan_shadow_view(int viewport[4], float pixel_center[2]);
+int vulkan_shadow_snapshot(unsigned *scene, int copied);
+struct vulkan_projection
+{
+	float frame[16], camera[16], projection[16];
+	float viewport[4], colour[4], radius;
+	int reversed;
+};
+void vulkan_shadow_receive(unsigned scene, unsigned shadow, const int rect[4], const struct vulkan_projection *projection);
+struct vulkan_mesh *vulkan_shadow_mesh(const struct modern_shadow_vertex *vertices, unsigned count,
+	const uint16_t *indices, unsigned elements);
+void vulkan_shadow_release_meshes(void);
+void vulkan_shadow_copy(unsigned src, unsigned dst, unsigned face, unsigned count,
+	int x, int y, unsigned w, unsigned h);
+void vulkan_shadow_face(unsigned cube, unsigned face, int clear);
+void vulkan_shadow_cast(const struct vulkan_mesh *mesh, const float *light, const float *pose,
+	unsigned nodes, unsigned alpha, const float *uv, float camouflage, int probe);
+void vulkan_shadow_end(void);
+unsigned vulkan_shadow_query_end(void);
+int vulkan_shadow_result(unsigned query);
+unsigned vulkan_shadow_receiver(int slot, float light[4]);
+void vulkan_model_shadows(struct vulkan_draw *draw, struct vulkan_state *state);
 unsigned vulkan_target_mips(const unsigned *targets, unsigned levels, unsigned width, unsigned height);
 
 #endif

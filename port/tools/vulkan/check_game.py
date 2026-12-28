@@ -20,7 +20,7 @@ def loading_pattern():
 
 
 def capture(exe, maps, output, vulkan, level, pacing=False, long_pacing=False, transitions=False,
-            scene=None, players=1, fire=False):
+            scene=None, players=1, fire=False, lighting=None, redraw=False):
     output.mkdir()
     with TemporaryDirectory() as tmp:
         root = Path(tmp)
@@ -31,7 +31,8 @@ def capture(exe, maps, output, vulkan, level, pacing=False, long_pacing=False, t
             if (exe.parent / name).is_file():
                 shutil.copy2(exe.parent / name, root / name)
         if vulkan:
-            for name in ("draw.vert.spv", "draw.frag.spv", "draw.depth.frag.spv"):
+            for name in ("draw.vert.spv", "draw.frag.spv", "draw.depth.frag.spv", "shadow.vert.spv",
+                         "shadow.frag.spv", "projector.vert.spv", "projector.frag.spv"):
                 shutil.copy2(exe.parent / name, root / name)
         for name in ("ui.map", (scene or "bloodgulch") + ".map"):
             shutil.copy2(maps / name, root / "maps" / name)
@@ -53,6 +54,18 @@ def capture(exe, maps, output, vulkan, level, pacing=False, long_pacing=False, t
                    HALO_SCREENSHOT_DIR=str(output), HALO_SCREENSHOT_EVERY="20", SDL_AUDIO_DRIVER="dummy")
         if scene:
             env.update(HALO_SHADOW_RESOLUTION="1024", HALO_SHADOW_MAP_REUSE="true", HALO_MODERN_SHADOWS="off")
+        if lighting:
+            for setting in ("PLASMA_OCCLUSION", "JACKAL_SHIELD_LIGHTING", "WEAPON_GLOW", "VEHICLE_LIGHTING",
+                            "WORLD_LIGHTING", "NEEDLER_LIGHTING", "AMMO_COUNTER_LIGHTING", "FUEL_ROD_LIGHTING",
+                            "COVENANT_SHIELD_LIGHTING", "MUZZLE_LIGHTING", "PLASMA_LIGHTING", "SHIELD_GLOW"):
+                env["HALO_" + setting] = "true"
+            env["HALO_PER_PIXEL_LIGHTING"] = "false" if lighting == "vertex" else "true"
+            if lighting in ("hard", "vehicle", "camouflage"):
+                env["HALO_MODERN_SHADOWS"] = "hard"
+            if lighting in ("vehicle", "camouflage"):
+                env["HALO_CAPTURE_ACTOR"] = lighting
+            if redraw:
+                env["HALO_CAPTURE_REDRAW"] = "1"
         if fire:
             env["HALO_CAPTURE_FIRE"] = "1"
         if transitions:
@@ -182,14 +195,15 @@ def stages(directory, players):
     return images
 
 
-def check_coverage(directory, images, fire, players):
+def check_coverage(directory, images, fire, players, lighting):
     def changed(before, after, window):
         def image(stage):
             return next(value for name, value in images.items() if f"-0-{window}-{stage}-" in name)
         return image(before) != image(after)
 
-    if players > 1 and not any(changed("lightmaps", "shadows", i) for i in range(players)):
-        raise RuntimeError(f"No Classic shadow in {directory}")
+    if players > 1 or lighting == "vehicle":
+        if not any(changed("lightmaps", "shadows", i) for i in range(players)):
+            raise RuntimeError(f"No shadow on the ground in {directory}")
     if fire:
         counts = re.findall(rb"particle sprites (\d+)", (directory / "run.log").read_bytes())
         if not any(map(int, counts)):
@@ -199,24 +213,62 @@ def check_coverage(directory, images, fire, players):
                 raise RuntimeError(f"Inactive {after} pass in {directory}")
 
 
+def check_cubes(directory, redraw, mode, players):
+    log = (directory / "run.log").read_bytes()
+    if b"cannot compile" in log or b"cannot link" in log:
+        raise RuntimeError(f"Shadow capture used a shader fallback in {directory}")
+    cubes = [tuple(map(int, row)) for row in re.findall(rb"local cube (\d+) (\d+) (\d+) (\d+)", log)]
+    if not all(valid for valid, _, _, _ in cubes) or not any(draws for _, draws, _, _ in cubes):
+        raise RuntimeError(f"Missing local shadow casters or failed allocation in {directory}")
+    faces = sum(n for _, _, n, _ in cubes)
+    if (redraw or mode == "hard") and (faces == 6 * len(cubes)) != redraw:
+        raise RuntimeError(f"Unexpected local shadow face reuse in {directory}")
+    if b"cutout caster" not in log:
+        raise RuntimeError(f"No alpha-tested caster in {directory}")
+    if mode == "vehicle" and b"vehicle caster" not in log:
+        raise RuntimeError(f"No vehicle in the light's caster list in {directory}")
+    views = sum(view for _, _, _, view in cubes)
+    if players > 1 and not views:
+        raise RuntimeError(f"No separate first-person depth cube in {directory}")
+    print(f"{directory.name}  {faces}/{6 * len(cubes)} world faces drawn  {views} view cubes", flush=True)
+
+
 def check_effects(args, output):
     failed = False
-    scenes = [(name, 1, False) for name in ("bloodgulch", "beavercreek", "chillout", "carousel", "sidewinder",
-                                            "a30", "b30", "c40")]
-    scenes.extend(("bloodgulch", n, False) for n in (2, 3, 4))
-    scenes.append(("chillout", 1, True))
-    for scene, players, fire in scenes:
+    lit_objects = set()
+    if args.lighting:
+        scenes = [("chillout", 1, True, mode) for mode in ("vertex", "pixel", "hard", "camouflage")]
+        scenes.extend(("bloodgulch", n, True, "vehicle") for n in (1, 2))
+        scenes.append(("c40", 1, True, "pixel"))
+    else:
+        scenes = [(name, 1, False, None) for name in ("bloodgulch", "beavercreek", "chillout", "carousel",
+                                                      "sidewinder", "a30", "b30", "c40")]
+        scenes.extend(("bloodgulch", n, False, None) for n in (2, 3, 4))
+        scenes.append(("chillout", 1, True, None))
+    for scene, players, fire, lighting in scenes:
         label = f"{scene}-{players}" + ("-fire" if fire else "")
+        if lighting:
+            label += "-" + lighting
         print(label, sha256((args.maps / (scene + ".map")).read_bytes()).hexdigest(), flush=True)
         runs = []
         for api, exe in (("gl", args.opengl), ("vk", args.vulkan)):
             for n in (1, 2):
                 directory = output / f"{label}-{api}-{n}"
-                capture(exe, args.maps, directory, api == "vk", True, scene=scene, players=players, fire=fire)
+                hard = lighting in ("hard", "vehicle", "camouflage")
+                redraw = hard and n == 2
+                capture(exe, args.maps, directory, api == "vk", True, scene=scene, players=players, fire=fire,
+                        lighting=lighting, redraw=redraw)
+                if hard:
+                    check_cubes(directory, redraw, lighting, players)
                 images = stages(directory, players)
-                check_coverage(directory, images, fire, players)
+                check_coverage(directory, images, fire and scene == "chillout", players, lighting)
                 runs.append((images, visibility(directory), samples(directory)))
         images, queries, pictures = runs[0]
+        if lighting and scene == "chillout":
+            objects = next(value for name, value in images.items() if "-0-0-objects-" in name)
+            if objects in lit_objects:
+                raise RuntimeError(f"No change in object lighting for {label}")
+            lit_objects.add(objects)
         if scene == "c40" and (not queries or not any("-1-0-" in name for name in images)):
             raise RuntimeError(f"Missing secondary view or visibility tests in {label}")
         for i, (other, history, frames) in enumerate(runs[1:], 1):
@@ -237,6 +289,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--effects", action="store_true", help="Compare render passes, split screens and visibility")
+    mode.add_argument("--lighting", action="store_true", help="Compare dynamic lighting and cached or redrawn Hard shadows")
     mode.add_argument("--pacing", action="store_true", help="Time 300 uncapped Blood Gulch frame intervals")
     mode.add_argument("--long-pacing", action="store_true", help="Time 6,000 intervals on faster devices")
     mode.add_argument("--transitions", action="store_true", help="Restart, unload and recover from a refused map")
@@ -249,7 +302,7 @@ def main():
     output.mkdir()
     for name in ("ui.map", "bloodgulch.map"):
         print(name, sha256((args.maps / name).read_bytes()).hexdigest())
-    if args.effects:
+    if args.effects or args.lighting:
         return check_effects(args, output)
     if args.pacing or args.long_pacing:
         return check_pacing(args, output)

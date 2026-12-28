@@ -16,7 +16,7 @@ enum { GL_TEXTURE0,GL_TEXTURE_2D,GL_FRAMEBUFFER,GL_DEPTH_ATTACHMENT,
  GL_TEXTURE_CUBE_MAP_POSITIVE_X,GL_FRAMEBUFFER_COMPLETE,GL_NO_ERROR,
  GL_LOWER_LEFT,GL_NEGATIVE_ONE_TO_ONE,GL_DEPTH_TEST,GL_GREATER,GL_TRUE,
  GL_FALSE,GL_SCISSOR_TEST,GL_STENCIL_TEST,GL_BLEND,GL_CULL_FACE,
- GL_POLYGON_OFFSET_FILL,GL_FRONT_AND_BACK,GL_FILL,GL_DEPTH_BUFFER_BIT,
+ GL_POLYGON_OFFSET_FILL,GL_POLYGON_OFFSET_LINE,GL_FRONT_AND_BACK,GL_FILL,GL_DEPTH_BUFFER_BIT,
  GL_ARRAY_BUFFER,GL_ELEMENT_ARRAY_BUFFER,GL_FLOAT,GL_TRIANGLES,
  GL_UNSIGNED_SHORT,GL_UPPER_LEFT,GL_ZERO_TO_ONE,GL_TEXTURE_CUBE_MAP,
  GL_ANY_SAMPLES_PASSED,GL_QUERY_RESULT_AVAILABLE,GL_QUERY_RESULT };
@@ -39,7 +39,7 @@ static void glClipControl(int origin,int depth) {
 }
 #define glDepthRange(...) ((void)0)
 static void glClearDepth(double depth) { CHECK(depth==0,"empty reversed depth is zero"); }
-static void glEnable(int cap) { CHECK(cap!=GL_POLYGON_OFFSET_FILL,"never bias caster depth"); }
+static void glEnable(int cap) { CHECK(cap!=GL_POLYGON_OFFSET_FILL && cap!=GL_POLYGON_OFFSET_LINE,"never bias caster depth"); }
 static void glDepthFunc(int comparison) { CHECK(comparison==GL_GREATER,"nearest reversed depth wins"); }
 static int depth_mask, querying, probes, ready, visible, reads, queries, deleted_queries, query_error, alpha_test;
 static void glDepthMask(int mask) { depth_mask=mask; }
@@ -71,7 +71,11 @@ static void glGetQueryObjectuiv(GLuint id,GLenum name,GLuint *value) {
 }
 #define glColorMask(...) ((void)0)
 static int offset_disabled;
-static void glDisable(int cap) { if (cap==GL_POLYGON_OFFSET_FILL) offset_disabled++; }
+static void glDisable(int cap)
+{
+ if (cap==GL_POLYGON_OFFSET_FILL) offset_disabled|=1;
+ if (cap==GL_POLYGON_OFFSET_LINE) offset_disabled|=2;
+}
 #define glPolygonMode(...) ((void)0)
 static GLuint active_program;
 static int opaque_draws;
@@ -159,6 +163,7 @@ static GLuint xgpu_mcc_shadow_mask(const void *p,GLuint original) { return 6; }
 static void glBindTextures(int unit,int n,const GLuint *p) { bound[unit==10]=*p; }
 static int modern_shadows_map(int slot) { return map_slots[slot]; }
 static int xgpu_gl_ready(void) { return 1; }
+#define xgpu_texture_ready xgpu_gl_ready
 static int create_resources(void) { return 1; }
 static int modern_shadows_view_receiver(void) { return receiver; }
 static float modern_shadows_world_extent(void) { return 1; }
@@ -167,6 +172,30 @@ int modern_shadow_end(int view_receiver);
 static struct { float frame[16]; } environment;
 static struct { int spot_partial; } spots;
 #include "under_test.inc"
+
+static void check_view_cube_reuse(void) {
+ map=&maps[2];
+ maps[0].valid=maps[0].view_map=1;
+ maps[0].depth_cube[1]=11;
+ reuse_view_cube();
+ CHECK(!map->depth_cube[1] && maps[0].depth_cube[1]==11,"an active view keeps its cube");
+ maps[1].valid=1;
+ maps[1].depth_cube[0]=12;
+ maps[1].depth_cube[1]=13;
+ maps[1].view.valid=map->view.valid=1;
+ maps[1].view_clear_faces=map->view_clear_faces=63;
+ reuse_view_cube();
+ CHECK(map->depth_cube[1]==13 && !maps[1].depth_cube[1] && maps[1].depth_cube[0]==12,
+       "a world-only light can give up its view cube");
+ CHECK(!map->view.valid && !map->view_clear_faces && !maps[1].view.valid && !maps[1].view_clear_faces,
+       "neither light keeps stale view coverage");
+ modern_shadow_clear_draws();
+ map=&maps[1];
+ reuse_view_cube();
+ CHECK(map->depth_cube[1]==11 && !maps[0].depth_cube[1],"another window can reuse the first cube");
+ memset(maps,0,sizeof(maps));
+ map=&maps[0];
+}
 
 static int sun_batches;
 static int sun_draw_batch(void) {
@@ -516,6 +545,7 @@ static void check_surface_bounds(void) {
  CHECK(culled>50 && samples>1000,"surface sampling exercises rejected faces and visible geometry");
 }
 int main(int argc,char **argv) {
+ check_view_cube_reuse();
  check_fixture_fit();
  float matrix[16]={0},uv[8]={1,0,0,.25f,0,1,0,.5f},origin[3]={0};int i;
  struct modern_shadow_uniforms uniforms={0};uniforms.slots=42;
@@ -534,7 +564,7 @@ int main(int argc,char **argv) {
  CHECK(modern_shadow_draw(2,matrix,1,NULL,uv,MODERN_SHADOW_WORLD,0.f),"world body/weapon");
  CHECK(modern_shadow_draw(3,matrix,1,NULL,uv,MODERN_SHADOW_VIEW,0.f),"viewmodel arms/weapon");
  CHECK(modern_shadow_end(1),"complete depth maps");
- CHECK(offset_disabled>0,"Hard disables slope bias at 1024");
+ CHECK(offset_disabled==3,"Hard disables both slope offsets at 1024");
  CHECK(allocated==2 && handoffs==1 && !drawing,"lazy view allocation and balanced renderer handoff");
  CHECK(copy_count==1 && copied_whole_cube() && submitted[0]==6 && submitted[1]==6 && submitted[2]==6,"shared casters render once without mixing private geometry");
  CHECK(draw_counts[0][0]==6 && draw_counts[0][1]==6 && !draw_counts[0][2],"world retains full body, excludes viewmodel");
@@ -549,7 +579,7 @@ int main(int argc,char **argv) {
  modern_shadow_draw(1,matrix,1,NULL,uv,MODERN_SHADOW_BOTH,0.f);
  modern_shadow_draw(3,matrix,1,NULL,uv,MODERN_SHADOW_VIEW,0.f);
  CHECK(modern_shadow_end(1) && maps[0].valid && maps[1].valid,"second pass retains first light");
- CHECK(offset_disabled>0,"Soft disables slope bias at 1024");
+ CHECK(offset_disabled==3,"Soft disables both slope offsets at 1024");
  modern_shadow_bind(&uniforms);CHECK(bound[0]==91 && bound[1]==93,"two world receiver maps");
  receiver=1;modern_shadow_bind(&uniforms);CHECK(bound[0]==92 && bound[1]==94,"two first-person receiver maps");
  map_slots[0]=1;map_slots[1]=0;modern_shadow_bind(&uniforms);
@@ -590,7 +620,7 @@ int main(int argc,char **argv) {
  CHECK(deleted_textures==2*MODERN_SHADOW_LIGHTS && allocated==1,"resize frees every old cube before lazy allocation");
  CHECK(mesh_count==1 && meshes[0].indices==10,"resize preserves converted geometry");
  modern_shadow_draw(1,matrix,1,NULL,uv,MODERN_SHADOW_BOTH,0.f);modern_shadow_end(1);
- CHECK(viewport_size==2048 && offset_disabled>0,"2048 retains its original depth rasterization");
+ CHECK(viewport_size==2048 && offset_disabled==3,"2048 disables both slope offsets");
  i=delete_calls;
  modern_shadow_begin(0,origin,2,0);modern_shadow_end(1);
  CHECK(delete_calls==i && allocated==1,"same resolution reuses resources");

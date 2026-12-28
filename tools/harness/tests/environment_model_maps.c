@@ -26,6 +26,7 @@ static void glGetIntegerv(GLenum token, GLint *value) {
 static GLuint targets[2], last_target;
 static int target_changes;
 static int xgpu_gl_ready(void) { return ready; }
+#define xgpu_texture_ready xgpu_gl_ready
 static float halo_shadow_resolution_scale(void) { return (float)scale; }
 static void xgpu_gl_end_external_pass(void) { handoffs++; }
 static void glDeleteTextures(int n, const GLuint *v) { deletion_calls++;while(n--) if(v[n]) deletions++; }

@@ -26,7 +26,7 @@ void capture_effect_vk(unsigned id, const char *path)
 	info.usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT;
 	CHECK(vkCreateBuffer(device, &info, NULL, &shot->buffer));
 	vkGetBufferMemoryRequirements(device, shot->buffer, &needs);
-	shot->memory = allocate(&needs, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
+	CHECK(allocate(&needs, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, &shot->memory));
 	CHECK(vkBindBufferMemory(device, shot->buffer, shot->memory, 0));
 	copy.imageSubresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
 	copy.imageSubresource.layerCount = 1;
