@@ -271,6 +271,7 @@ static VkPipeline shadow_pipelines[shadow_pipeline_count];
 static VkShaderModule projector_vertex, projector_fragment;
 static VkPipeline projector;
 static struct pipeline *pipelines[256];
+static struct pipeline *decal_jobs[2];
 static struct sampler *samplers[64];
 static struct frame frames[MAX_FRAMES], *frame;
 static unsigned frame_count, max_anisotropy;
@@ -1507,6 +1508,16 @@ static int SDLCALL compile_decal(void *data)
 	return 0;
 }
 
+static void finish_decal(struct pipeline *entry)
+{
+	unsigned i;
+
+	SDL_WaitThread(entry->compiler, NULL);
+	entry->compiler = NULL;
+	for (i = 0; i < SDL_arraysize(decal_jobs); i++)
+		if (decal_jobs[i] == entry) decal_jobs[i] = NULL;
+}
+
 /* _rasterizer_decals_draw uses the same geometry for additive, multiply
 and double multiply decals. Prepare the other two blend functions before
 the first impact needs them. Only a full pipeline match can use a result. */
@@ -1523,12 +1534,19 @@ static void prepare_decals(const struct vulkan_pipeline *key, const struct draw_
 	};
 	struct vulkan_pipeline blend = *key;
 	struct draw_state shader = *state;
-	unsigned i;
+	unsigned i, slot = 0;
 
+	/* Different layouts can request more variants before any are drawn.
+	   Reclaim finished jobs and leave excess variants to first use. */
+	for (i = 0; i < SDL_arraysize(decal_jobs); i++)
+		if (decal_jobs[i] && SDL_GetThreadState(decal_jobs[i]->compiler) == SDL_THREAD_COMPLETE)
+			finish_decal(decal_jobs[i]);
 	for (i = 0; i < SDL_arraysize(modes); i++)
 	{
 		struct pipeline *entry;
 
+		while (slot < SDL_arraysize(decal_jobs) && decal_jobs[slot]) slot++;
+		if (slot == SDL_arraysize(decal_jobs)) break;
 		blend.colour = modes[i].colour;
 		blend.source = modes[i].source;
 		blend.destination = modes[i].destination;
@@ -1536,8 +1554,9 @@ static void prepare_decals(const struct vulkan_pipeline *key, const struct draw_
 		shader.combiner[1][0] = modes[i].rgb1;
 		shader.combiner[1][2] = modes[i].alpha1;
 		entry = find_pipeline(&blend, &shader, vertex_flags, features);
-		if (!entry->compiler && !entry->handle)
-			entry->compiler = SDL_CreateThread(compile_decal, "Vulkan decal", entry);
+		if (entry->compiler || entry->handle) continue;
+		entry->compiler = SDL_CreateThread(compile_decal, "Vulkan decal", entry);
+		if (entry->compiler) decal_jobs[slot] = entry;
 	}
 }
 
@@ -1565,11 +1584,7 @@ static VkPipeline get_pipeline(const struct vulkan_pipeline *key, const struct v
 	if (uniform->lighting[0]) vertex_flags |= 1u << 18;
 	else if (uniform->lighting[1]) vertex_flags |= 1u << 19;
 	entry = find_pipeline(key, state, vertex_flags, features);
-	if (entry->compiler)
-	{
-		SDL_WaitThread(entry->compiler, NULL);
-		entry->compiler = NULL;
-	}
+	if (entry->compiler) finish_decal(entry);
 	if (!entry->handle)
 	{
 		CHECK(create_pipeline(entry, entry->pixel_bytes, entry->vertex_bytes, game_pipeline));
@@ -2604,7 +2619,7 @@ static void shutdown_device(void)
 			struct pipeline *entry = pipelines[i];
 
 			pipelines[i] = entry->next;
-			if (entry->compiler) SDL_WaitThread(entry->compiler, NULL);
+			if (entry->compiler) finish_decal(entry);
 			vkDestroyPipeline(device, entry->handle, NULL);
 			SDL_free(entry);
 		}

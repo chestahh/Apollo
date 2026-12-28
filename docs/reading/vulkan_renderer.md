@@ -1015,10 +1015,19 @@ variants during combat (134 and 133 ms). Combining the keys reduced
 
 Two further stalls (142 and 90 ms) came from the first additive and
 multiply impact decals. When the first decal appears, prepare the other
-blend functions on workers. Keep the original draw order and require a
-full key match before using a pipeline. A different layout or shader
-still compiles on demand. Join each worker on use or before destroying
-the shader modules. If preparation fails, retry on the drawing thread.
+blend functions on at most two workers. Keep the original draw order and
+require a full key match before using a pipeline. Reclaim completed
+workers before preparing another group, on use or at shutdown. If both
+workers are busy or preparation fails, compile on the drawing thread
+when needed.
+
+To check the limit in a private presentation build, hold the compiler
+threads at a semaphore before creating pipelines. Request the three
+blends for four distinct sets of combiner inputs, then count the
+outstanding thread handles in the pipeline table. Release the workers,
+wait for completion without drawing the results and repeat with four
+new inputs. The original code held 12 handles after the first group.
+The bounded version held two after each group.
 
 To test a cold compile without deleting the driver's cache, use a
 private fragment shader with a discard guarded by an impossible lighting
