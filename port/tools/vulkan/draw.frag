@@ -1,6 +1,7 @@
 #version 450
 #ifdef HALO_VULKAN
 #extension GL_EXT_samplerless_texture_functions : require
+#extension GL_EXT_control_flow_attributes : require
 #endif
 #define VARYING in
 #include "draw.glsl"
@@ -28,9 +29,11 @@ WORDS(stage7, 38)
 layout(binding=0) uniform sampler2D images[4];
 layout(binding=1) uniform sampler3D volumes[4];
 layout(binding=2) uniform samplerCube cubes[4];
-layout(binding=5) uniform samplerCube shadow_depth[2];
-layout(binding=6) uniform texture2D environment_depth[2];
+layout(binding=5) uniform textureCube shadow_depth[2];
+layout(binding=6) uniform texture2D maps[6];
 const uint receiver = (features >> 25) & 3u;
+const bool spots = (features & (1u << 29)) != 0;
+const bool test_shadow = (features & (1u << 30)) != 0;
 #else
 layout(constant_id=0) const bool llvmpipe = false;
 #define operation pixel
@@ -102,6 +105,11 @@ vec4 texture_stage(int i, uint mode)
 #define textureLod(s,coord,lod) texture(s,coord)
 #endif
 	vec4 uv = texcoord[i];
+#ifdef HALO_VULKAN
+	/* The bottom-edge rule changes coverage, but the fan still
+	samples at the original pixel centre. */
+	if (llvmpipe && formats.w != 0) uv += dFdy(uv) * edge_offset;
+#endif
 	float w = uv.w;
 #ifdef HALO_VULKAN
 	if ((features & (256u << i)) != 0) w = 1;
@@ -254,8 +262,33 @@ mat3 combine(uint inputs, uint outputs, bool alpha)
 	uint weight = (inputs >> 8) & 255;
 	if (llvmpipe && (bits & 7) == 0 && (inputs >> 24) == weight)
 		result[2] = a * (b + d);
-	/* NVIDIA GL turns complementary alpha weights into interpolation. */
-	if (nvidia && alpha && (bits & 4) == 0 && weight < 32 && (inputs >> 24) == (weight | 32))
+	/* NVIDIA GL rounds the reflection before adding the diffuse
+	   product. The scope blur weights its third sample the same way. */
+	bool sum = nvidia && !alpha && (bits & 7) == 0;
+	if (sum && ((receiver == 3 && inputs == 0x08040b1du) || inputs == 0xcc118b11u))
+	{
+		precise vec3 weighted = fma(a, b, cd);
+		result[2] = weighted;
+	}
+	/* In the scope blur, GL subtracts the first half bias after
+	   adding the two samples and rounds the unblurred term first. */
+	if (sum && inputs == 0x89208a20u)
+	{
+		precise vec3 biased = (max(reg[9].rgb, 0) + c) - 0.5;
+		result[2] = biased;
+	}
+	/* NVIDIA GL forms the ground detail term (1 - weight) * b
+	   with one rounding. The scope uses a different weight for ab. */
+	if (sum && (inputs == 0x380a1809u || inputs == 0x3809180cu))
+	{
+		precise vec3 first = inputs == 0x380a1809u ? fma(-min(c, 1), b, b) : ab;
+		precise vec3 weighted = fma(c, d, first);
+		result[2] = weighted;
+	}
+	/* NVIDIA GL rounds the weighted difference first when blending
+	   detail maps or applying the model's colour mask. */
+	bool detail = sum && (inputs == 0x3a0a1a09u || inputs == 0x3c201c01u);
+	if (nvidia && (alpha || detail) && (bits & 4) == 0 && weight < 32 && (inputs >> 24) == (weight | 32))
 	{
 		precise vec3 delta = c * (d - b);
 		result[2] = b + delta;
@@ -322,7 +355,7 @@ const uint model_lights = (features >> 23) & 3u;
 rounds each distant light's colour before adding ambient light. */
 float distant_facing(vec3 n, vec3 direction)
 {
-	if (nvidia && receiver == 3 && lighting.w != 0)
+	if (nvidia && receiver == 3 && (lighting.w & 15) != 0)
 		return fma(n.z, direction.z, fma(n.y, direction.y, n.x * direction.x));
 	return dot(n, direction);
 }
@@ -337,16 +370,23 @@ vec3 model_lighting()
 	if (receiver == 3)
 		for (uint i = 0; i < 2; i++)
 			if ((lighting.w & (4u << i)) != 0)
-				distant[i] = environment_visibility(environment_depth[i], environment_frame[i], world_position);
+				distant[i] = environment_visibility(maps[i], environment_frame[i], world_position);
+	vec4 sunlight = vec4(0);
+	if (receiver == 3 && (lighting.w & 16) != 0) sunlight = sun_light(world_position, n, false, 0);
 	float first = max(max(facing, -facing * c[14].z), 0);
 	float second = max(distant_facing(n, -c[25].xyz), 0);
 	vec3 light;
-	if (nvidia && receiver == 3 && lighting.w != 0)
+	if (nvidia && receiver == 3 && (lighting.w & 15) != 0)
 	{
-		precise vec3 base = c[27].xyz + first * c[24].xyz * distant.x + second * c[26].xyz * distant.y;
+		precise vec3 base = c[27].xyz + first * c[24].xyz * distant.x * (1 - sunlight.a)
+			+ second * c[26].xyz * distant.y * (1 - sunlight.a);
 		light = base;
 	}
-	else light = c[27].xyz + first * c[24].xyz * distant.x + second * c[26].xyz * distant.y;
+	else light = c[27].xyz + first * c[24].xyz * distant.x * (1 - sunlight.a)
+		+ second * c[26].xyz * distant.y * (1 - sunlight.a);
+	if (spots && (spot_mask & 3) != 0) light *= fixture_visibility(world_position, n, false);
+	light += sunlight.rgb;
+	float beam = spots && spot_flash_slots != 0 ? beam_visibility(world_position) : 1;
 	if (model_lights == 2)
 		for (uint i = 0; i < 2; i++)
 		{
@@ -359,6 +399,7 @@ vec3 model_lighting()
 				intensity = intensity * intensity * plasma_visibility(i, world_position);
 			float cone = clamp(dot(l, -c[first+1].xyz) * c[first+1].w + c[first+2].w, 0, 1);
 			float strength = intensity * clamp(dot(l, n), 0, 1);
+			if (spots && (spot_flash_slots & (1 << i)) != 0) strength *= beam;
 			if (receiver == 3 && (lighting.w & (1u << i)) != 0)
 				strength *= local_visibility(shadow_depth[i], light_position[i], world_position - light_position[i].xyz,
 					strength != 0 && cone != 0);
@@ -387,23 +428,32 @@ void shade()
 	dots = vec4(0);
 	reg[3].a = 1;
 #ifdef HALO_VULKAN
-	reg[3] = vec4(fog_colour.rgb, clamp(fog.x, 0, 1));
+	/* An inverted fog input must read zero with fog disabled, even
+	   when the vertex program wrote a distance for the beam. */
+	float factor = fog.x;
+	if (fog_colour.w == 0) factor = 1;
+	else if (fog_colour.w == 1) factor = exp(-fog_parameters.z * fog.x);
+	else if (fog_colour.w == 2) factor = exp(-fog_parameters.z * fog_parameters.z * fog.x * fog.x);
+	else if (fog_colour.w == 3)
+		factor = (fog_parameters.y - fog.x) / max(fog_parameters.y - fog_parameters.x, 1.e-6);
+	reg[3] = vec4(fog_colour.rgb, clamp(factor, 0, 1));
 #endif
 	reg[4] = diffuse;
-#ifdef HALO_VULKAN
-	if (model_lights != 0) reg[4].rgb = model_lighting();
-#endif
 	reg[5] = specular;
+	/* Sample the material before the sun's per-fragment branches.
+	   Foliage alpha needs the original quad for its mip gradients. */
 	sample_stage(0);
 	sample_stage(1);
 	sample_stage(2);
 	sample_stage(3);
 #ifdef HALO_VULKAN
-	if (receiver == 1 || receiver == 2)
+	if (model_lights != 0) reg[4].rgb = model_lighting();
+	if ((receiver == 1 && !test_shadow) || receiver == 2)
 	{
 		vec3 delta = (texcoord[receiver].xyz - vec3(0.5)) * shadow_extent.x;
-		reg[8 + receiver] *= local_visibility(shadow_depth[0], light_position[0], delta,
-			any(notEqual(reg[8 + receiver], vec4(0))));
+		bool lit = any(notEqual(reg[8 + receiver], vec4(0)));
+		if (test_shadow) lit = lit && reg[11].b > 0.5 && any(greaterThan(reg[9].rgb, vec3(0)));
+		reg[8 + receiver] *= local_visibility(shadow_depth[0], light_position[0], delta, lit);
 	}
 #endif
 	reg[12].a = reg[8].a;
@@ -413,6 +463,19 @@ void shade()
 	if (count > 1) run_combiner(1, stage1);
 	if (count > 2) run_combiner(2, stage2);
 	if (count > 3) run_combiner(3, stage3);
+	if (receiver == 1 && test_shadow)
+	{
+		/* Stage 5 sums three copies of the squared highlight times
+		   the attenuation. Match GL's rounding margin and keep the
+		   derivatives ahead of the discard. */
+		float highlight = max(reg[13].a, 0);
+		float scale = stage4.y == 0x210cdu ? 4 : 2;
+		float bound = min(1, dot(vec3(max(reg[12].a, 0)), max(reg[9].rgb, vec3(0))) * scale);
+		bool skip = 3.001 * bound * highlight * highlight * 255 < float(alpha_test.z) + 0.5;
+		vec3 delta = (texcoord[1].xyz - vec3(0.5)) * shadow_extent.x;
+		reg[9] *= local_visibility(shadow_depth[0], light_position[0], delta, !skip);
+		if (skip) discard;
+	}
 	if (count > 4) run_combiner(4, stage4);
 	if (count > 5) run_combiner(5, stage5);
 	if (count > 6) run_combiner(6, stage6);
@@ -469,6 +532,7 @@ void main()
 #endif
 	shade();
 #ifdef HALO_VULKAN
+	if (spots && receiver == 0) colour.rgb *= beam_visibility(world_position);
 	if ((features & 2) != 0) colour.a = mix(1, colour.a, reg[8].g);
 	colour = clamp(colour, 0, 1);
 	if ((features & 8) != 0)

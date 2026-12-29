@@ -93,9 +93,14 @@ void modern_environment_window(void)
 
 static void sun_release_far(void)
 {
+#ifdef HALO_VULKAN
+    vulkan_delete(sun.far_bsp);
+    vulkan_delete(sun.far_objects);
+#else
     if (sun.far_fbo) glDeleteFramebuffers(1,&sun.far_fbo);
     if (sun.far_bsp) glDeleteTextures(1,&sun.far_bsp);
     if (sun.far_objects) glDeleteTextures(1,&sun.far_objects);
+#endif
     sun.far_fbo = sun.far_bsp = sun.far_objects = 0;
     sun.valid_pose_tiles = 0;
     sun.far_available = 0;
@@ -104,16 +109,25 @@ static void sun_release_far(void)
 
 void modern_environment_dispose(void)
 {
+#ifdef HALO_VULKAN
+    vulkan_delete(spots.depth);
+#else
     if (spots.depth) glDeleteTextures(1, &spots.depth);
+#endif
     if (spots.fbo) glDeleteFramebuffers(1, &spots.fbo);
     if (spots.receiver) glDeleteProgram(spots.receiver);
     memset(&spots, 0, sizeof(spots));
     sun_release_far();
+#ifdef HALO_VULKAN
+    vulkan_delete(sun.object_depth);
+    vulkan_delete(sun.static_depth);
+#else
     if (sun.object_fbo) glDeleteFramebuffers(1,&sun.object_fbo);
     if (sun.object_depth) glDeleteTextures(1,&sun.object_depth);
     if (sun.static_depth) glDeleteTextures(1, &sun.static_depth);
     if (sun.receiver) glDeleteProgram(sun.receiver);
     if (sun.static_caster) glDeleteProgram(sun.static_caster);
+#endif
     memset(&sun, 0, sizeof(sun));
     if (environment_model.framebuffer[0] || environment_model.framebuffer[1])
         glDeleteFramebuffers(2, environment_model.framebuffer);
@@ -154,6 +168,11 @@ void modern_environment_dispose(void)
 /* Validate the replacement attachment before releasing the usable texture. */
 static int environment_resize_texture(GLuint *current, GLuint *target, int width, int height, int static_visibility)
 {
+#ifdef HALO_VULKAN
+    GLuint next = vulkan_shadow_atlas(width, height, static_visibility);
+    if (!next) return 0;
+    vulkan_delete(*current);
+#else
     GLuint next = 0;
     GLenum attachment = static_visibility ? GL_COLOR_ATTACHMENT0 : GL_DEPTH_ATTACHMENT;
     GLenum output = static_visibility ? GL_COLOR_ATTACHMENT0 : GL_NONE;
@@ -185,6 +204,7 @@ static int environment_resize_texture(GLuint *current, GLuint *target, int width
         return 0;
     }
     if (*current) glDeleteTextures(1, current);
+#endif
     *current = next;
     if (current == &sun.object_depth || current == &sun.far_objects)
         sun.valid_pose_tiles = sun.object_maps_clear = 0;
@@ -716,7 +736,10 @@ static int sun_object_batch(void)
    write sky eligibility, so equal depths must keep their original order. */
 static int environment_order_casters(void)
 {
-    if (sun.writing || !environment.opaque_caster) return 0;
+    if (sun.writing) return 0;
+#ifndef HALO_VULKAN
+    if (!environment.opaque_caster) return 0;
+#endif
     return shadow_draw_order(environment.order, xgpu_texture_lookup_serial());
 }
 
@@ -725,6 +748,7 @@ static int environment_draw_depth(GLuint target)
     int opaque_count, i;
     const float *caster_frame;
     float caster_radius;
+#ifndef HALO_VULKAN
     GLuint p = sun.writing ? sun.static_caster : environment.caster;
     GLint frame=environment.caster_frame, radius=environment.caster_radius, alpha_map=environment.caster_alpha_map;
     GLint bones=environment.caster_bones, uv=environment.caster_uv, alpha=environment.caster_alpha, eligible=-1;
@@ -736,6 +760,7 @@ static int environment_draw_depth(GLuint target)
         eligible=glGetUniformLocation(p,"eligible");
     }
     int previous = -1;
+#endif
     int draw, success = !failed && (draw_count > 0 || spots.rendering || sun.projecting);
     if (success)
     {
@@ -757,6 +782,7 @@ static int environment_draw_depth(GLuint target)
             x = 0;
             y = depth_size;
         }
+#ifndef HALO_VULKAN
         glBindFramebuffer(GL_FRAMEBUFFER, target);
         glViewport(x,y,side,side);
         glClipControl(GL_LOWER_LEFT,GL_ZERO_TO_ONE);
@@ -791,24 +817,44 @@ static int environment_draw_depth(GLuint target)
             glColorMask(GL_TRUE,GL_FALSE,GL_FALSE,GL_FALSE);
             if (!sun.partial) { glClearColor(0,0,0,0); glClear(GL_COLOR_BUFFER_BIT); }
         }
-        /* The wide clear also clears detail and close in the shared atlas. */
-        if (sun.detail_covers_near && tile == POSED_WIDE) return 1;
+#endif
         caster_frame = sun.drawing_far ? sun.far_frame : sun.drawing_detail==8 ? sun.contact_frame :
             sun.drawing_detail==2 ? sun.close_frame : sun.drawing_detail ? sun.detail_frame : environment.frame;
         caster_radius = sun.drawing_far ? modern_environment_sun_outer_radius(environment.radius) :
             sun.drawing_detail==8 ? sun.contact_radius : sun.drawing_detail==2 ? sun.close_radius :
             sun.drawing_detail ? sun.detail_radius : environment.radius;
-        glBindVertexArray(vao);
+#ifdef HALO_VULKAN
+        {
+            unsigned depth = sun.drawing_far || sun.drawing_detail == 8 ? sun.far_objects :
+                sun.writing && !sun.drawing_detail ? environment.depth : sun.object_depth;
+            unsigned visibility = sun.writing ? (sun.drawing_far ? sun.far_bsp : sun.static_depth) : 0;
+            int clear = sun.retained_tiles || (!sun.partial && (!sun.drawing_detail || sun.writing)) ||
+                (sun.drawing_detail == 8 && !sun.far_available && !sun.contact_drawn);
+            vulkan_shadow_tile(depth, visibility, caster_frame, x, y, side, clear, !sun.retained_tiles && !sun.writing);
+        }
+#endif
+        /* The wide clear also clears detail and close in the shared atlas. */
+        if (sun.detail_covers_near && tile == POSED_WIDE)
+        {
+#ifdef HALO_VULKAN
+            vulkan_shadow_end();
+#endif
+            return 1;
+        }
         opaque_count = sun.projecting ? sun.opaque_count : environment_order_casters();
+#ifndef HALO_VULKAN
+        glBindVertexArray(vao);
         if (opaque_count)
         {
             glUseProgram(environment.opaque_caster);
             glUniformMatrix4fv(environment.opaque_frame,1,GL_FALSE,caster_frame);
             glUniform1f(environment.opaque_radius,caster_radius);
         }
+#endif
         for (i=0;i<draw_count;i++)
         {
             int mesh;
+#ifndef HALO_VULKAN
             if (i == opaque_count)
             {
                 previous = -1;
@@ -818,12 +864,22 @@ static int environment_draw_depth(GLuint target)
                 glUniform1i(alpha_map,9);
                 glActiveTexture(GL_TEXTURE9); glBindSampler(9,alpha_sampler);
             }
+#endif
             draw = opaque_count ? environment.order[i] : i;
             mesh = draws[draw].mesh;
             if (sun.writing && !(sun.surface_tiles[draw] & (sun.drawing_far ? SUN_TILE_FAR : sun.drawing_detail ? SUN_TILE_DETAIL : SUN_TILE_NEAR))) continue;
             if (!sun.writing && sun.drawing_detail && !(draws[draw].sun_detail & sun.drawing_detail)) continue;
             if (sun.projecting && !sun.writing && !sun.drawing_far && (draws[draw].sun_detail & 4) &&
                 sun.drawing_detail == 0) continue;
+#ifdef HALO_VULKAN
+            {
+                float light[4] = { 0, 0, 0, caster_radius };
+                if (sun.writing)
+                    vulkan_shadow_bsp(meshes[mesh].caster, light, draws[draw].matrices, draws[draw].nodes,
+                        draws[draw].alpha, draws[draw].uv_transform, sun.surface_sky[draw], sun.sky);
+                else cast_shadow(draw, i < opaque_count, 0, light);
+            }
+#else
             if (i < opaque_count) bind_caster_draw(draw, &previous, environment.opaque_bones, -1, -1);
             else bind_caster_draw(draw, &previous, bones, uv, alpha);
             if (sun.writing)
@@ -841,7 +897,11 @@ static int environment_draw_depth(GLuint target)
                 }
             }
             else glDrawElements(GL_TRIANGLES,meshes[mesh].count,GL_UNSIGNED_SHORT,NULL);
+#endif
         }
+#ifdef HALO_VULKAN
+        vulkan_shadow_end();
+#endif
         /* Storage and programs are checked when created. Like the local-light
            depth pass, keep draws asynchronous; debug.gl_debug reports command
            errors through the desktop callback without a query after each map. */
@@ -892,39 +952,87 @@ static int environment_draw_receiver(int handoff)
 }
 
 #ifdef HALO_VULKAN
+static void sun_parameters(struct vulkan_sun *parameters)
+{
+    memcpy(parameters->frame, sun.frame, sizeof(sun.frame));
+    memcpy(parameters->color_radius, sun.tint, sizeof(sun.tint));
+    parameters->color_radius[3] = sun.radius;
+    memcpy(parameters->region, sun.region, sizeof(sun.region));
+    memcpy(parameters->eye, sun.eye, sizeof(sun.eye));
+    memcpy(parameters->detail, sun.detail, sizeof(sun.detail));
+    memcpy(parameters->close, sun.close, sizeof(sun.close));
+    memcpy(parameters->contact, sun.contact, sizeof(sun.contact));
+    parameters->strength = sun.untinted_strength;
+    parameters->filter = sun.soft;
+    parameters->maps[0] = sun.static_depth;
+    parameters->maps[1] = sun.object_depth;
+    parameters->maps[2] = sun.far_bsp;
+    parameters->maps[3] = sun.far_objects;
+}
+
 static void environment_cast(unsigned target, const float frame[16], float radius, int opaque)
 {
     float light[4] = { 0, 0, 0, radius };
     int i;
-    vulkan_shadow_project(target, frame);
+    vulkan_shadow_project(target, frame, 0, 1);
     for (i = 0; i < draw_count; i++) cast_shadow(environment.order[i], i < opaque, 0, light);
     vulkan_shadow_end();
 }
 #endif
 
+/* Bound the union of both depth tiles in the projector frame. The
+   fourth components carry the pixel centre offset in clip space. */
+static void sun_reach(float lo[4], float hi[4])
+{
+    int i;
+    for (i=0;i<3;i++) { lo[i]=-1.f; hi[i]=1.f; }
+    if (sun.far_available) for (i=0;i<2;i++)
+    {
+        float scale=sun.region[10], center=(1.f-2.f*sun.region[8+i])*scale;
+        if (center-scale<lo[i]) lo[i]=center-scale;
+        if (center+scale>hi[i]) hi[i]=center+scale;
+    }
+    lo[3]=2.f*environment.pixel_center[0]/environment.viewport[2];
+    hi[3]=-2.f*environment.pixel_center[1]/environment.viewport[3];
+}
+
 int modern_environment_end(int complete, const float camera[16], const float projection[16], const float color[3], int handoff)
 {
 #ifdef HALO_VULKAN
-    int success = complete && !failed && draw_count > 0;
+    int success = complete && !failed && (sun.projecting ? sun.ready : draw_count > 0);
     if (!environment_drawing) return 0;
     if (success)
     {
         struct vulkan_projection receiver = {0};
         int scissor[4], i;
-        environment_scissor(camera, projection, scissor);
-        environment_cast(environment.depth, environment.frame, environment.radius,
-            shadow_draw_order(environment.order, xgpu_texture_lookup_serial()));
+        if (sun.projecting)
+        {
+            memcpy(scissor, environment.viewport, sizeof(scissor));
+            sun_reach(receiver.reach_min, receiver.reach_max);
+        }
+        else
+        {
+            environment_scissor(camera, projection, scissor);
+            environment_cast(environment.depth, environment.frame, environment.radius,
+                shadow_draw_order(environment.order, xgpu_texture_lookup_serial()));
+        }
+        if (sun.projecting || handoff)
+        {
+            receiver.sunlight = sun.projecting ? 1 : 2;
+            sun_parameters(&receiver.sun);
+        }
         memcpy(receiver.frame, environment.frame, sizeof(receiver.frame));
         memcpy(receiver.camera, camera, sizeof(receiver.camera));
         memcpy(receiver.projection, projection, sizeof(receiver.projection));
         memcpy(receiver.colour, color, 3 * sizeof(float));
         receiver.colour[3] = handoff ? 0.f : 1.f;
         receiver.reversed = xgpu_reversed_depth;
+        receiver.filter = environment.soft;
         receiver.radius = environment.radius;
         for (i = 0; i < 4; i++) receiver.viewport[i] = (float)environment.viewport[i];
         receiver.viewport[0] += environment.pixel_center[0];
         receiver.viewport[1] += environment.pixel_center[1];
-        vulkan_shadow_receive(environment.scene_depth, environment.depth, scissor, &receiver);
+        vulkan_shadow_receive(environment.scene_depth, sun.projecting ? 0 : environment.depth, scissor, &receiver);
     }
 #else
     const struct environment_receiver_uniforms *u = sun.projecting ? &sun.uniforms : &environment.uniforms;
@@ -957,6 +1065,7 @@ int modern_environment_end(int complete, const float camera[16], const float pro
         if (sun.projecting)
         {
             /* Model and BSP draws run between depth generation and projection. */
+            float lo[4], hi[4];
             glBindVertexArray(vao);
             glDisable(GL_CULL_FACE);
             glDisable(GL_POLYGON_OFFSET_FILL);
@@ -966,16 +1075,8 @@ int modern_environment_end(int complete, const float camera[16], const float pro
             glEnable(GL_DEPTH_TEST);
             glEnable(GL_DEPTH_CLAMP);
             glDepthFunc(xgpu_reversed_depth ? GL_LEQUAL : GL_GEQUAL);
-            glUniform2f(u->clip_offset,2.f*environment.pixel_center[0]/environment.viewport[2],
-                -2.f*environment.pixel_center[1]/environment.viewport[3]);
-            /* Bound the union of both depth tiles in the projector frame. */
-            float lo[4]={-1,-1,-1,0}, hi[4]={1,1,1,0};
-            if (sun.far_available) for (int i=0;i<2;i++)
-            {
-                float scale=sun.region[10], center=(1.f-2.f*sun.region[8+i])*scale;
-                if (center-scale<lo[i]) lo[i]=center-scale;
-                if (center+scale>hi[i]) hi[i]=center+scale;
-            }
+            sun_reach(lo,hi);
+            glUniform2f(u->clip_offset,lo[3],hi[3]);
             glUniform4fv(u->reach_min,1,lo);
             glUniform4fv(u->reach_max,1,hi);
             glBindTextures(9,1,&sun.static_depth); glBindSampler(9,0);
@@ -1056,8 +1157,12 @@ static void sun_prepare_detail_range(long range)
     GLint max_texture, viewport[2];
     int scale;
     if (range < 8 || range > 20 || range % 4 != 0) return;
+#ifdef HALO_VULKAN
+    max_texture = viewport[0] = viewport[1] = vulkan_limit(0);
+#else
     glGetIntegerv(GL_MAX_TEXTURE_SIZE,&max_texture);
     glGetIntegerv(GL_MAX_VIEWPORT_DIMS,viewport);
+#endif
     for (scale=(int)range/4; scale>1; scale--)
     {
         int width = (scale+1)*sun.size, height = scale*sun.size;
@@ -1083,8 +1188,12 @@ static void sun_prepare_contact(int cheaper_filter)
     int side, offset = sun.far_available ? sun.size : 0;
     sun.contact_side = 0;
     if (cheaper_filter || sun.atlas_tiles < 2) return;
+#ifdef HALO_VULKAN
+    limit = viewport[0] = viewport[1] = vulkan_limit(0);
+#else
     glGetIntegerv(GL_MAX_TEXTURE_SIZE,&limit);
     glGetIntegerv(GL_MAX_VIEWPORT_DIMS,viewport);
+#endif
     for (side=sun.size>2048 ? 6144 : 3*sun.size;side>=sun.size;side=side>sun.size ? sun.size : 0)
     {
         if (side>viewport[0] || side>viewport[1] || side+offset>limit) continue;
@@ -1152,7 +1261,7 @@ float modern_environment_sun_detail_radius(void)
 int modern_environment_sun_begin(const float frame[16], const float far_origin[3], float radius, const float region[16], const float detail[2], float *object_detail_radius, const float eye[3], const float close[3], const float contact[3], int reusable, int sky, int soft)
 {
     float detail_radius;
-    if (drawing || !xgpu_gl_ready()) return 0;
+    if (drawing || !xgpu_texture_ready()) return 0;
     sun.projecting = 1;
     if (!environment_resources()) goto fail;
     if (!sun_depth_resources(sun.requested_detail_range)) goto fail;
@@ -1223,7 +1332,9 @@ int modern_environment_sun_begin(const float frame[16], const float far_origin[3
     return sun.writing;
 fail:
     sun.projecting = 0;
+#ifndef HALO_VULKAN
     xgpu_gl_end_external_pass();
+#endif
     return 0;
 }
 
@@ -1276,6 +1387,7 @@ static int sun_draw_batch(void)
     /* All posed tiles share one queue until the batch is flushed. */
     sun.opaque_count = environment_order_casters();
     if (sun.opaque_count > 1) order_sun_casters(environment.order, sun.opaque_count, environment.frame);
+#ifndef HALO_VULKAN
     if (sun.writing & SUN_TILE_NEAR)
     {
         glBindFramebuffer(GL_FRAMEBUFFER,environment.depth_fbo);
@@ -1283,21 +1395,26 @@ static int sun_draw_batch(void)
         GLenum target=GL_COLOR_ATTACHMENT0;
         glDrawBuffers(1,&target);
     }
+#endif
     int ok = 1;
     if (!sun.writing || (sun.writing & SUN_TILE_NEAR))
         ok = environment_draw_depth(sun.writing ? environment.depth_fbo : sun.object_fbo);
     if (ok && (sun.writing & SUN_TILE_DETAIL))
     {
+#ifndef HALO_VULKAN
         GLenum output = GL_COLOR_ATTACHMENT0;
         glBindFramebuffer(GL_FRAMEBUFFER,sun.object_fbo);
         glFramebufferTexture2D(GL_FRAMEBUFFER,GL_COLOR_ATTACHMENT0,GL_TEXTURE_2D,sun.static_depth,0);
         glDrawBuffers(1,&output);
+#endif
         sun.drawing_detail = 1;
         ok = environment_draw_depth(sun.object_fbo);
         sun.drawing_detail = 0;
+#ifndef HALO_VULKAN
         glFramebufferTexture2D(GL_FRAMEBUFFER,GL_COLOR_ATTACHMENT0,GL_TEXTURE_2D,0,0);
         output = GL_NONE;
         glDrawBuffers(1,&output);
+#endif
     }
     /* Finish the wide atlas before switching to the far and contact atlas.
        The first draw on each attachment clears all its tiles. */
@@ -1312,6 +1429,7 @@ static int sun_draw_batch(void)
     if (ok && sun.far_available && (!sun.writing || (sun.writing & SUN_TILE_FAR)))
     {
         sun.drawing_far = 1;
+#ifndef HALO_VULKAN
         if (sun.writing)
         {
             GLenum target = GL_COLOR_ATTACHMENT0;
@@ -1319,13 +1437,16 @@ static int sun_draw_batch(void)
             glFramebufferTexture2D(GL_FRAMEBUFFER,GL_COLOR_ATTACHMENT0,GL_TEXTURE_2D,sun.far_bsp,0);
             glDrawBuffers(1,&target);
         }
+#endif
         ok = environment_draw_depth(sun.far_fbo);
+#ifndef HALO_VULKAN
         if (sun.writing)
         {
             GLenum target = GL_NONE;
             glFramebufferTexture2D(GL_FRAMEBUFFER,GL_COLOR_ATTACHMENT0,GL_TEXTURE_2D,0,0);
             glDrawBuffers(1,&target);
         }
+#endif
         sun.drawing_far = 0;
     }
     if (!sun.writing && ok && sun.contact[2]>0.f && (sun_detail_in_batch & 8))
@@ -1349,12 +1470,15 @@ int modern_environment_sun_static(int complete)
        both regions of its shared attachment. The wide BSP has its own depth. */
     if (sun.writing & SUN_TILE_DETAIL) sun.valid_pose_tiles &= ~POSED_DETAIL;
     if (sun.writing & SUN_TILE_FAR) sun.valid_pose_tiles &= ~(POSED_FAR | POSED_CONTACT);
-    int ok = complete && sun_draw_batch() && glGetError()==GL_NO_ERROR;
-    if (ok) sun.valid |= sun.writing;
+    int ok = complete && sun_draw_batch();
+#ifndef HALO_VULKAN
+    if (ok) ok = glGetError()==GL_NO_ERROR;
     glBindFramebuffer(GL_FRAMEBUFFER,environment.depth_fbo);
     glFramebufferTexture2D(GL_FRAMEBUFFER,GL_COLOR_ATTACHMENT0,GL_TEXTURE_2D,0,0);
     GLenum none=GL_NONE;
     glDrawBuffers(1,&none);
+#endif
+    if (ok) sun.valid |= sun.writing;
     sun.partial = sun.writing = draw_count = 0;
     return ok;
 }
@@ -1423,11 +1547,13 @@ int modern_environment_sun_finish(int complete, const float color[3], float unti
     if (complete && single_batch) sun.retained_tiles = sun_unchanged_object_tiles();
     sun.ready = complete && sun.valid == required && sun_draw_batch();
     sun.retained_tiles = 0;
+#ifndef HALO_VULKAN
     /* Validate the first posed draw on each new target. Later draws use the
        same checked framebuffer and program. Polling the GL worker for an
        error every frame serializes unrelated lighting work ahead of this pass. */
     if (sun.ready && !sun.object_checked)
         sun.object_checked = sun.ready = glGetError() == GL_NO_ERROR;
+#endif
     sun.valid_pose_tiles = single_batch && sun.ready ? POSED_ALL : 0;
     if (sun.detail_covers_near) sun.valid_pose_tiles &= ~POSED_WIDE;
     sun.detail_covers_near = 0;
@@ -1439,6 +1565,7 @@ int modern_environment_sun_finish(int complete, const float color[3], float unti
     memcpy(sun.tint,color,sizeof(sun.tint));
     sun.untinted_strength = untinted_strength;
     sun.partial = sun.projecting = drawing = environment_drawing = draw_count = 0;
+#ifndef HALO_VULKAN
     glClipControl(GL_UPPER_LEFT,GL_ZERO_TO_ONE);
     xgpu_gl_end_external_pass();
     /* Units 14 and 15 belong exclusively to sunlight through this view. */
@@ -1456,17 +1583,28 @@ int modern_environment_sun_finish(int complete, const float color[3], float unti
            the CPU. Single-sample copies normally skip that check. */
         if (environment.sample_count > 1) glFlush();
     }
+#endif
     return sun.ready;
 }
 
 int modern_environment_sun_project(const float camera[16], const float projection[16])
 {
+    int ok;
     if (drawing || !sun.ready) return 0;
+#ifdef HALO_VULKAN
+    if (!vulkan_shadow_view(environment.viewport, environment.pixel_center) ||
+        !vulkan_shadow_snapshot(&environment.scene_depth, environment.copied)) return 0;
+    environment.copied = 1;
+#endif
     sun.projecting = drawing = environment_drawing = 1;
     failed = draw_count = 0;
     memcpy(environment.frame,sun.far_available ? sun.far_frame : sun.frame,sizeof(sun.frame));
     environment.radius = modern_environment_sun_outer_radius(sun.radius);
-    int ok = modern_environment_end(environment_snapshot(),camera,projection,sun.tint,0);
+#ifdef HALO_VULKAN
+    ok = modern_environment_end(1, camera, projection, sun.tint, 0);
+#else
+    ok = modern_environment_end(environment_snapshot(),camera,projection,sun.tint,0);
+#endif
     sun.projecting = 0;
     return ok;
 }
@@ -1608,9 +1746,18 @@ void modern_environment_model_end(int complete, int mask)
 void vulkan_model_shadows(struct vulkan_draw *draw, struct vulkan_state *state)
 {
     int i;
+    if (sun.model)
+    {
+        sun_parameters(&state->sun);
+        draw->sun = &state->sun;
+        /* Like the two local and two distant maps, sunlight can
+           change between draws of the same model. */
+        state->lighting[3] |= 1u << 4;
+    }
     if (!environment_model.enabled) return;
     state->lighting[3] |= environment_model.enabled << 2;
     state->extent[1] = environment_model.radius;
+    state->extent[2] = (float)environment_model.soft;
     memcpy(state->environment, environment_model.frames, sizeof(state->environment));
     for (i = 0; i < 2; i++)
         if (environment_model.enabled & (1 << i)) draw->environment[i] = environment_model.depth[i];

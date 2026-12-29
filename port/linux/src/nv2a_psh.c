@@ -799,6 +799,13 @@ static BOOL can_defer_specular_shadow(const struct nv2a_pixel_shader_key *key)
 	return TRUE;
 }
 
+#ifdef HALO_VULKAN
+BOOL nv2a_world_shadow_test(const struct nv2a_pixel_shader_key *key)
+{
+	return can_skip_unlit_diffuse_shadow(key) || can_defer_specular_shadow(key);
+}
+#endif
+
 /* set_environment_shader_pixel_shader varies the mask at stage 3 and
    applies detail either before or after diffuse lighting at stages 6–7.
    Share the expensive shadow code only for these exact RGB operations. */

@@ -16,6 +16,20 @@ struct vulkan_mesh;
 
 #define VULKAN_SHORT_PROGRAM 48
 
+struct vulkan_spots
+{
+	float frames[3][16], colors[3][4], origins[3][4], crops[2][4];
+	int mask, flash_slots, filter, padding;
+};
+
+struct vulkan_sun
+{
+	float frame[16], color_radius[4], region[16], eye[4], detail[4], close[4], contact[4];
+	float strength;
+	int filter, padding[2];
+	unsigned maps[4];
+};
+
 struct vulkan_state
 {
 	struct draw_state shader;
@@ -28,6 +42,9 @@ struct vulkan_state
 	float light[2][4];
 	float extent[4];
 	float environment[2][16];
+	float fog_parameters[4];
+	struct vulkan_spots spots;
+	struct vulkan_sun sun;
 };
 
 struct vulkan_layout
@@ -60,7 +77,10 @@ struct vulkan_draw
 	int viewport[4];
 	unsigned volume[2];
 	unsigned shadow[2];
+	unsigned shadow_filter;
 	unsigned environment[2];
+	const struct vulkan_sun *sun;
+	unsigned spots;
 	float near_z, far_z, slope, units, blend[4];
 	unsigned reference, read_mask, write_mask;
 };
@@ -100,14 +120,23 @@ void vulkan_upload(unsigned texture, unsigned kind, unsigned face, unsigned leve
 void vulkan_mipmap(unsigned texture);
 unsigned vulkan_shadow_cube(unsigned side);
 unsigned vulkan_shadow_map(unsigned side);
-void vulkan_shadow_project(unsigned target, const float projection[16]);
+unsigned vulkan_shadow_spots(unsigned side, unsigned layers);
+unsigned vulkan_shadow_atlas(unsigned width, unsigned height, int visibility);
+void vulkan_shadow_tile(unsigned target, unsigned visibility, const float projection[16],
+	int x, int y, int side, int clear, int whole);
+void vulkan_shadow_bsp(const struct vulkan_mesh *mesh, const float *light, const float *pose,
+	unsigned nodes, unsigned alpha, const float *uv, const unsigned char *owners, int sky);
+void vulkan_shadow_project(unsigned target, const float projection[16], unsigned layer, int clear);
 int vulkan_shadow_view(int viewport[4], float pixel_center[2]);
 int vulkan_shadow_snapshot(unsigned *scene, int copied);
 struct vulkan_projection
 {
 	float frame[16], camera[16], projection[16];
 	float viewport[4], colour[4], radius;
-	int reversed;
+	int reversed, filter, sunlight;
+	float reach_min[4], reach_max[4];
+	struct vulkan_spots spots;
+	struct vulkan_sun sun;
 };
 void vulkan_shadow_receive(unsigned scene, unsigned shadow, const int rect[4], const struct vulkan_projection *projection);
 struct vulkan_mesh *vulkan_shadow_mesh(const struct modern_shadow_vertex *vertices, unsigned count,
@@ -123,6 +152,7 @@ unsigned vulkan_shadow_query_end(void);
 int vulkan_shadow_result(unsigned query);
 unsigned vulkan_shadow_receiver(int slot, float light[4]);
 void vulkan_model_shadows(struct vulkan_draw *draw, struct vulkan_state *state);
+void vulkan_spot_shadows(struct vulkan_draw *draw, struct vulkan_state *state, int model);
 unsigned vulkan_target_mips(const unsigned *targets, unsigned levels, unsigned width, unsigned height);
 
 #endif

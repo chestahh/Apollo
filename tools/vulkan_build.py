@@ -1,7 +1,6 @@
 """Build the standalone 32-bit Vulkan fixture from the repository root."""
 
 import argparse
-import ast
 import os
 from pathlib import Path
 import re
@@ -11,6 +10,7 @@ import subprocess
 import sys
 
 from ninja_syntax import Writer, escape
+from vulkan_game import SUN, shader_string
 
 
 SOURCE = Path("port/tools/vulkan")
@@ -87,11 +87,7 @@ def fixture_inputs():
     vertex[2], vertex[6] = vertex[6], vertex[2]
     (BUILD / "swapped.bin").write_bytes(struct.pack("<32I", *vertex, 1, 0x08010000, 0x1800))
 
-    source = Path("port/linux/src/modern_sun_shader.inl").read_text()
-    body = re.search(r"static const char shadow_filter\[\] =\s*(.*?);$", source, re.M | re.S)
-    if not body:
-        sys.exit("Cannot find the OpenGL shadow filter in modern_sun_shader.inl")
-    shader = ast.literal_eval("(" + re.sub(r"/\*.*?\*/", "", body[1], flags=re.S) + ")")
+    shader = shader_string(SUN, "shadow_filter")
     include = BUILD / "shadow_filter.glsl"
     if not include.exists() or include.read_text() != shader:
         include.write_text(shader)

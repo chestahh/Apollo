@@ -42,6 +42,11 @@ void main()
 	texcoord = vec2(dot(vec4(uv, 0, 1), uv_transform[0]), dot(vec4(uv, 0, 1), uv_transform[1]));
 	if (face == 7)
 	{
+		if (light.w < 0)
+		{
+			gl_Position = spot_clip(projection, p.xyz);
+			return;
+		}
 		vec3 q = projected_position(projection, p.xyz, light.w);
 		gl_Position = vec4(q.xy, 0.5 - 0.5 * q.z, 1);
 		return;

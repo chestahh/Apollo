@@ -8,6 +8,9 @@ invariant gl_Position;
 layout(constant_id=0) const uint program_flags = 0;
 const bool pixel_lights = (program_flags & (1u << 18)) != 0;
 const bool vertex_lights = (program_flags & (1u << 19)) != 0;
+const bool nvidia = (program_flags & (1u << 21)) != 0;
+uint fade_register = 16;
+vec2 fade_product;
 #endif
 
 vec4 r[16];
@@ -134,6 +137,30 @@ void execute_instruction(uvec4 instruction)
 	vec4 product = mac(m, a, b, d);
 	vec4 scalar = ilu(s, d);
 #ifdef HALO_VULKAN
+	/* NVIDIA GL contracts the particle fade v.w - distance * scale.
+	   Preserve the factors across intervening writes to other lanes.
+	   The short program's register numbers and masks are constants. */
+	if (nvidia && (program_flags & 65535u) <= 48)
+	{
+		if (m == 3 && temp == fade_register && (bits >> 24) == 3 &&
+			(instruction.y & 255) == temp && (instruction.y & 0x20000) != 0 &&
+			((instruction.y >> 11) & 3) == 2 && ((instruction.w >> 11) & 3) == 3)
+			product.z = fma(-fade_product.x, fade_product.y, d.z);
+		if (m != 0 && m != 13 && (bits & (2u << 24)) != 0)
+		{
+			if (m == 2 && temp != 12)
+			{
+				fade_register = temp;
+				fade_product = vec2(a.z, b.z);
+			}
+			else if (temp == fade_register) fade_register = 16;
+		}
+		if (s != 0 && (bits & (2u << 16)) != 0 && (m == 0 ? temp : 1) == fade_register)
+			fade_register = 16;
+	}
+	/* NVIDIA GL rounds the model's reflection scale and offset once. */
+	if (nvidia && (instruction.z & (1u << 18)) != 0)
+		product = fma(b, c[15], d);
 	/* GL rounds each colour accumulation once, including temporary
 	   registers between the two point lights and the two distant lights.
 	   Keep position and normal transforms on the invariant path. */
@@ -254,17 +281,23 @@ void main()
 	if (!(abs(clip_position.w) > 0)) clip_position = vec4(0, 0, 0, -1);
 	gl_Position = control.y != 0 ? attribute_register(0) : clip_position;
 #ifdef HALO_VULKAN
-	/* Mesa's GL framebuffer includes the bottom edge. Move ties just
-	past half a raster step. A strip marks only connected endpoints. */
+	if ((program_flags & (1u << 20)) != 0) world_position = attribute_register(0).xyz;
+	/* Mesa's GL framebuffer includes the bottom edge. Move screen
+	fans one exact raster step and track the shift for texture sampling.
+	Strips move only connected endpoints past half a step. */
 	bool fan = (program_flags & 65536u) != 0 && gl_Position.w == 1;
 	bool edge = (program_flags & 131072u) != 0 && attribute_value[15].x < 0;
+	edge_offset = 0;
 	if ((fan || edge) && formats.w != 0 && gl_Position.w > 0)
 	{
 		float h = float(formats.w) * 0.5;
 		float y = h - gl_Position.y / gl_Position.w * h;
 		float centre_y = floor(y) + 0.5;
 		if (fan ? y == centre_y : (centre_y == -attribute_value[15].x && abs(y - centre_y) <= 1.0 / 512.0))
-			gl_Position.y = (h - centre_y - 0.002) / h * gl_Position.w;
+		{
+			gl_Position.y = (h - centre_y - (fan ? 1.0 / 256.0 : 0.002)) / h * gl_Position.w;
+			if (fan) edge_offset = h - gl_Position.y * h - y;
+		}
 	}
 #endif
 	gl_PointSize = 1;

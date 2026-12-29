@@ -22,6 +22,8 @@ layout(std140, set=0, binding=3) uniform State
 	vec4 light_position[2];
 	vec4 shadow_extent;
 	mat4 environment_frame[2];
+	vec4 fog_parameters;
+#include "spot_state.glsl"
 #endif
 };
 
@@ -34,6 +36,7 @@ layout(location=7) VARYING vec4 fog;
 #ifdef HALO_VULKAN
 layout(location=8) VARYING vec4 world_normal;
 layout(location=9) VARYING vec3 world_position;
+layout(location=10) VARYING float edge_offset;
 layout(binding=4) uniform sampler3D visibility_field[2];
 
 float plasma_visibility(uint slot, vec3 position)

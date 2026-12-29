@@ -58,6 +58,7 @@ def test_world_shadow_rejection_requires_the_matching_combiners():
         structure(read('port/linux/src/xgpu.h'), 'nv2a_pixel_shader_key'),
         function(shader, 'can_skip_unlit_diffuse_shadow'),
         function(shader, 'combiner_uses_t1'), function(shader, 'can_defer_specular_shadow'),
+        function(shader, 'nv2a_world_shadow_test'),
     ]
     binary = build('world_shadow_receiver', (('under_test.inc', '\n'.join(parts)),))
     status, output = run(binary, 'world')

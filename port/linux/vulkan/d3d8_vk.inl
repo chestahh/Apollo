@@ -284,9 +284,25 @@ normal and position before the program overwrites their registers. */
 static void vulkan_model_instructions(struct draw_state *state, const struct vertex_shader_object *program)
 {
 	struct nv2a_vertex_lighting lighting;
+	const unsigned xyzw = 27u << 9;
 	unsigned i;
 
 	if (!nv2a_vertex_shader_lighting(program->instructions, state->length, &lighting)) return;
+	/* The model scales its reflection by c[-81] then adds c[-80]
+	   into oD1. Keep the original factor in ADD's unused B operand
+	   when the preceding MUL left that register intact. */
+	for (i = 1; i < state->length; i++)
+	{
+		const uint32_t *mul = state->program[i - 1];
+		uint32_t *add = state->program[i];
+		unsigned temp = (mul[0] >> 20) & 15;
+
+		if (temp < 12 && mul[0] == ((15u << 24) | (temp << 20) | 2) &&
+			mul[1] >= xyzw && mul[1] < xyzw + 12 && mul[1] != xyzw + temp &&
+			mul[2] == xyzw + 32 + 15 && (add[0] & ~(15u << 20)) == ((15u << 12) | (4u << 7) | 3) &&
+			add[1] == xyzw + temp && add[3] == xyzw + 32 + 16)
+			add[2] = mul[1] | (1u << 18);
+	}
 	state->program[lighting.normal_instruction][1] |= (1 + lighting.normal_register) << 24;
 	if (lighting.position_instruction == ~0UL) return;
 	state->program[lighting.position_instruction][3] |= (1 + lighting.position_register) << 24;
@@ -359,15 +375,17 @@ static void vulkan_model_lighting(struct vulkan_draw *draw, struct vulkan_state 
 {
 	unsigned mask = program->plasma_model ? plasma_model_lighting_mask() : 0;
 	int stage = modern_shadows_world_stage();
+	int spots = program->shadow_model && modern_spot_model_active();
 	int i;
 
-	if (program->shadow_model && (modern_shadows_model_mask() || modern_environment_model_active()))
+	if (program->shadow_model && (modern_shadows_model_mask() || modern_environment_model_active() || spots))
 	{
 		stage = 3;
 		state->lighting[0] = program->plasma_lighting.lights;
 		vulkan_model_shadows(draw, state);
 	}
 	else if (program->lighting.lights && per_pixel_lighting()) state->lighting[0] = program->lighting.lights;
+	if (spots || stage == 4) vulkan_spot_shadows(draw, state, spots);
 	if (stage > 0 && stage <= 3)
 	{
 		for (i = 0; i < (stage == 3 ? 2 : 1); i++)
@@ -375,13 +393,14 @@ static void vulkan_model_lighting(struct vulkan_draw *draw, struct vulkan_state 
 			draw->shadow[i] = vulkan_shadow_receiver(i, state->light[i]);
 			if (draw->shadow[i]) state->lighting[3] |= 1u << i;
 		}
-		if (state->lighting[3]) state->lighting[2] = stage;
+		if (state->lighting[3] || spots || draw->sun) state->lighting[2] = stage;
 		state->extent[0] = modern_shadows_world_extent();
 	}
 	/* A model can leave a light's shadow during a burst. Keep its
 	   pipeline and let the mask select the active shadows per draw. */
-	if (!state->lighting[2] && state->lighting[0] && program->shadow_model && modern_shadows_enabled())
+	if (!state->lighting[2] && stage != 4 && state->lighting[0] && program->shadow_model && modern_shadows_enabled())
 		state->lighting[2] = 3;
+	if (state->lighting[2]) draw->shadow_filter = modern_shadows_filter();
 	state->lighting[1] = mask;
 	for (i = 0; mask && i < 2; i++)
 		if (mask & (1u << i))
@@ -439,7 +458,25 @@ static int vulkan_program(struct vulkan_draw *draw, struct vulkan_state *state)
 	state->alpha[1] = rs[D3DRS_ALPHAFUNC] & 7;
 	state->alpha[2] = rs[D3DRS_ALPHAREF] & 255;
 	color_to_vec4(rs[D3DRS_FOGCOLOR], state->fog);
+	state->fog[3] = rs[D3DRS_FOGENABLE] ? (rs[D3DRS_FOGTABLEMODE] ? (float)rs[D3DRS_FOGTABLEMODE] : 4.f) : 0.f;
+	state->fog_parameters[0] = dword_to_float(rs[D3DRS_FOGSTART]);
+	state->fog_parameters[1] = dword_to_float(rs[D3DRS_FOGEND]);
+	state->fog_parameters[2] = dword_to_float(rs[D3DRS_FOGDENSITY]);
 	for (i = 0; i < 4; i++) vulkan_stage(draw, state, i);
+	/* Use the GL combiner checks before skipping an unlit world
+	   receiver or deferring the shadow until the highlight is known. */
+	if (state->lighting[2] == 1 || state->lighting[2] == 2)
+	{
+		struct nv2a_pixel_shader_key key = {0};
+
+		memcpy(key.combiner_state, rs, sizeof(key.combiner_state));
+		key.modern_shadow = state->lighting[2];
+		key.alpha_test_function = state->alpha[0] ? rs[D3DRS_ALPHAFUNC] : 0;
+		key.alpha_test_samples = target_samples > 1 && !rs[D3DRS_ALPHABLENDENABLE];
+		key.coverage_alpha = (state->alpha[3] & 2) != 0;
+		key.mcc_bump_attenuation = mcc_environment_shader_active();
+		if (nv2a_world_shadow_test(&key)) state->alpha[3] |= 1u << 30;
+	}
 	return TRUE;
 }
 

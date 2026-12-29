@@ -20,7 +20,8 @@ struct caster
 
 static struct vulkan_mesh *caster_meshes;
 static struct stream *caster_streams;
-static struct image *caster_target;
+static struct image *caster_target, *caster_visibility;
+static VkRect2D caster_tile;
 static float caster_projection[16];
 static unsigned caster_face;
 static int rigid_pose_bound;
@@ -30,11 +31,13 @@ static void shadow_programs(void)
 {
 	struct pipeline entry = {0};
 	struct vulkan_pipeline *key = &entry.key;
+	VkFormatProperties spot;
 	enum pipeline_kind kind;
 
 	if (shadow_vertex) return;
 	shadow_vertex = shader("shadow.vert.spv");
 	shadow_fragment = shader("shadow.frag.spv");
+	sky_fragment = shader("shadow.sky.frag.spv");
 	entry.instructions[0] = driver_id == VK_DRIVER_ID_MESA_LLVMPIPE;
 	key->topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
 	key->depth = key->write = 1;
@@ -47,10 +50,17 @@ static void shadow_programs(void)
 	key->layout.attribute[1].offset = offsetof(struct modern_shadow_vertex, nodes);
 	key->layout.attribute[2].offset = offsetof(struct modern_shadow_vertex, weight);
 	key->layout.attribute[3].offset = offsetof(struct modern_shadow_vertex, uv);
+	/* The spot array needs 24-bit depth. A device without that
+	   attachment can still create the local and sun pipelines. */
+	vkGetPhysicalDeviceFormatProperties(gpu, SPOT_DEPTH, &spot);
 	for (kind = shadow_opaque; kind < shadow_pipeline_count; kind++)
 	{
+		if ((kind == spot_opaque || kind == spot_cutout) &&
+			!(spot.optimalTilingFeatures & VK_FORMAT_FEATURE_DEPTH_STENCIL_ATTACHMENT_BIT)) continue;
 		key->write = kind != shadow_enclosure;
-		CHECK(create_pipeline(&entry, 0, 0, kind));
+		key->colour = kind == sky_visible || kind == sky_hidden;
+		entry.program[0] = kind == sky_visible;
+		CHECK(create_pipeline(&entry, key->colour ? sizeof(entry.program[0]) : 0, 0, kind));
 		shadow_pipelines[kind] = entry.handle;
 	}
 
@@ -68,26 +78,39 @@ static void shadow_programs(void)
 	entry.program[1] = driver_id == VK_DRIVER_ID_MESA_LLVMPIPE;
 	CHECK(create_pipeline(&entry, 2 * sizeof(entry.program[0]), 0, projector_pipeline));
 	projector = entry.handle;
+	key->source = VK_BLEND_FACTOR_DST_COLOR;
+	key->destination = VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA;
+	entry.program[2] = 1;
+	key->depth = depth_clamp;
+	key->compare = VK_COMPARE_OP_GREATER_OR_EQUAL;
+	CHECK(create_pipeline(&entry, 3 * sizeof(entry.program[0]), 0, projector_pipeline));
+	sun_projector[0] = entry.handle;
+	if (depth_clamp)
+	{
+		key->compare = VK_COMPARE_OP_LESS_OR_EQUAL;
+		CHECK(create_pipeline(&entry, 3 * sizeof(entry.program[0]), 0, projector_pipeline));
+		sun_projector[1] = entry.handle;
+	}
 }
 
-static unsigned shadow_image(unsigned side, int cube)
+static unsigned shadow_image(unsigned width, unsigned height, int cube, unsigned layers, int visibility)
 {
 	VkImageViewCreateInfo view = { VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO };
 	struct image *image;
 	unsigned id, i;
 	VkResult result;
 
-	if (!side || side > max_2d) return 0;
+	if (!width || !height || width > max_2d || height > max_2d || width > max_shadow || height > max_shadow) return 0;
 	id = vulkan_texture();
 	image = images[id];
-	result = try_create_image(id, VK_FORMAT_D32_SFLOAT, cube ? 2 : 0, 1, side, side, 1, 1);
+	view.format = visibility ? VK_FORMAT_R32_SFLOAT : layers ? SPOT_DEPTH : VK_FORMAT_D32_SFLOAT;
+	result = try_create_image(id, view.format, layers ? 3 : cube ? 2 : 0, 1, width, height, layers ? layers : 1, 1);
 	if (result != VK_SUCCESS) goto failed;
 	view.image = image->image;
 	view.viewType = VK_IMAGE_VIEW_TYPE_2D;
-	view.format = VK_FORMAT_D32_SFLOAT;
 	view.subresourceRange = image->range;
 	view.subresourceRange.layerCount = 1;
-	for (i = 0; cube && i < 6; i++)
+	for (i = 0; (cube || layers) && i < image->range.layerCount; i++)
 	{
 		view.subresourceRange.baseArrayLayer = i;
 		result = vkCreateImageView(device, &view, NULL, &image->faces[i]);
@@ -105,18 +128,29 @@ failed:
 	   before the light owner falls back to unshadowed lighting. */
 	destroy_image(image);
 	images[id] = NULL;
-	SDL_Log("Vulkan: cannot create %u pixel shadow map (%d)", side, result);
+	SDL_Log("Vulkan: cannot create %u x %u shadow map (%d)", width, height, result);
 	return 0;
 }
 
 unsigned vulkan_shadow_cube(unsigned side)
 {
-	return shadow_image(side, 1);
+	return shadow_image(side, side, 1, 0, 0);
 }
 
 unsigned vulkan_shadow_map(unsigned side)
 {
-	return shadow_image(side, 0);
+	return shadow_image(side, side, 0, 0, 0);
+}
+
+unsigned vulkan_shadow_spots(unsigned side, unsigned layers)
+{
+	if (layers != 1 && layers != 5) return 0;
+	return shadow_image(side, side, 0, layers, 0);
+}
+
+unsigned vulkan_shadow_atlas(unsigned width, unsigned height, int visibility)
+{
+	return shadow_image(width, height, 0, 0, visibility);
 }
 
 struct vulkan_mesh *vulkan_shadow_mesh(const struct modern_shadow_vertex *vertices, unsigned count,
@@ -190,7 +224,7 @@ void vulkan_shadow_copy(unsigned src, unsigned dst, unsigned face, unsigned coun
 	command->data.copy.region = copy;
 }
 
-static void begin_shadow_face(int clear)
+static void begin_shadow_face(int clear, int whole)
 {
 	struct command *command;
 	unsigned bit = 1u << caster_face;
@@ -205,11 +239,14 @@ static void begin_shadow_face(int clear)
 		caster_target->face_writes = 0;
 	}
 	caster_target->face_writes |= bit;
+	if (caster_visibility) transition(caster_visibility, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
 	command = enqueue(start_pass);
-	command->data.pass.colour = VK_NULL_HANDLE;
-	command->data.pass.depth = caster_target->kind == 2 ? caster_target->faces[caster_face] : caster_target->view;
-	command->data.pass.size.width = caster_target->size.width;
-	command->data.pass.size.height = caster_target->size.height;
+	command->data.pass.colour = caster_visibility ? caster_visibility->view : VK_NULL_HANDLE;
+	command->data.pass.depth = caster_target->kind ? caster_target->faces[caster_face] : caster_target->view;
+	command->data.pass.stencil = 0;
+	command->data.pass.area = caster_tile;
+	if (whole)
+		command->data.pass.area = (VkRect2D){{0, 0}, {caster_target->size.width, caster_target->size.height}};
 	command->data.pass.clear = clear;
 	rendering = 1;
 }
@@ -218,19 +255,30 @@ void vulkan_shadow_face(unsigned cube, unsigned face, int clear)
 {
 	end_rendering();
 	caster_target = images[cube];
+	caster_visibility = NULL;
+	caster_tile = (VkRect2D){{0, 0}, {caster_target->size.width, caster_target->size.height}};
 	caster_face = face;
 	rigid_pose_bound = 0;
-	if (clear) begin_shadow_face(1);
+	if (clear) begin_shadow_face(1, 0);
 }
 
-void vulkan_shadow_project(unsigned target, const float projection[16])
+void vulkan_shadow_project(unsigned target, const float projection[16], unsigned layer, int clear)
 {
 	memcpy(caster_projection, projection, sizeof(caster_projection));
-	vulkan_shadow_face(target, 0, 1);
+	vulkan_shadow_face(target, layer, clear);
 }
 
-void vulkan_shadow_cast(const struct vulkan_mesh *mesh, const float *light, const float *pose,
-	unsigned nodes, unsigned alpha, const float *uv, float camouflage, int probe)
+void vulkan_shadow_tile(unsigned target, unsigned visibility, const float projection[16],
+	int x, int y, int side, int clear, int whole)
+{
+	vulkan_shadow_project(target, projection, 0, 0);
+	if (visibility) caster_visibility = images[visibility];
+	caster_tile = (VkRect2D){{x, y}, {side, side}};
+	if (clear) begin_shadow_face(1, whole);
+}
+
+static void shadow_cast(const struct vulkan_mesh *mesh, const float *light, const float *pose,
+	unsigned nodes, unsigned alpha, const float *uv, float camouflage, int probe, const unsigned char *owners, int sky)
 {
 	struct recorded_draw *item;
 	VkBuffer buffer = VK_NULL_HANDLE;
@@ -238,7 +286,17 @@ void vulkan_shadow_cast(const struct vulkan_mesh *mesh, const float *light, cons
 	VkDescriptorSet set = VK_NULL_HANDLE;
 	enum pipeline_kind variant = probe ? shadow_enclosure : alpha || camouflage > 0 ? shadow_cutout : shadow_opaque;
 	int rigid = mesh && nodes == 1 && !alpha && !camouflage;
+	unsigned count = mesh ? mesh->elements : 0;
+	unsigned first = 0, end = count;
 
+	/* Sky ownership is per complete triangle. GL ignores a trailing
+	   index or pair of indices in a triangle list. */
+	if (owners)
+	{
+		count -= count % 3;
+		if (!count) return;
+	}
+	if (caster_target->kind == 3) variant = variant == shadow_cutout ? spot_cutout : spot_opaque;
 	/* Consecutive opaque BSP parts share one transform. Compare the
 	   original floats without reading back the mapped uniform buffer. */
 	if (!rigid || !rigid_pose_bound || memcmp(rigid_pose, pose, sizeof(rigid_pose)) ||
@@ -275,28 +333,57 @@ void vulkan_shadow_cast(const struct vulkan_mesh *mesh, const float *light, cons
 		}
 	}
 	/* A new cutout texture or a query reset can end the depth pass. */
-	begin_shadow_face(0);
-	item = queue_draw(shadow_pipelines[variant], set, offset);
-	item->bindings = 1;
-	item->buffers[0] = mesh ? mesh->buffer : buffer;
-	item->offsets[0] = mesh ? mesh->vertices : offset;
-	item->elements = mesh ? mesh->elements : 0;
-	item->vertices = 3;
-	if (mesh)
+	begin_shadow_face(0, 0);
+	do
 	{
-		item->indices = mesh->buffer;
-		item->index_offset = mesh->indices;
-		item->base = 0;
+		/* Preserve the BSP's triangle order at equal depths. Only
+		   adjacent triangles belonging to the same sky can share a draw. */
+		if (owners)
+		{
+			int lit = owners[first / 3] == sky;
+			variant = lit ? sky_visible : sky_hidden;
+			end = first + 3;
+			while (end < count && (owners[end / 3] == sky) == lit) end += 3;
+		}
+		item = queue_draw(shadow_pipelines[variant], set, offset);
+		item->bindings = 1;
+		item->buffers[0] = mesh ? mesh->buffer : buffer;
+		item->offsets[0] = mesh ? mesh->vertices % sizeof(struct modern_shadow_vertex) : offset;
+		item->elements = end - first;
+		item->vertices = 3;
+		if (mesh)
+		{
+			item->indices = mesh->buffer;
+			item->index_offset = mesh->indices + first * sizeof(unsigned short);
+			item->base = (int)(mesh->vertices / sizeof(struct modern_shadow_vertex));
+		}
+		memset(&item->state, 0, sizeof(item->state));
+		item->state.viewport.x = (float)caster_tile.offset.x;
+		item->state.viewport.y = (float)caster_tile.offset.y;
+		item->state.viewport.width = item->state.viewport.height = (float)caster_tile.extent.width;
+		item->state.viewport.maxDepth = 1;
+		first = end;
+		set = VK_NULL_HANDLE;
 	}
-	memset(&item->state, 0, sizeof(item->state));
-	item->state.viewport.width = item->state.viewport.height = (float)caster_target->size.width;
-	item->state.viewport.maxDepth = 1;
+	while (first < count);
+}
+
+void vulkan_shadow_cast(const struct vulkan_mesh *mesh, const float *light, const float *pose,
+	unsigned nodes, unsigned alpha, const float *uv, float camouflage, int probe)
+{
+	shadow_cast(mesh, light, pose, nodes, alpha, uv, camouflage, probe, NULL, 0);
+}
+
+void vulkan_shadow_bsp(const struct vulkan_mesh *mesh, const float *light, const float *pose,
+	unsigned nodes, unsigned alpha, const float *uv, const unsigned char *owners, int sky)
+{
+	shadow_cast(mesh, light, pose, nodes, alpha, uv, 0, 0, owners, sky);
 }
 
 void vulkan_shadow_end(void)
 {
 	end_rendering();
-	caster_target = NULL;
+	caster_target = caster_visibility = NULL;
 }
 
 /* All projected objects in a view use the depth from before the first
@@ -339,25 +426,28 @@ void vulkan_shadow_receive(unsigned scene, unsigned shadow, const int rect[4], c
 {
 	struct vulkan_draw draw = {0};
 	struct recorded_draw *item;
+	int sun = projection->sunlight == 1;
 	VkDescriptorSet set;
 	VkBuffer buffer;
 	VkDeviceSize offset;
 
 	if (!rect[2] || !rect[3]) return;
 	draw.environment[0] = scene;
-	draw.environment[1] = shadow;
+	if (projection->spots.mask) draw.spots = shadow;
+	else draw.environment[1] = shadow;
+	if (projection->sunlight) draw.sun = &projection->sun;
 	memcpy(reserve(sizeof(*projection), &buffer, &offset), projection, sizeof(*projection));
 	set = draw_set(&draw, buffer, sizeof(*projection));
 	colour->written = ++target_write;
 	begin_rendering();
-	item = queue_draw(projector, set, offset);
+	item = queue_draw(sun ? sun_projector[depth_clamp && projection->reversed] : projector, set, offset);
 	item->bindings = 1;
 	item->buffers[0] = buffer;
 	item->offsets[0] = offset;
-	item->vertices = 3;
+	item->vertices = sun && depth_clamp ? 36 : 3;
 	item->elements = 0;
-	/* The triangle has no varyings. Its viewport is the conservative
-	   scissor, while position reconstruction uses the full game view. */
+	/* The volume uses the full game viewport. For other lights the
+	   triangle covers just the conservative scissor. */
 	memset(&item->state, 0, sizeof(item->state));
 	item->state.viewport.x = (float)rect[0];
 	item->state.viewport.y = (float)rect[1];
@@ -381,12 +471,4 @@ unsigned vulkan_shadow_query_end(void)
 	shadow_results[slot].visible = 2;
 	vulkan_visibility_end(UINT32_MAX, shadow_query, 1);
 	return shadow_query;
-}
-
-int vulkan_shadow_result(unsigned query)
-{
-	unsigned slot = query % SDL_arraysize(shadow_results);
-
-	vulkan_visibility_read();
-	return query && shadow_results[slot].number == query ? shadow_results[slot].visible : 1;
 }

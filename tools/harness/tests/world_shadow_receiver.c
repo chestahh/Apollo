@@ -24,9 +24,11 @@ static void check_diffuse_receiver(void)
 	state[D3DRS_PSFINALCOMBINERINPUTSABCD] = 0x0c010000;
 	state[D3DRS_PSFINALCOMBINERINPUTSEFG] = 0x0d00;
 	CHECK(can_skip_unlit_diffuse_shadow(&key), "world diffuse multiplies the attenuated colour by signed facing");
+	CHECK(nv2a_world_shadow_test(&key), "Vulkan can skip the unlit diffuse shadow");
 
 #define CHECK_DIFFUSE_FALLBACK(field, value) do { DWORD saved = (field); (field) = (value); \
-	CHECK(!can_skip_unlit_diffuse_shadow(&key), #field " requires the original diffuse lookup"); (field) = saved; } while (0)
+	CHECK(!can_skip_unlit_diffuse_shadow(&key) && !nv2a_world_shadow_test(&key), \
+		#field " requires the original diffuse lookup"); (field) = saved; } while (0)
 	CHECK_DIFFUSE_FALLBACK(key.modern_shadow, 1);
 	CHECK_DIFFUSE_FALLBACK(state[D3DRS_PSCOMBINERCOUNT], 5);
 	CHECK_DIFFUSE_FALLBACK(state[D3DRS_PSALPHAINPUTS0], 0x0b200b20);
@@ -62,6 +64,7 @@ int main(void)
 	state[D3DRS_PSRGBINPUTS0 + 5] = 0x0c150d1d;
 	state[D3DRS_PSRGBOUTPUTS0 + 5] = 0x10cd;
 	CHECK(can_defer_specular_shadow(&key), "unused CD does not need the shadow");
+	CHECK(nv2a_world_shadow_test(&key), "Vulkan can test the highlight before sampling the shadow");
 	state[D3DRS_PSCOMBINERCOUNT] = 8;
 	state[D3DRS_PSRGBOUTPUTS0 + 4] = 0x210cd;
 	state[D3DRS_PSALPHAINPUTS0 + 6] = state[D3DRS_PSALPHAINPUTS0 + 7] = 0x1d1d0000;
@@ -69,7 +72,8 @@ int main(void)
 	CHECK(can_defer_specular_shadow(&key), "the extra squaring stages leave r1.b alone");
 
 #define CHECK_FALLBACK(field, value) do { DWORD saved = (field); (field) = (value); \
-	CHECK(!can_defer_specular_shadow(&key), #field " requires the original lookup"); (field) = saved; } while (0)
+	CHECK(!can_defer_specular_shadow(&key) && !nv2a_world_shadow_test(&key), \
+		#field " requires the original lookup"); (field) = saved; } while (0)
 	CHECK_FALLBACK(key.modern_shadow, 2);
 	CHECK_FALLBACK(key.alpha_test_samples, 2);
 	CHECK_FALLBACK(key.coverage_alpha, 1);
