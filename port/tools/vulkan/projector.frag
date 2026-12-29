@@ -1,16 +1,11 @@
 #version 450
 #extension GL_EXT_samplerless_texture_functions : require
 
-layout(std140, binding=3) uniform Projection
-{
-	mat4 frame, camera, projection;
-	vec4 viewport, colour;
-	float radius;
-	int reversed;
-};
-layout(binding=6) uniform texture2D maps[2];
+#include "projector.glsl"
+layout(binding=6) uniform texture2D maps[6];
 layout(constant_id=0) const bool nvidia = false;
 layout(constant_id=1) const bool llvmpipe = false;
+layout(constant_id=2) const bool sun_projector = false;
 layout(location=0) out vec4 result;
 
 #include "dot.glsl"
@@ -35,8 +30,11 @@ vec3 scene_position(ivec2 p, float d, out vec3 normal)
 		if (back.y * ahead.y < 0 && abs(other.y) < abs(slope.y)) slope.y = other.y;
 	}
 	vec2 scale = vec2(projection[0][0], projection[1][1]);
-	vec2 ndc = ((gl_FragCoord.xy - viewport.xy) / viewport.zw * 2 - 1) * vec2(1, -1);
-	vec2 ray = (-ndc - projection[2].xy) / scale;
+	vec2 pixel = (gl_FragCoord.xy - viewport.xy) / viewport.zw * vec2(-2, 2);
+	/* NVIDIA GL subtracts the projection centre before the viewport
+	   shift. The centre is off-axis for each split view. */
+	precise vec2 centered = pixel - projection[2].xy;
+	vec2 ray = (nvidia ? centered + vec2(1, -1) : pixel + vec2(1, -1) - projection[2].xy) / scale;
 	/* NVIDIA GL subtracts the sample before adding one. Rounding the
 	   projection term first moves shadow edges even at identical depth. */
 	precise float denominator = reversed == 0 ? d + projection[2][2] :
@@ -51,11 +49,35 @@ vec3 scene_position(ivec2 p, float d, out vec3 normal)
 		normal = t * inversesqrt(dot3(t, t));
 		return w.xyz;
 	}
-	normal = normalize(mat3(camera) * vec3(n, 1 - dot(n, ray)));
+	if (nvidia)
+	{
+		/* GL distributes the camera's Z axis over 1 - dot(n, ray).
+		   Rounding the subtraction first changes the sun's facing term. */
+		vec3 axis = camera[2].xyz;
+		precise float slope_dot = fma(n.y, ray.y, n.x * ray.x);
+		precise vec3 t = fma(camera[0].xyz, vec3(n.x), camera[1].xyz * n.y)
+			+ fma(axis, vec3(-slope_dot), axis);
+		normal = normalize(t);
+		/* Round the view-space sum before adding the eye position. */
+		vec2 xy = ray * z;
+		precise vec3 world = fma(axis, vec3(z), fma(camera[0].xyz, vec3(xy.x),
+			camera[1].xyz * xy.y)) + camera[3].xyz;
+		return world;
+	}
+	else normal = normalize(mat3(camera) * vec3(n, 1 - dot(n, ray)));
 	return (camera * vec4(ray * z, z, 1)).xyz;
 }
 
 #include "projection.glsl"
+#define SCENE_RECEIVER
+vec2 scene_shadow_gradient(vec3 normal, vec3 u, vec3 v, vec3 depth)
+{
+	vec3 vx = cross(v, normal), uy = cross(normal, u);
+	float det = dot3(u, vx);
+	return abs(det) > 1.e-12 ? vec2(dot3(depth, vx), dot3(depth, uy)) / det : vec2(0);
+}
+
+#include "shadow_filter.glsl"
 
 void main()
 {
@@ -64,21 +86,35 @@ void main()
 	if (reversed != 0 ? d <= 0 : d >= 1) discard;
 	vec3 normal;
 	vec3 world = scene_position(p, d, normal);
+	if (sun_projector)
+	{
+		result = sun_light(world, normal, true, dot(camera[3].xyz - world, camera[2].xyz));
+		return;
+	}
+	if (spot_mask != 0)
+	{
+		result = vec4(fixture_visibility(world, normal, true), 1);
+		return;
+	}
 	vec3 q = projected_position(frame, world, radius);
 	if (any(greaterThan(abs(q.xy), vec2(1))) || q.z < -1 || q.z > 4) discard;
 	vec2 uv = q.xy * 0.5 + 0.5;
 	float depth = 0.5 - 0.5 * q.z;
-	vec3 vx = cross(frame[1].xyz, normal), uy = cross(normal, frame[0].xyz);
-	float det = dot3(frame[0].xyz, vx);
-	vec2 gradient = abs(det) > 1.e-12 ? vec2(dot3(-frame[2].xyz, vx), dot3(-frame[2].xyz, uy)) / det : vec2(0);
-	vec2 size = vec2(textureSize(maps[1], 0)), f = fract(uv * size - 0.5), base = uv - f / size;
-	vec4 taps;
-	for (int i = 0; i < 4; i++)
+	vec2 gradient = scene_shadow_gradient(normal, frame[0].xyz, frame[1].xyz, -frame[2].xyz);
+	float shadow;
+	if (filter_mode != 0) shadow = shadow_environment(maps[1], uv, depth, gradient, filter_mode);
+	else
 	{
-		vec2 sample_uv = base + vec2(i & 1, i >> 1) / size;
-		taps[i] = projected_occlusion(maps[1], sample_uv, depth + dot(sample_uv - uv, gradient), gradient);
+		vec2 size = vec2(textureSize(maps[1], 0)), f = fract(uv * size - 0.5), base = uv - f / size;
+		vec4 taps;
+		for (int i = 0; i < 4; i++)
+		{
+			vec2 sample_uv = base + vec2(i & 1, i >> 1) / size;
+			taps[i] = projected_occlusion(maps[1], sample_uv, depth + dot(sample_uv - uv, gradient), gradient);
+		}
+		shadow = shadow_filter4(taps, f);
 	}
-	float shadow = mix(mix(taps.x, taps.y, f.x), mix(taps.z, taps.w, f.x), f.y);
+	if (sunlight != 0) shadow *= sun_fallback(world);
 	float fade = clamp(1 - q.z / 4, 0, 1) * clamp(1 + q.z * 2, 0, 1);
 	float facing = max(dot3(normal, -frame[2].xyz), 0);
 	result = vec4(mix(vec3(1), colour.xyz, shadow * fade * facing), 1);

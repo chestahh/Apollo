@@ -82,8 +82,8 @@ CAPTURE = """{
     }"""
 
 
-def instrument(graph, build, scratch, source, *changes, prefix=""):
-    """Compile a copy with the original flags and includes. Fail if the source has moved."""
+def capture_source(scratch, source, *changes, prefix=""):
+    """Fail if the capture point has moved."""
     source = Path(source)
     copy = scratch / source.name
     text = source.read_text(encoding="utf-8")
@@ -92,6 +92,13 @@ def instrument(graph, build, scratch, source, *changes, prefix=""):
             raise ValueError(f"Check the capture point in {source}")
         text = text.replace(before, after)
     copy.write_text(prefix + text, encoding="utf-8")
+    return copy
+
+
+def instrument(graph, build, scratch, source, *changes, prefix=""):
+    """Compile a copy with the original flags and includes."""
+    source = Path(source)
+    copy = capture_source(scratch, source, *changes, prefix=prefix)
     obj = build / "obj" / source.with_suffix(".o")
     replacement = copy.with_suffix(".o")
     graph = graph.replace(str(obj), str(replacement))
@@ -156,6 +163,13 @@ def effects(graph, build, scratch, vulkan):
     fire = """if (game_time_initialized() && capture_fire())
     {
         long tick = game_time_get();
+        if (capture_scope())
+        {
+            if (tick == 35) SET_FLAG(input->player_control_flags, _player_control_rotate_weapons_bit, TRUE);
+            if (tick == 70 || tick == 115) SET_FLAG(input->player_control_flags, _player_control_input_zoom_bit, TRUE);
+        }
+        if ((tick == 65 || tick == 125) && capture_flashlight())
+            SET_FLAG(input->unit_control_flags, _unit_control_integrated_light_bit, TRUE);
         if (tick >= 60 && tick < 70) input->facing_delta.pitch = -0.08f;
         if (tick >= 80 && tick < 110)
         {
@@ -191,12 +205,18 @@ def effects(graph, build, scratch, vulkan):
                 }
                 player->desired_angles.yaw = 0;
                 player->desired_angles.pitch = -0.2f;
+                if (capture_scope())
+                {
+                    player->desired_angles.yaw = 0.01f * (tick - 60);
+                    player->desired_angles.pitch = -0.05f;
+                }
             }
         }
         """
     graph = instrument(graph, build, scratch, "source/game/player_control.c", (marker, fire + marker, 1),
                        (facing, actor + facing, 1),
-                       prefix="extern int capture_fire(void);\nextern int capture_actor(const char *);\n"
+                       prefix="extern int capture_fire(void);\nextern int capture_flashlight(void);\n"
+                              "extern int capture_actor(const char *);\nextern int capture_scope(void);\n"
                               "extern void cheat_active_camouflage_local_player(short);\n")
     # Particle sprites are queued here and drawn later with the transparent geometry.
     graph = instrument(graph, build, scratch, "source/render/render_particles.c",
@@ -218,10 +238,30 @@ def effects(graph, build, scratch, vulkan):
     order = "shadow_face_order(&order, bit, views, shared && !redraw, serial);"
     material = "draws[draw_count].camouflage = camouflage;"
     vehicle = "if (!object_model_caster(iterator.index"
+    focus = "if (reach>radius) aim_distance = sun_scope_distance();"
+    capture_source(scratch, "port/linux/game/modern_sun.inl",
+                   (focus, focus + '\n    platform_log("sun focus %ld %.9g", game_time_get(), aim_distance);', 1))
+    capture_source(scratch, "port/linux/src/modern_environment_gl.inl",
+                   ("sun.valid &= reusable;", 'sun.valid &= getenv("HALO_CAPTURE_REDRAW") ? 0 : reusable;', 1),
+                   ("sun.retained_tiles = sun_unchanged_object_tiles();",
+                    'sun.retained_tiles = getenv("HALO_CAPTURE_REDRAW") ? 0 : sun_unchanged_object_tiles();', 1),
+                   ("sun.writing = required & ~sun.valid;", 'sun.writing = required & ~sun.valid; '
+                    'platform_log("sun tiles %d %d %d %d %d", soft, required, sun.writing, sky, sun.contact_side);', 1),
+                   ("sun.retained_tiles = 0;", 'platform_log("sun pose %d %u %d", sun.ready, sun.retained_tiles, '
+                    'sun.detail_drawn); sun.retained_tiles = 0;', 1),
+                   ("sun.projecting = 0;\n    return ok;", 'platform_log("sun projection %d", ok); '
+                    'sun.projecting = 0;\n    return ok;', 1))
+    capture_source(scratch, "port/linux/src/modern_spots_gl.inl",
+                   ("if (cacheable &&", 'if (!getenv("HALO_CAPTURE_REDRAW") && cacheable &&', 1),
+                   ("spots.layer=layer;", 'spots.layer=layer; platform_log("spot layer %d", layer);', 1),
+                   ("spots.soft=soft;", 'spots.soft=soft; platform_log("spot source %d %d %.9g %.9g %.9g", '
+                    'soft, slot, origin[0], origin[1], origin[2]);', 1))
     graph = instrument(graph, build, scratch, "port/linux/game/modern_shadows.c",
                        (vehicle, 'if (TEST_FLAG(_object_mask_vehicle, object->object.type)) '
                         'platform_log("vehicle caster");\n        ' + vehicle, 1))
     graph = instrument(graph, build, scratch, "port/linux/src/modern_shadows_gl.c",
+                       ("soft_filter = soft;", 'soft_filter = soft;\n    platform_log("cube light %d %d %.9g %.9g %.9g %.9g", '
+                        'soft, slot, position[0], position[1], position[2], radius);', 1),
                        (material, 'if (alpha && !opaque) platform_log("cutout caster");\n    ' + material, 1),
                        ("map->valid = 0;", "map->valid = 0;\n    " + reset, 1),
                        ("int redraw_faces = 0;", "int redraw_faces = 0, world_faces = 0;", 1),
@@ -253,7 +293,7 @@ def main():
     output.mkdir(parents=True, exist_ok=True)
     exe = "OpenCE.exe" if windows else "opence"
     shaders = ["draw.vert.spv", "draw.frag.spv", "draw.depth.frag.spv", "shadow.vert.spv",
-               "shadow.frag.spv", "projector.vert.spv", "projector.frag.spv"] if vulkan else []
+               "shadow.frag.spv", "shadow.sky.frag.spv", "projector.vert.spv", "projector.frag.spv"] if vulkan else []
     with TemporaryDirectory(dir=output) as tmp:
         scratch = Path(tmp).resolve().relative_to(Path.cwd())
         graph = instrument(graph, build, scratch, "source/math/random_math.c",

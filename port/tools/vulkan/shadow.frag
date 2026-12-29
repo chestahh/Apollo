@@ -3,6 +3,10 @@
 
 layout(location=0) in vec2 texcoord;
 layout(binding=0) uniform sampler2D images[4];
+#ifdef SKY_VISIBILITY
+layout(constant_id=0) const bool eligible = false;
+layout(location=0) out float visibility;
+#endif
 
 void main()
 {
@@ -16,4 +20,7 @@ void main()
 		float rank = dot(vec3((x ^ y) * 2 + y), vec3(16, 4, 1));
 		if (rank + 0.5 < 64.0 * coverage.y) discard;
 	}
+#ifdef SKY_VISIBILITY
+	visibility = eligible ? gl_FragCoord.z : -gl_FragCoord.z;
+#endif
 }

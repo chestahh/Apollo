@@ -20,7 +20,8 @@ def loading_pattern():
 
 
 def capture(exe, maps, output, vulkan, level, pacing=False, long_pacing=False, transitions=False,
-            scene=None, players=1, fire=False, lighting=None, redraw=False):
+            scene=None, players=1, fire=False, lighting=None, redraw=False, soft=None, fixtures=False, flashlight=False,
+            sun=False, distant=False, tint=True, detail=12, cheaper=False, scope=False):
     output.mkdir()
     with TemporaryDirectory() as tmp:
         root = Path(tmp)
@@ -32,7 +33,7 @@ def capture(exe, maps, output, vulkan, level, pacing=False, long_pacing=False, t
                 shutil.copy2(exe.parent / name, root / name)
         if vulkan:
             for name in ("draw.vert.spv", "draw.frag.spv", "draw.depth.frag.spv", "shadow.vert.spv",
-                         "shadow.frag.spv", "projector.vert.spv", "projector.frag.spv"):
+                         "shadow.frag.spv", "shadow.sky.frag.spv", "projector.vert.spv", "projector.frag.spv"):
                 shutil.copy2(exe.parent / name, root / name)
         for name in ("ui.map", (scene or "bloodgulch") + ".map"):
             shutil.copy2(maps / name, root / "maps" / name)
@@ -62,6 +63,20 @@ def capture(exe, maps, output, vulkan, level, pacing=False, long_pacing=False, t
             env["HALO_PER_PIXEL_LIGHTING"] = "false" if lighting == "vertex" else "true"
             if lighting in ("hard", "vehicle", "camouflage"):
                 env["HALO_MODERN_SHADOWS"] = "hard"
+            if soft:
+                env.update(HALO_MODERN_SHADOWS="soft", HALO_SOFT_SHADOW_FILTER=soft)
+            env["HALO_ENVIRONMENT_FIXTURES"] = "true" if fixtures else "false"
+            if sun:
+                env["HALO_CAPTURE_SUN"] = "1"
+                env.update(HALO_ENVIRONMENT_SUN="true", HALO_ENVIRONMENT_DISTANT_SUN="true" if distant else "false",
+                           HALO_SUN_COLOUR_TINT="true" if tint else "false", HALO_SUN_SHADOW_DETAIL_RANGE=str(detail),
+                           HALO_NEAR_SHADOW_FILTER="cheaper" if cheaper else "default")
+                if scope:
+                    env["HALO_CAPTURE_SCOPE"] = "1"
+            if flashlight:
+                env["HALO_CAPTURE_FLASHLIGHT"] = "1"
+                if sun:
+                    env["HALO_FLASHLIGHT_EXTRA_SLOT"] = "true"
             if lighting in ("vehicle", "camouflage"):
                 env["HALO_CAPTURE_ACTOR"] = lighting
             if redraw:
@@ -116,7 +131,7 @@ def samples(directory):
     return records
 
 
-def rgb(path, size=(640, 480)):
+def rgb(path, size=(640, 480), minimum_colours=16):
     if not path.is_file():
         raise RuntimeError(f"Missing {path}. Check the run log and capture duration.")
     data = path.read_bytes()
@@ -129,7 +144,7 @@ def rgb(path, size=(640, 480)):
     if height > 0:
         rows.reverse()
     pixels = b"".join(rows)
-    if len(pixels) != stride * abs(height) or len(set(pixels[::bits // 8])) < 16:
+    if len(pixels) != stride * abs(height) or len(set(pixels[::bits // 8])) < minimum_colours:
         raise ValueError(f"Missing or blank image in {path}")
     return [pixels[i::bits // 8] for i in range(3)]
 
@@ -177,7 +192,7 @@ def visibility(directory):
     return Counter(tuple(values) for values in history.values())
 
 
-def stages(directory, players):
+def stages(directory, players, frames=1):
     from build_capture import PASSES
 
     images = {}
@@ -189,7 +204,7 @@ def stages(directory, players):
             raise RuntimeError(f"Missing or incomplete capture at {path}")
         images[path.name] = sha256(path.read_bytes()).digest()
         views[int(target), int(window)].append(stage)
-    if (any(labels != list(PASSES.values()) for labels in views.values()) or
+    if (any(labels != list(PASSES.values()) * frames for labels in views.values()) or
             {window for target, window in views if not target} != set(range(players))):
         raise RuntimeError(f"Missing pass or view in {directory}. Build with --effects.")
     return images
@@ -197,9 +212,9 @@ def stages(directory, players):
 
 def check_coverage(directory, images, fire, players, lighting):
     def changed(before, after, window):
-        def image(stage):
-            return next(value for name, value in images.items() if f"-0-{window}-{stage}-" in name)
-        return image(before) != image(after)
+        def passes(stage):
+            return [value for name, value in images.items() if f"-0-{window}-{stage}-" in name]
+        return all(a != b for a, b in zip(passes(before), passes(after), strict=True))
 
     if players > 1 or lighting == "vehicle":
         if not any(changed("lightmaps", "shadows", i) for i in range(players)):
@@ -213,15 +228,69 @@ def check_coverage(directory, images, fire, players, lighting):
                 raise RuntimeError(f"Inactive {after} pass in {directory}")
 
 
-def check_cubes(directory, redraw, mode, players):
+def check_spots(directory, log, redraw, expected, fixture, flashlight):
+    sources = re.findall(rb"spot source (\d+) (\d+) ([^\r\n]+)", log)
+    layers = Counter(map(int, re.findall(rb"spot layer (\d+)", log)))
+    slots = Counter(int(slot) for _, slot, _ in sources)
+    if any(value != expected for value, _, _ in sources):
+        raise RuntimeError(f"Unexpected spot filter in {directory}")
+    if bool(slots[2]) != flashlight or layers[4] != slots[2]:
+        raise RuntimeError(f"Unexpected flashlight coverage in {directory}")
+    if bool(slots[0] + slots[1]) != fixture:
+        raise RuntimeError(f"Unexpected fixture coverage in {directory}")
+    for i in (0, 1):
+        if not slots[i]:
+            continue
+        static = layers[i + 2]
+        if not layers[i] or not 0 < static <= slots[i] or (static == slots[i]) != redraw:
+            raise RuntimeError(f"Check fixture depth reuse in {directory}")
+    return sources
+
+
+def check_sun(directory, log, redraw, expected, players, options):
+    tiles = re.findall(rb"sun tiles (\d+) (\d+) (\d+) (\d+) (\d+)", log)
+    poses = re.findall(rb"sun pose (\d+) (\d+) (\d+)", log)
+    projections = re.findall(rb"sun projection (\d+)", log)
+    if not options:
+        if tiles or poses or projections:
+            raise RuntimeError(f"Unexpected sunlight in {directory}")
+        return
+    if len(tiles) != 140 * players or len(poses) != len(tiles) or projections != [b"1"] * len(tiles):
+        raise RuntimeError(f"Missing sun projection in {directory}")
+    required = 7 if options["distant"] else 5
+    cached = retained = False
+    history = []
+    for (mode, mask, written, sky, contact), (ready, reused, detail) in zip(tiles, poses):
+        if mode != expected or int(mask) != required or ready != b"1" or not int(detail):
+            raise RuntimeError(f"Unexpected sun filter or missing shadow tile in {directory}")
+        if bool(int(contact)) == options.get("cheaper", False):
+            raise RuntimeError(f"Unexpected sun contact map in {directory}")
+        cached |= int(written) != required
+        retained |= bool(int(reused))
+        history.append((mode, mask, sky, contact, detail))
+    if (redraw and (cached or retained)) or (not redraw and players == 1 and not (cached and retained)):
+        raise RuntimeError(f"Unexpected sun shadow reuse in {directory}")
+    if options.get("scope"):
+        focus = {int(t): float(distance) for t, distance in re.findall(rb"sun focus (\d+) ([^\r\n]+)", log)}
+        if focus.get(60) != 0 or not focus.get(100, 0) > 0 or focus.get(140) != 0:
+            raise RuntimeError(f"Missing sun focus transition in {directory}")
+        return history, focus
+    return history
+
+
+def check_cubes(directory, redraw, mode, players, soft, fixture=False, flashlight=False, sun=None):
     log = (directory / "run.log").read_bytes()
     if b"cannot compile" in log or b"cannot link" in log:
         raise RuntimeError(f"Shadow capture used a shader fallback in {directory}")
     cubes = [tuple(map(int, row)) for row in re.findall(rb"local cube (\d+) (\d+) (\d+) (\d+)", log)]
+    lights = re.findall(rb"cube light (\d+) ([^\r\n]+)", log)
+    expected = {None: b"0", "fast": b"1", "pcss": b"2"}[soft]
+    if len(lights) != len(cubes) or any(value != expected for value, _ in lights):
+        raise RuntimeError(f"Missing light or unexpected shadow filter in {directory}")
     if not all(valid for valid, _, _, _ in cubes) or not any(draws for _, draws, _, _ in cubes):
         raise RuntimeError(f"Missing local shadow casters or failed allocation in {directory}")
     faces = sum(n for _, _, n, _ in cubes)
-    if (redraw or mode == "hard") and (faces == 6 * len(cubes)) != redraw:
+    if (redraw or mode in ("hard", "fast", "pcss")) and (faces == 6 * len(cubes)) != redraw:
         raise RuntimeError(f"Unexpected local shadow face reuse in {directory}")
     if b"cutout caster" not in log:
         raise RuntimeError(f"No alpha-tested caster in {directory}")
@@ -231,36 +300,71 @@ def check_cubes(directory, redraw, mode, players):
     if players > 1 and not views:
         raise RuntimeError(f"No separate first-person depth cube in {directory}")
     print(f"{directory.name}  {faces}/{6 * len(cubes)} world faces drawn  {views} view cubes", flush=True)
+    spots = check_spots(directory, log, redraw, expected, fixture, flashlight)
+    return lights, spots, check_sun(directory, log, redraw, expected, players, sun)
 
 
 def check_effects(args, output):
     failed = False
     lit_objects = set()
-    if args.lighting:
-        scenes = [("chillout", 1, True, mode) for mode in ("vertex", "pixel", "hard", "camouflage")]
+    mode = args.soft or args.spots or args.sun or args.scope
+    soft = mode if mode != "hard" else None
+    if args.scope:
+        scenes = [("bloodgulch", 1, True, "vehicle", False, False, dict(distant=True, detail=12, scope=True))]
+    elif args.sun:
+        scenes = [
+            ("bloodgulch", 1, True, "vehicle", False, False, dict(distant=False, detail=4, cheaper=True, tint=False)),
+            ("bloodgulch", 1, True, "vehicle", False, False, dict(distant=True, detail=12)),
+            ("bloodgulch", 1, True, "vehicle", True, True, dict(distant=True, detail=16)),
+            ("bloodgulch", 2, True, "vehicle", False, False, dict(distant=True, detail=12)),
+        ]
+    elif args.spots:
+        # Fixture Shadows also enables the flashlight. The indoor view
+        # has no eligible fixture, so it exercises a single depth layer.
+        scenes = [("bloodgulch", 1, True, "vehicle", True, False), ("bloodgulch", 1, True, "vehicle", True, True),
+                  ("chillout", 1, True, "hard", False, True)]
+    elif args.lighting or args.soft:
+        modes = (args.soft, "camouflage") if args.soft else ("vertex", "pixel", "hard", "camouflage")
+        scenes = [("chillout", 1, True, mode) for mode in modes]
         scenes.extend(("bloodgulch", n, True, "vehicle") for n in (1, 2))
-        scenes.append(("c40", 1, True, "pixel"))
+        if not args.soft:
+            scenes.append(("c40", 1, True, "pixel"))
     else:
         scenes = [(name, 1, False, None) for name in ("bloodgulch", "beavercreek", "chillout", "carousel",
                                                       "sidewinder", "a30", "b30", "c40")]
         scenes.extend(("bloodgulch", n, False, None) for n in (2, 3, 4))
         scenes.append(("chillout", 1, True, None))
-    for scene, players, fire, lighting in scenes:
+    if not args.sun and not args.scope:
+        if not args.spots:
+            scenes = [(*scene, False, False) for scene in scenes]
+        scenes = [(*scene, {}) for scene in scenes]
+    for scene, players, fire, lighting, fixture, flashlight, sun in scenes:
         label = f"{scene}-{players}" + ("-fire" if fire else "")
         if lighting:
             label += "-" + lighting
+        if fixture:
+            label += "-fixture"
+        if flashlight:
+            label += "-beam"
+        if sun:
+            label += f"-sun-{sun['detail']}"
         print(label, sha256((args.maps / (scene + ".map")).read_bytes()).hexdigest(), flush=True)
         runs = []
+        lights = None
         for api, exe in (("gl", args.opengl), ("vk", args.vulkan)):
             for n in (1, 2):
                 directory = output / f"{label}-{api}-{n}"
-                hard = lighting in ("hard", "vehicle", "camouflage")
-                redraw = hard and n == 2
+                shadows = args.soft or lighting in ("hard", "vehicle", "camouflage")
+                redraw = shadows and n == 2
                 capture(exe, args.maps, directory, api == "vk", True, scene=scene, players=players, fire=fire,
-                        lighting=lighting, redraw=redraw)
-                if hard:
-                    check_cubes(directory, redraw, lighting, players)
-                images = stages(directory, players)
+                        lighting=lighting, redraw=redraw, soft=soft, fixtures=fixture or flashlight,
+                        flashlight=flashlight, sun=bool(sun), **sun)
+                if shadows:
+                    current = check_cubes(directory, redraw, lighting, players, soft, fixture, flashlight, sun)
+                    if lights is not None and current != lights:
+                        raise RuntimeError(f"Shadow lights differ in {directory}")
+                    lights = current
+                images = stages(directory, players, 4 if sun else 1)
                 check_coverage(directory, images, fire and scene == "chillout", players, lighting)
                 runs.append((images, visibility(directory), samples(directory)))
         images, queries, pictures = runs[0]
@@ -290,6 +394,10 @@ def main():
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--effects", action="store_true", help="Compare render passes, split screens and visibility")
     mode.add_argument("--lighting", action="store_true", help="Compare dynamic lighting and cached or redrawn Hard shadows")
+    mode.add_argument("--soft", choices=("fast", "pcss"), help="Compare Soft shadows and verify the effective filter")
+    mode.add_argument("--spots", choices=("hard", "fast", "pcss"), help="Compare fixtures and the flashlight")
+    mode.add_argument("--sun", choices=("hard", "fast", "pcss"), help="Compare near and distant sun shadows")
+    mode.add_argument("--scope", choices=("hard", "fast", "pcss"), help="Pan into and out of a scoped view")
     mode.add_argument("--pacing", action="store_true", help="Time 300 uncapped Blood Gulch frame intervals")
     mode.add_argument("--long-pacing", action="store_true", help="Time 6,000 intervals on faster devices")
     mode.add_argument("--transitions", action="store_true", help="Restart, unload and recover from a refused map")
@@ -302,7 +410,7 @@ def main():
     output.mkdir()
     for name in ("ui.map", "bloodgulch.map"):
         print(name, sha256((args.maps / name).read_bytes()).hexdigest())
-    if args.effects or args.lighting:
+    if args.effects or args.lighting or args.soft or args.spots or args.sun or args.scope:
         return check_effects(args, output)
     if args.pacing or args.long_pacing:
         return check_pacing(args, output)

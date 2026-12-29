@@ -1147,14 +1147,25 @@ void modern_shadow_preload(int sunlight, int distant_sun, int fixtures, long sun
 {
 	GLint read_fbo, draw_fbo;
 #ifdef HALO_VULKAN
-	int slot;
+	int slot, sun_ready;
 
 	if (!xgpu_texture_ready()) return;
 	resize_maps(128 * (int)halo_shadow_resolution_scale());
 	if (shadow_size <= 1024)
 		for (slot = 0; slot < MODERN_SHADOW_LIGHTS; slot++)
 			if (!prepare_depth_cube(&maps[slot].depth_cube[0])) break;
-	if (environment_resources() && shadow_size <= 1024) environment_model_resources();
+	sun.requested_detail_range = sun_detail_range;
+	if (!environment_resources()) return;
+	if (shadow_size <= 1024) environment_model_resources();
+	sun_ready = sunlight && sun_depth_resources(4);
+	if (sun_ready && distant_sun) sun_prepare_far();
+	if (fixtures) spot_depth_resources(shadow_size, SPOT_LAYERS);
+	if (sun_ready)
+	{
+		sun_prepare_detail_range(sun_detail_range);
+		sun_prepare_static_detail();
+		sun_prepare_contact(cheaper_filter);
+	}
 	return;
 #endif
 	if (!xgpu_gl_ready()) return;

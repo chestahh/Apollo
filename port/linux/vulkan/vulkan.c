@@ -35,6 +35,7 @@ Desktop Vulkan 1.3. Keep native driver structures out of the game's
 #define STREAM_SIZE (8 * 1024 * 1024)
 #define COLOUR VK_FORMAT_R8G8B8A8_UNORM
 #define DEPTH VK_FORMAT_D32_SFLOAT_S8_UINT
+#define SPOT_DEPTH VK_FORMAT_X8_D24_UNORM_PACK32
 #define BOTH (VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT)
 
 /* ---------- structures */
@@ -46,6 +47,14 @@ struct mip_chain
 	struct mip_chain *next;
 };
 
+struct texture_block
+{
+	VkDeviceMemory memory;
+	VkDeviceSize stride;
+	uint32_t types, used;
+	struct texture_block *next;
+};
+
 struct image
 {
 	VkImage image;
@@ -54,6 +63,8 @@ struct image
 	unsigned face_writes;
 	VkDeviceMemory memory;
 	VkDeviceSize allocation;
+	struct texture_block *block;
+	unsigned slot;
 	VkImageLayout layout;
 	VkImageSubresourceRange range;
 	VkComponentMapping channels;
@@ -91,7 +102,8 @@ struct binding_key
 	VkImageView views[4];
 	VkImageView volumes[2];
 	VkImageView shadows[2];
-	VkImageView environment[2];
+	VkImageView environment[6];
+	VkImageView spots;
 	VkSampler samplers[4];
 };
 
@@ -146,6 +158,7 @@ struct visibility_test
 	uint64_t number;
 	unsigned slot, end;
 	float area;
+	unsigned samples;
 };
 
 struct visibility_batch
@@ -154,11 +167,12 @@ struct visibility_batch
 	struct frame *frame;
 	struct visibility_test tests[VISIBILITY_QUERIES];
 	unsigned count, queries;
+	int ready;
 };
 
 enum pipeline_kind
 {
-	shadow_opaque, shadow_cutout, shadow_enclosure, shadow_pipeline_count,
+	shadow_opaque, shadow_cutout, shadow_enclosure, spot_opaque, spot_cutout, sky_hidden, sky_visible, shadow_pipeline_count,
 	projector_pipeline, game_pipeline
 };
 
@@ -175,7 +189,7 @@ struct command
 	enum operation operation;
 	union
 	{
-		struct { VkImageView colour, depth; VkExtent2D size; int clear; } pass;
+		struct { VkImageView colour, depth; VkRect2D area; int clear, stencil; } pass;
 		VkImageMemoryBarrier barrier;
 		struct { VkClearAttachment values[2]; unsigned count; VkClearRect rect; } clear;
 		struct recorded_draw draw;
@@ -195,6 +209,8 @@ struct frame
 	int recording;
 	SDL_Semaphore *record_done;
 	struct raster_state previous;
+	VkBuffer vertices, indices;
+	VkDeviceSize vertex_offset;
 	VkCommandPool pool;
 	VkCommandBuffer commands;
 	VkFence done;
@@ -244,7 +260,7 @@ static VkDevice device;
 static VkPhysicalDeviceMemoryProperties memory_types;
 static VkQueue queue;
 static uint32_t family, alignment;
-static unsigned max_2d, max_3d;
+static unsigned max_2d, max_3d, max_shadow;
 static float max_lod_bias;
 static unsigned char vertex_formats[VK_FORMAT_R32G32B32A32_SFLOAT + 1];
 static VkSurfaceKHR surface;
@@ -266,10 +282,11 @@ static int stop_present;
 static VkDescriptorSetLayout bindings;
 static VkPipelineLayout layout;
 static VkShaderModule vertex, fragment, fragment_depth;
-static VkShaderModule shadow_vertex, shadow_fragment;
+static VkShaderModule shadow_vertex, shadow_fragment, sky_fragment;
 static VkPipeline shadow_pipelines[shadow_pipeline_count];
 static VkShaderModule projector_vertex, projector_fragment;
-static VkPipeline projector;
+static VkPipeline projector, sun_projector[2];
+static VkBool32 depth_clamp;
 static struct pipeline *pipelines[256];
 static struct pipeline *decal_jobs[2];
 static struct sampler *samplers[64];
@@ -282,6 +299,7 @@ static int statistics;
 static unsigned draws, allocated_sets, pipeline_binds, copies, presents;
 static VkCommandBuffer commands;
 static struct image *images[MAX_IMAGES], *colour, *depth;
+static struct texture_block *texture_blocks;
 static struct image *unused_images[128];
 static unsigned unused_first, unused_count;
 static VkDeviceSize unused_bytes;
@@ -375,7 +393,7 @@ static unsigned shadow_query;
 	X(vkFreeMemory) \
 	X(vkGetBufferMemoryRequirements) \
 	X(vkGetDeviceQueue) \
-	X(vkGetImageMemoryRequirements) \
+	X(vkGetImageMemoryRequirements2) \
 	X(vkGetPhysicalDeviceFeatures2) \
 	X(vkGetPhysicalDeviceFormatProperties) \
 	X(vkGetPhysicalDeviceImageFormatProperties) \
@@ -414,9 +432,11 @@ static void failure(const char *call, int result)
 
 static void release_images(unsigned count);
 
-static VkResult allocate(VkMemoryRequirements *needs, VkMemoryPropertyFlags flags, VkDeviceMemory *memory)
+static VkResult allocate(const VkMemoryRequirements *needs, VkMemoryPropertyFlags flags,
+	VkImage dedicated, VkDeviceMemory *memory)
 {
 	VkMemoryAllocateInfo info = { VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO };
+	VkMemoryDedicatedAllocateInfo owner = { VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO };
 	VkResult result;
 	unsigned i;
 
@@ -426,6 +446,8 @@ static VkResult allocate(VkMemoryRequirements *needs, VkMemoryPropertyFlags flag
 	if (i == memory_types.memoryTypeCount) return VK_ERROR_FEATURE_NOT_PRESENT;
 	info.allocationSize = needs->size;
 	info.memoryTypeIndex = i;
+	owner.image = dedicated;
+	if (dedicated) info.pNext = &owner;
 	result = vkAllocateMemory(device, &info, NULL, memory);
 	if (unused_count && (result == VK_ERROR_OUT_OF_DEVICE_MEMORY || result == VK_ERROR_OUT_OF_HOST_MEMORY ||
 		result == VK_ERROR_TOO_MANY_OBJECTS))
@@ -434,6 +456,45 @@ static VkResult allocate(VkMemoryRequirements *needs, VkMemoryPropertyFlags flag
 		result = vkAllocateMemory(device, &info, NULL, memory);
 	}
 	return result;
+}
+
+/* Small textures can arrive together during a burst. Keep equal,
+   aligned slots in one allocation until the last image retires. */
+static VkResult allocate_texture(struct image *image, VkMemoryRequirements needs)
+{
+	struct texture_block *block;
+	VkDeviceSize stride = SDL_max(needs.alignment, 4096);
+	unsigned slot;
+
+	/* Bound the number of partly filled blocks for odd texture sizes. */
+	while (stride < needs.size) stride *= 2;
+	for (block = texture_blocks; block; block = block->next)
+		if (block->used != UINT32_MAX && block->stride == stride && block->types == needs.memoryTypeBits)
+			break;
+	if (!block)
+	{
+		block = SDL_malloc(sizeof(*block));
+		if (!block) return VK_ERROR_OUT_OF_HOST_MEMORY;
+		needs.size = stride * 32;
+		if (allocate(&needs, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, VK_NULL_HANDLE, &block->memory) != VK_SUCCESS)
+		{
+			SDL_free(block);
+			needs.size = image->allocation;
+			return allocate(&needs, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, VK_NULL_HANDLE, &image->memory);
+		}
+		block->types = needs.memoryTypeBits;
+		block->stride = stride;
+		block->used = 0;
+		block->next = texture_blocks;
+		texture_blocks = block;
+	}
+	for (slot = 0; block->used & (1u << slot); slot++) {}
+	block->used |= 1u << slot;
+	image->block = block;
+	image->slot = slot;
+	image->memory = block->memory;
+	image->allocation = stride;
+	return VK_SUCCESS;
 }
 
 static void destroy_image(struct image *image)
@@ -452,7 +513,22 @@ static void destroy_image(struct image *image)
 	decoded_bytes -= image->decoded_bytes;
 	vkDestroyImageView(device, image->view, NULL);
 	vkDestroyImage(device, image->image, NULL);
-	vkFreeMemory(device, image->memory, NULL);
+	if (image->block)
+	{
+		struct texture_block *block = image->block;
+
+		block->used &= ~(1u << image->slot);
+		if (!block->used)
+		{
+			struct texture_block **link = &texture_blocks;
+
+			while (*link != block) link = &(*link)->next;
+			*link = block->next;
+			vkFreeMemory(device, block->memory, NULL);
+			SDL_free(block);
+		}
+	}
+	else vkFreeMemory(device, image->memory, NULL);
 	SDL_free(image);
 }
 
@@ -583,8 +659,8 @@ static unsigned char *reserve_stream(struct stream **list, unsigned bytes, VkBuf
 		/* The GPU reads cached geometry and caster meshes many times.
 		   Prefer mapped device memory for these blocks. Rewriting draw
 		   constants there every frame costs more CPU time. */
-		if (!local_block || allocate(&needs, mapped | VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, &stream->memory) != VK_SUCCESS)
-			CHECK(allocate(&needs, mapped, &stream->memory));
+		if (!local_block || allocate(&needs, mapped | VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, VK_NULL_HANDLE, &stream->memory) != VK_SUCCESS)
+			CHECK(allocate(&needs, mapped, VK_NULL_HANDLE, &stream->memory));
 		CHECK(vkBindBufferMemory(device, stream->buffer, stream->memory, 0));
 		CHECK(vkMapMemory(device, stream->memory, 0, VK_WHOLE_SIZE, 0, (void **)&stream->mapped));
 	}
@@ -609,7 +685,8 @@ static void record_pass(VkCommandBuffer buffer, const struct command *command)
 	c.storeOp = z.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
 	c.imageView = command->data.pass.colour;
 	c.imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
-	render.renderArea.extent = command->data.pass.size;
+	render.renderArea = command->data.pass.area;
+	if (command->data.pass.clear) c.loadOp = z.loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
 	render.layerCount = 1;
 	if (c.imageView)
 	{
@@ -621,8 +698,7 @@ static void record_pass(VkCommandBuffer buffer, const struct command *command)
 		z.imageView = command->data.pass.depth;
 		z.imageLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
 		render.pDepthAttachment = &z;
-		if (c.imageView) render.pStencilAttachment = &z;
-		else if (command->data.pass.clear) z.loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
+		if (command->data.pass.stencil) render.pStencilAttachment = &z;
 	}
 	vkCmdBeginRendering(buffer, &render);
 }
@@ -821,8 +897,9 @@ static void begin_rendering(void)
 	command = enqueue(start_pass);
 	command->data.pass.colour = colour->view;
 	command->data.pass.depth = depth ? depth->view : VK_NULL_HANDLE;
-	command->data.pass.size.width = colour->size.width;
-	command->data.pass.size.height = colour->size.height;
+	command->data.pass.area = (VkRect2D){{0, 0}, {colour->size.width, colour->size.height}};
+	command->data.pass.stencil = depth != NULL;
+	command->data.pass.clear = 0;
 	rendering = 1;
 }
 
@@ -831,7 +908,9 @@ static VkResult try_create_image(unsigned id, VkFormat format, unsigned kind, un
 {
 	VkImageCreateInfo info = { VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO };
 	VkImageViewCreateInfo view = { VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO };
-	VkMemoryRequirements needs;
+	VkImageMemoryRequirementsInfo2 request = { VK_STRUCTURE_TYPE_IMAGE_MEMORY_REQUIREMENTS_INFO_2 };
+	VkMemoryDedicatedRequirements dedicated = { VK_STRUCTURE_TYPE_MEMORY_DEDICATED_REQUIREMENTS };
+	VkMemoryRequirements2 needs = { VK_STRUCTURE_TYPE_MEMORY_REQUIREMENTS_2 };
 	struct image *image = images[id];
 	VkResult result;
 
@@ -841,17 +920,17 @@ static VkResult try_create_image(unsigned id, VkFormat format, unsigned kind, un
 	info.format = view.format = format;
 	info.extent.width = width;
 	info.extent.height = height;
-	info.extent.depth = slices;
+	info.extent.depth = kind == 3 ? 1 : slices;
 	image->size = info.extent;
 	info.mipLevels = image->range.levelCount = levels;
-	info.arrayLayers = image->range.layerCount = kind == 2 ? 6 : 1;
+	info.arrayLayers = image->range.layerCount = kind == 2 ? 6 : kind == 3 ? slices : 1;
 	image->range.aspectMask = format == DEPTH ? BOTH :
-		format == VK_FORMAT_D32_SFLOAT ? VK_IMAGE_ASPECT_DEPTH_BIT : VK_IMAGE_ASPECT_COLOR_BIT;
+		format == VK_FORMAT_D32_SFLOAT || format == SPOT_DEPTH ? VK_IMAGE_ASPECT_DEPTH_BIT : VK_IMAGE_ASPECT_COLOR_BIT;
 	info.samples = VK_SAMPLE_COUNT_1_BIT;
 	info.usage = VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
 	if (target) info.usage |= image->range.aspectMask & VK_IMAGE_ASPECT_DEPTH_BIT ?
 		VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT : VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
-	if (format == VK_FORMAT_D32_SFLOAT)
+	if (format == VK_FORMAT_D32_SFLOAT || format == SPOT_DEPTH || format == VK_FORMAT_R32_SFLOAT)
 	{
 		VkImageFormatProperties limits;
 
@@ -867,20 +946,28 @@ static VkResult try_create_image(unsigned id, VkFormat format, unsigned kind, un
 		image->image = VK_NULL_HANDLE;
 		return result;
 	}
-	vkGetImageMemoryRequirements(device, image->image, &needs);
-	image->allocation = needs.size;
-	result = allocate(&needs, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, &image->memory);
+	request.image = image->image;
+	needs.pNext = &dedicated;
+	vkGetImageMemoryRequirements2(device, &request, &needs);
+	image->allocation = needs.memoryRequirements.size;
+	if (!kind && !target && !dedicated.requiresDedicatedAllocation && !dedicated.prefersDedicatedAllocation &&
+		image->allocation <= 128 * 1024 && needs.memoryRequirements.alignment <= 128 * 1024)
+		result = allocate_texture(image, needs.memoryRequirements);
+	else
+		result = allocate(&needs.memoryRequirements, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT,
+			dedicated.requiresDedicatedAllocation ? image->image : VK_NULL_HANDLE, &image->memory);
 	if (result != VK_SUCCESS)
 	{
 		image->memory = VK_NULL_HANDLE;
 		return result;
 	}
-	result = vkBindImageMemory(device, image->image, image->memory, 0);
+	result = vkBindImageMemory(device, image->image, image->memory, image->slot * image->allocation);
 	if (result != VK_SUCCESS) return result;
 	view.image = image->image;
 	view.components = image->channels;
 	if (format == VK_FORMAT_R8_UNORM) view.components.a = VK_COMPONENT_SWIZZLE_R;
-	view.viewType = kind == 2 ? VK_IMAGE_VIEW_TYPE_CUBE : kind == 1 ? VK_IMAGE_VIEW_TYPE_3D : VK_IMAGE_VIEW_TYPE_2D;
+	view.viewType = kind == 3 ? VK_IMAGE_VIEW_TYPE_2D_ARRAY : kind == 2 ? VK_IMAGE_VIEW_TYPE_CUBE :
+		kind == 1 ? VK_IMAGE_VIEW_TYPE_3D : VK_IMAGE_VIEW_TYPE_2D;
 	view.subresourceRange = image->range;
 	if (!target && format == DEPTH) view.subresourceRange.aspectMask = VK_IMAGE_ASPECT_DEPTH_BIT;
 	result = vkCreateImageView(device, &view, NULL, &image->view);
@@ -1419,17 +1506,28 @@ static VkResult create_pipeline(struct pipeline *entry, unsigned size, unsigned 
 	{
 		stages[0].module = projector_vertex;
 		stages[1].module = projector_fragment;
-		stages[0].pSpecializationInfo = NULL;
+		/* Only the exit faces of the sun volume need depth clamping.
+		   Without it the far plane could cut away the whole receiver. */
+		raster.depthClampEnable = key->depth;
+		vertex_info.pData = &raster.depthClampEnable;
 		input.vertexBindingDescriptionCount = input.vertexAttributeDescriptionCount = 0;
 	}
 	else if (kind != game_pipeline)
 	{
 		stages[0].module = shadow_vertex;
 		stages[1].module = shadow_fragment;
-		stages[1].pSpecializationInfo = NULL;
-		info.stageCount = kind == shadow_cutout ? 2 : 1;
-		blend.attachmentCount = render.colorAttachmentCount = 0;
-		render.depthAttachmentFormat = VK_FORMAT_D32_SFLOAT;
+		if (kind == sky_visible || kind == sky_hidden)
+		{
+			stages[1].module = sky_fragment;
+			format = VK_FORMAT_R32_SFLOAT;
+		}
+		else
+		{
+			stages[1].pSpecializationInfo = NULL;
+			info.stageCount = kind == shadow_cutout || kind == spot_cutout ? 2 : 1;
+			blend.attachmentCount = render.colorAttachmentCount = 0;
+		}
+		render.depthAttachmentFormat = kind == spot_opaque || kind == spot_cutout ? SPOT_DEPTH : VK_FORMAT_D32_SFLOAT;
 		render.stencilAttachmentFormat = VK_FORMAT_UNDEFINED;
 	}
 	info.pStages = stages;
@@ -1578,9 +1676,19 @@ static VkPipeline get_pipeline(const struct vulkan_pipeline *key, const struct v
 		if (key->topology == VK_PRIMITIVE_TOPOLOGY_TRIANGLE_FAN) vertex_flags |= 1u << 16;
 		else if (uniform->formats[3]) vertex_flags |= 1u << 17;
 	}
-	else if (driver_id == VK_DRIVER_ID_NVIDIA_PROPRIETARY) features |= 1u << 22;
+	else if (driver_id == VK_DRIVER_ID_NVIDIA_PROPRIETARY)
+	{
+		features |= 1u << 22;
+		vertex_flags |= 1u << 21;
+	}
 	features |= uniform->lighting[0] << 23;
 	features |= uniform->lighting[2] << 25;
+	features |= draw->shadow_filter << 27;
+	if (draw->spots)
+	{
+		features |= 1u << 29;
+		if (!uniform->lighting[2]) vertex_flags |= 1u << 20;
+	}
 	if (uniform->lighting[0]) vertex_flags |= 1u << 18;
 	else if (uniform->lighting[1]) vertex_flags |= 1u << 19;
 	entry = find_pipeline(key, state, vertex_flags, features);
@@ -1645,8 +1753,10 @@ static VkDescriptorSet draw_set(const struct vulkan_draw *draw, VkBuffer buffer,
 	VkDescriptorImageInfo textures[3][4] = {0};
 	VkDescriptorImageInfo volumes[2] = {0};
 	VkDescriptorImageInfo shadows[2] = {0};
-	VkDescriptorImageInfo environment[2] = {0};
-	VkWriteDescriptorSet write[7] = {0};
+	VkDescriptorImageInfo environment[6] = {0};
+	VkDescriptorImageInfo nearest = {0};
+	VkDescriptorImageInfo spots = {0};
+	VkWriteDescriptorSet write[9] = {0};
 	VkDescriptorSet set;
 	VkDescriptorBufferInfo uniform = {0};
 	struct binding_key key = {0};
@@ -1713,6 +1823,23 @@ static VkDescriptorSet draw_set(const struct vulkan_draw *draw, VkBuffer buffer,
 			hash = hash * 31 + draw->environment[i];
 		}
 	}
+	if (draw->sun)
+		for (i = 0; i < 4; i++)
+		{
+			unsigned id = draw->sun->maps[i];
+			struct image *image = images[id];
+			if (!image) continue;
+			transition(image, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+			key.environment[i + 2] = image->view;
+			hash = hash * 31 + id;
+		}
+	if (draw->spots)
+	{
+		struct image *image = images[draw->spots];
+		transition(image, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+		key.spots = image->view;
+		hash = hash * 31 + draw->spots;
+	}
 	for (i = 0; i < 8; i++)
 	{
 		entry = &frame->bindings[(hash + i) % SET_CACHE_SIZE];
@@ -1741,7 +1868,9 @@ static VkDescriptorSet draw_set(const struct vulkan_draw *draw, VkBuffer buffer,
 		volumes[i].sampler = get_sampler(&linear);
 		shadows[i].imageView = key.shadows[i] ? key.shadows[i] : images[white[2]]->view;
 		shadows[i].imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
-		shadows[i].sampler = get_sampler(&(const struct vulkan_sampler){0});
+	}
+	for (i = 0; i < SDL_arraysize(environment); i++)
+	{
 		environment[i].imageView = key.environment[i] ? key.environment[i] : images[white[0]]->view;
 		environment[i].imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
 	}
@@ -1752,8 +1881,9 @@ static VkDescriptorSet draw_set(const struct vulkan_draw *draw, VkBuffer buffer,
 	sets = *link;
 	if (!sets)
 	{
-		VkDescriptorPoolSize counts[] = { { VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, SET_COUNT * 16 },
-			{ VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, SET_COUNT * 2 },
+		VkDescriptorPoolSize counts[] = { { VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, SET_COUNT * 14 },
+			{ VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, SET_COUNT * 9 },
+			{ VK_DESCRIPTOR_TYPE_SAMPLER, SET_COUNT },
 			{ VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC, SET_COUNT } };
 		VkDescriptorPoolCreateInfo info = { VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO };
 
@@ -1794,11 +1924,23 @@ static VkDescriptorSet draw_set(const struct vulkan_draw *draw, VkBuffer buffer,
 	write[4].pImageInfo = volumes;
 	write[5] = write[4];
 	write[5].dstBinding = 5;
+	write[5].descriptorType = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE;
 	write[5].pImageInfo = shadows;
-	write[6] = write[4];
+	write[6] = write[5];
 	write[6].dstBinding = 6;
-	write[6].descriptorType = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE;
+	write[6].descriptorCount = SDL_arraysize(environment);
 	write[6].pImageInfo = environment;
+	spots.imageView = key.spots ? key.spots : images[white[0]]->faces[0];
+	spots.imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+	write[7] = write[6];
+	write[7].dstBinding = 7;
+	write[7].descriptorCount = 1;
+	write[7].pImageInfo = &spots;
+	nearest.sampler = get_sampler(&(const struct vulkan_sampler){0});
+	write[8] = write[7];
+	write[8].dstBinding = 8;
+	write[8].descriptorType = VK_DESCRIPTOR_TYPE_SAMPLER;
+	write[8].pImageInfo = &nearest;
 	vkUpdateDescriptorSets(device, SDL_arraysize(write), write, 0, NULL);
 	return set;
 }
@@ -1954,12 +2096,24 @@ static void record_draw(struct frame *slot, const struct recorded_draw *draw)
 		slot->previous.reference = state->reference;
 		vkCmdSetStencilReference(buffer, VK_STENCIL_FACE_FRONT_AND_BACK, state->reference);
 	}
-	vkCmdBindVertexBuffers(buffer, 0, draw->bindings, draw->buffers, draw->offsets);
+	/* Meshes in one shadow stream can share both bindings. Other
+	   draws can replace binding zero, even when they use several. */
+	if (first) slot->indices = VK_NULL_HANDLE;
+	if (first || draw->bindings != 1 || slot->vertices != draw->buffers[0] || slot->vertex_offset != draw->offsets[0])
+	{
+		vkCmdBindVertexBuffers(buffer, 0, draw->bindings, draw->buffers, draw->offsets);
+		slot->vertices = draw->buffers[0];
+		slot->vertex_offset = draw->offsets[0];
+	}
 	if (draw->queries) vkCmdBeginQuery(buffer, draw->queries, draw->query, VK_QUERY_CONTROL_PRECISE_BIT);
 	if (draw->elements)
 	{
-		vkCmdBindIndexBuffer(buffer, draw->indices, draw->index_offset, VK_INDEX_TYPE_UINT16);
-		vkCmdDrawIndexed(buffer, draw->elements, 1, 0, draw->base, 0);
+		if (slot->indices != draw->indices)
+		{
+			vkCmdBindIndexBuffer(buffer, draw->indices, 0, VK_INDEX_TYPE_UINT16);
+			slot->indices = draw->indices;
+		}
+		vkCmdDrawIndexed(buffer, draw->elements, 1, (unsigned)(draw->index_offset / sizeof(uint16_t)), draw->base, 0);
 	}
 	else vkCmdDraw(buffer, draw->vertices, 1, 0, 0);
 	if (draw->queries) vkCmdEndQuery(buffer, draw->queries, draw->query);
@@ -1999,7 +2153,9 @@ void vulkan_submit(const struct vulkan_draw *draw, const struct vulkan_state *st
 {
 	VkBuffer buffer;
 	VkDeviceSize offset;
-	unsigned char *mapped = reserve(sizeof(*state), &buffer, &offset);
+	unsigned bytes = draw->sun ? sizeof(*state) : draw->spots ? offsetof(struct vulkan_state, sun) :
+		offsetof(struct vulkan_state, spots);
+	unsigned char *mapped = reserve(bytes, &buffer, &offset);
 	unsigned tail = offsetof(struct vulkan_state, scale);
 	VkDescriptorSet set;
 	struct vulkan_pipeline key = draw->pipeline;
@@ -2011,10 +2167,10 @@ void vulkan_submit(const struct vulkan_draw *draw, const struct vulkan_state *st
 	interpreter reads only the active words. Keep the std140 offsets. */
 	memcpy(mapped, state, offsetof(struct draw_state, program) +
 		(state->shader.length > VULKAN_SHORT_PROGRAM ? state->shader.length * sizeof(state->shader.program[0]) : 0));
-	memcpy(mapped + tail, (const unsigned char *)state + tail, sizeof(*state) - tail);
+	memcpy(mapped + tail, (const unsigned char *)state + tail, bytes - tail);
 	if (draw->pipeline.topology == VK_PRIMITIVE_TOPOLOGY_TRIANGLE_FAN && vulkan_bottom_edge_rule())
 		((struct vulkan_state *)mapped)->formats[3] = draw->viewport[3];
-	set = draw_set(draw, buffer, sizeof(*state));
+	set = draw_set(draw, buffer, bytes);
 	key.attached = depth != NULL;
 	if (key.colour) colour->written = ++target_write;
 	begin_rendering();
@@ -2166,6 +2322,9 @@ static int SDLCALL present_loop(void *unused)
 	unsigned next = 0;
 
 	(void)unused;
+#if defined(THREAD_POWER_THROTTLING_EXECUTION_SPEED) && defined(PROCESS_POWER_THROTTLING_EXECUTION_SPEED)
+	draw_thread_speed(1);
+#endif
 	for (;;)
 	{
 		struct frame *slot;
@@ -2244,8 +2403,58 @@ void vulkan_visibility_after_swap(unsigned *samples, uint64_t *counted)
 	if (presenting <= 1 || !pending_batches) vulkan_visibility_read();
 }
 
-/* Publish older batches in draw order. Leave the tests from the most
-   recent swap for the next one, even if their fence has signalled. */
+/* The shadow cache can reuse a completed face immediately. Save the
+   other results for the swap that publishes them to the game. */
+static int read_queries(struct visibility_batch *batch)
+{
+	unsigned results[VISIBILITY_QUERIES], i, query = 0;
+
+	if (batch->ready) return 1;
+	if (batch->frame)
+	{
+		VkResult status = vkGetFenceStatus(device, batch->frame->done);
+		if (status == VK_NOT_READY) return 0;
+		CHECK(status);
+	}
+	if (batch->queries)
+		CHECK(vkGetQueryPoolResults(device, batch->pool, 0, batch->queries,
+			sizeof(results), results, sizeof(results[0]), 0));
+	for (i = 0; i < batch->count; i++)
+	{
+		struct visibility_test *test = &batch->tests[i];
+		unsigned total = 0;
+
+		if (test->slot == UINT32_MAX)
+		{
+			unsigned slot = test->number % SDL_arraysize(shadow_results);
+
+			while (query < test->end) total |= results[query++];
+			if (shadow_results[slot].number == test->number)
+				shadow_results[slot].visible = total != 0;
+		}
+		else
+		{
+			while (query < test->end) total += results[query++];
+			test->samples = test->area > 1 ? (unsigned)(total / test->area + 0.5f) : total;
+		}
+	}
+	batch->ready = 1;
+	return 1;
+}
+
+int vulkan_shadow_result(unsigned query)
+{
+	unsigned slot = query % SDL_arraysize(shadow_results), i;
+
+	vulkan_visibility_read();
+	if (!query || shadow_results[slot].number != query) return 1;
+	for (i = 0; i < pending_batches && shadow_results[slot].visible == 2; i++)
+		if (!read_queries(&visibility[(oldest_batch + i) % SDL_arraysize(visibility)])) break;
+	return shadow_results[slot].visible;
+}
+
+/* Publish older batches in draw order. Leave the game's tests from
+   the most recent swap for the next one, even if the fence signalled. */
 void vulkan_visibility_read(void)
 {
 	unsigned next = (oldest_batch + pending_batches) % SDL_arraysize(visibility);
@@ -2256,35 +2465,18 @@ void vulkan_visibility_read(void)
 	while (pending_batches)
 	{
 		struct visibility_batch *batch = &visibility[oldest_batch];
-		unsigned results[VISIBILITY_QUERIES], i, query = 0;
+		unsigned i;
 
-		if (batch->frame)
-		{
-			VkResult status = vkGetFenceStatus(device, batch->frame->done);
-			if (status == VK_NOT_READY) break;
-			CHECK(status);
-		}
-		if (batch->queries)
-			CHECK(vkGetQueryPoolResults(device, batch->pool, 0, batch->queries,
-				sizeof(results), results, sizeof(results[0]), 0));
+		if (!read_queries(batch)) break;
 		for (i = 0; i < batch->count; i++)
 		{
 			struct visibility_test *test = &batch->tests[i];
-			unsigned total = 0;
 
-			if (test->slot == UINT32_MAX)
-			{
-				unsigned slot = test->number % SDL_arraysize(shadow_results);
-
-				while (query < test->end) total |= results[query++];
-				if (shadow_results[slot].number == test->number)
-					shadow_results[slot].visible = total != 0;
-				continue;
-			}
-			while (query < test->end) total += results[query++];
-			pending_samples[test->slot] = test->area > 1 ? (unsigned)(total / test->area + 0.5f) : total;
+			if (test->slot == UINT32_MAX) continue;
+			pending_samples[test->slot] = test->samples;
 			pending_counts[test->slot] = test->number;
 		}
+		batch->ready = 0;
 		batch->count = batch->queries = 0;
 		oldest_batch = (oldest_batch + 1) % SDL_arraysize(visibility);
 		pending_batches--;
@@ -2505,8 +2697,8 @@ void vulkan_present(void)
 /* ---------- device lifetime */
 
 #if defined(THREAD_POWER_THROTTLING_EXECUTION_SPEED) && defined(PROCESS_POWER_THROTTLING_EXECUTION_SPEED)
-/* Windows can move the threads preparing draws to slower cores while
-   the driver presents. Request high QoS for those threads only when
+/* Windows can move the threads preparing and submitting draws to slower
+   cores between frames. Request high QoS for those threads only when
    the process uses automatic scheduling. Windows cannot report thread
    power throttling to the 32-bit game. */
 static DWORD draw_thread;
@@ -2575,12 +2767,15 @@ static void shutdown_device(void)
 		vkDestroyPipeline(device, shadow_pipelines[i], NULL);
 	vkDestroyShaderModule(device, shadow_vertex, NULL);
 	vkDestroyPipeline(device, projector, NULL);
+	vkDestroyPipeline(device, sun_projector[0], NULL);
+	vkDestroyPipeline(device, sun_projector[1], NULL);
 	vkDestroyShaderModule(device, projector_vertex, NULL);
 	vkDestroyShaderModule(device, projector_fragment, NULL);
-	projector = VK_NULL_HANDLE;
+	projector = sun_projector[0] = sun_projector[1] = VK_NULL_HANDLE;
 	projector_vertex = projector_fragment = VK_NULL_HANDLE;
 	vkDestroyShaderModule(device, shadow_fragment, NULL);
-	shadow_vertex = shadow_fragment = VK_NULL_HANDLE;
+	vkDestroyShaderModule(device, sky_fragment, NULL);
+	shadow_vertex = shadow_fragment = sky_fragment = VK_NULL_HANDLE;
 	SDL_memset(shadow_pipelines, 0, sizeof(shadow_pipelines));
 	caster_target = NULL;
 	release_chain();
@@ -2669,10 +2864,10 @@ static int choose_gpu(VkPhysicalDevice candidate)
 	properties.pNext = &driver;
 	vkGetPhysicalDeviceProperties2(candidate, &properties);
 	if (properties.properties.apiVersion < VK_API_VERSION_1_3) return 0;
-	/* The two projected model maps use texelFetch without a sampler. */
-	if (limits->maxPerStageDescriptorSampledImages < 18 || limits->maxDescriptorSetSampledImages < 18)
+	/* Projected model maps and the spot array use texelFetch without a sampler. */
+	if (limits->maxPerStageDescriptorSampledImages < 23 || limits->maxDescriptorSetSampledImages < 23)
 	{
-		SDL_Log("Vulkan: %s needs 18 sampled images for model shadows", properties.properties.deviceName);
+		SDL_Log("Vulkan: %s needs 23 sampled images for model shadows", properties.properties.deviceName);
 		return 0;
 	}
 	features.pNext = &dynamic;
@@ -2699,12 +2894,15 @@ static int choose_gpu(VkPhysicalDevice candidate)
 	if (i == count) return 0;
 	family = i;
 	max_2d = limits->maxImageDimension2D;
+	max_shadow = SDL_min(limits->maxFramebufferWidth, limits->maxFramebufferHeight);
+	max_shadow = SDL_min(max_shadow, SDL_min(limits->maxViewportDimensions[0], limits->maxViewportDimensions[1]));
 	max_3d = limits->maxImageDimension3D;
 	max_lod_bias = limits->maxSamplerLodBias;
 	gpu = candidate;
 	driver_id = driver.driverID;
 	provoking_vertex_last = driver_id == VK_DRIVER_ID_MESA_LLVMPIPE && provoking.provokingVertexLast;
 	max_anisotropy = features.features.samplerAnisotropy ? (unsigned)limits->maxSamplerAnisotropy : 1;
+	depth_clamp = features.features.depthClamp;
 	alignment = SDL_max(16, limits->minUniformBufferOffsetAlignment);
 	SDL_Log("Vulkan: %s", properties.properties.deviceName);
 	return 1;
@@ -2724,7 +2922,7 @@ int vulkan_initialize(struct SDL_Window *owner, int frames_in_flight, int log_st
 	VkDeviceCreateInfo info = { VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO };
 	VkPhysicalDeviceFeatures features = {0};
 	VkPhysicalDeviceDynamicRenderingFeatures dynamic = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DYNAMIC_RENDERING_FEATURES };
-	VkDescriptorSetLayoutBinding slots[7] = {0};
+	VkDescriptorSetLayoutBinding slots[9] = {0};
 	VkDescriptorSetLayoutCreateInfo set = { VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO };
 	VkPipelineLayoutCreateInfo pipe = { VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO };
 	const char *extensions[] = { VK_KHR_SWAPCHAIN_EXTENSION_NAME, VK_EXT_NON_SEAMLESS_CUBE_MAP_EXTENSION_NAME,
@@ -2790,6 +2988,7 @@ int vulkan_initialize(struct SDL_Window *owner, int frames_in_flight, int log_st
 	features.textureCompressionBC = features.shaderSampledImageArrayDynamicIndexing = VK_TRUE;
 	features.occlusionQueryPrecise = VK_TRUE;
 	features.samplerAnisotropy = max_anisotropy > 1;
+	features.depthClamp = depth_clamp;
 	info.pEnabledFeatures = &features;
 	CHECK(vkCreateDevice(gpu, &info, NULL, &device));
 	atexit(shutdown_device);
@@ -2811,9 +3010,16 @@ int vulkan_initialize(struct SDL_Window *owner, int frames_in_flight, int log_st
 	slots[4].descriptorCount = 2;
 	slots[5] = slots[4];
 	slots[5].binding = 5;
-	slots[6] = slots[4];
+	slots[5].descriptorType = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE;
+	slots[6] = slots[5];
 	slots[6].binding = 6;
-	slots[6].descriptorType = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE;
+	slots[6].descriptorCount = 6;
+	slots[7] = slots[6];
+	slots[7].binding = 7;
+	slots[7].descriptorCount = 1;
+	slots[8] = slots[7];
+	slots[8].binding = 8;
+	slots[8].descriptorType = VK_DESCRIPTOR_TYPE_SAMPLER;
 	slots[4].stageFlags |= VK_SHADER_STAGE_VERTEX_BIT;
 	set.bindingCount = SDL_arraysize(slots);
 	set.pBindings = slots;
@@ -2873,6 +3079,16 @@ int vulkan_initialize(struct SDL_Window *owner, int frames_in_flight, int log_st
 		for (face = 0; face < (i == 2 ? 6u : 1u); face++)
 			vulkan_upload(white[i], i, face, 1, 0, 1, 1, 1, 0, 0, 0, &pixel);
 		transition(images[white[i]], VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+	}
+	{
+		VkImageViewCreateInfo view = { VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO };
+		struct image *image = images[white[0]];
+
+		view.image = image->image;
+		view.viewType = VK_IMAGE_VIEW_TYPE_2D_ARRAY;
+		view.format = COLOUR;
+		view.subresourceRange = image->range;
+		CHECK(vkCreateImageView(device, &view, NULL, &image->faces[0]));
 	}
 	return 1;
 }

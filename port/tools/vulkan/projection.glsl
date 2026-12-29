@@ -20,6 +20,23 @@ vec3 projected_position(mat4 transform, vec3 position, float extent)
 	return transpose(mat3(transform)) * delta / extent;
 }
 
+/* Mesa GL adds translation last for both casters and receivers.
+   A different order moves the stored depth and the receiver bias. */
+vec4 spot_clip(mat4 frame, vec3 p)
+{
+	if (llvmpipe)
+	{
+		precise vec4 clip = frame[0] * p.x + frame[1] * p.y + frame[2] * p.z + frame[3];
+		return clip;
+	}
+	if (nvidia)
+	{
+		precise vec4 clip = fma(frame[2], vec4(p.z), fma(frame[0], vec4(p.x), frame[1] * p.y)) + frame[3];
+		return clip;
+	}
+	return frame * vec4(p, 1);
+}
+
 #ifndef SHADOW_CASTER
 float projected_occlusion(texture2D depth, vec2 uv, float z, vec2 gradient)
 {

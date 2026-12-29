@@ -1250,6 +1250,129 @@ needed the results cut the median wait on simulation frames from over
 0.3 ms to less than 0.01 ms. The table uses the final timing in both
 orders.
 
+### M7 environmental shadows and Soft filters
+
+The desktop Vulkan build uses the existing selection of lights, casters,
+poses and visible tiles. The game still chooses the mode on map load.
+Only OpenGL checks the context vendor for the Radeon fallback. A saved
+Soft preference must exercise the selected Vulkan filter. Check the
+filter in the capture log before comparing pixels.
+
+Local receivers measure radial depth along each ray. Fast uses five
+probes and PCSS uses thirteen. With no blockers the centre tap suffices.
+Inside a world face the shader can issue the gathers together. Near a
+seam each tap must select its own face. Compute the receiver normal
+before skipping an unlit fragment. Use the same combiner checks as
+OpenGL to defer the specular lookup until the highlight can contribute.
+
+Fixtures retain static depth separately from the overlays for moving
+casters. The flashlight has its own projection and can use an extra
+slot. Keep the same 24-bit depth and transform order for the spot
+casters and receivers. With Mesa, rounding the projector coordinates
+differently changed 9,416 depth texels in one 1,024-square map. Using
+the same ordered calculation brought that difference to zero.
+
+Sunlight uses the near, distant, close and contact maps selected for
+each view, including the scope focus. With depth clamping, rasterize
+the exit faces of the light volume and select the depth test for the
+main view's depth direction. Without it, cover the viewport and reject
+positions outside the projection in the fragment shader. Changing
+sunlight on a model uses the draw constants. Compiling a new pipeline
+at the first transition stalled the moving firefight.
+
+#### Repeating the shadow comparisons
+
+Build the two private `--effects` executables as for M6. Run
+[check_game.py](../../port/tools/vulkan/check_game.py) with each row's
+option, the OpenGL and Vulkan paths, the Xbox maps directory and a new
+output directory for each run. Use `OpenCE.exe` on Windows.
+
+| Option | What to compare |
+| --- | --- |
+| `--lighting` and `--soft fast`, `--soft pcss` | Local shadows without fixtures or sun, active camouflage and vehicle projection. |
+| `--spots hard`, `--spots fast`, `--spots pcss` | Fixtures, flashlight alone and both together. Check layer selection and static depth reuse. |
+| `--sun hard`, `--sun fast`, `--sun pcss` | Near only, distant coverage, all light families and two players. Vary detail range, tint, contact filtering and the flashlight budget. |
+| `--scope hard`, `--scope fast`, `--scope pcss` | Move the camera into and out of a focused view and check the focus distance. |
+
+For each renderer compare normal reuse with forced redraw. Check the
+light identities, effective filters, view coverage, visibility histories
+and final RGB at ticks 60, 100 and 140. Sun and scope runs also compare
+the intermediate passes at ticks 60, 99, 100 and 140. The extra tick
+caught a ground detail mismatch that the final frames missed. NVIDIA
+OpenGL evaluated the inverted term of that blend as a fused multiply-add
+before adding the second product. Rounding the inverted weight first
+also changed one blue channel in a scoped sequence.
+
+Run the following with the presentation test and the game's shaders in
+the same directory. The scalar test compares a synthetic receiver with
+individual ray intersections for a fixed edge, a moved edge, a slope,
+contact and an empty face. It checks all 61,440 pixels across the three
+filters. The texture test keeps one set of textures live while replacing
+its neighbours after frame retirement.
+
+```sh
+python port/tools/vulkan/check_local.py <present-executable>
+<present-executable> --textures
+```
+
+The [Radeon report](renderer_validation.md#radeon-soft-shadows) remains
+unverified on physical hardware. The Windows NVIDIA and Linux Mesa
+comparisons cannot establish the result on the reported RX 7600.
+
+#### M7 results
+
+On the RTX 5070 Ti the 39 Windows cases matched across 1,600 intermediate
+RGBA images, 117 final RGB frames and 97 visibility histories. The
+scope and sun tests account for 1,152 of those intermediate images.
+The test below uses one synthetic light and an edge halfway across
+its depth map. Disabling the blocker search in a temporary build made
+the first Fast check fail at (31, 0), returning 0 instead of 66.
+
+| Hard | Fast | PCSS |
+| --- | --- | --- |
+| ![Hard edge](../images/vulkan-local-hard.png) | ![Fast edge](../images/vulkan-local-fast.png) | ![PCSS edge](../images/vulkan-local-pcss.png) |
+
+In an offline Linux i386 guest under Xvfb, Mesa 26.3.3 with LLVM 22.1.8
+matched on 256 intermediate images and 12 final frames. These four cases
+covered all three filters with fixtures, flashlight and sun together,
+plus Fast with the sun and local lights. The earlier Mesa 25.0.7 OpenGL
+reference aborted in LLVM compiling Soft fixture shaders. Neither the
+software driver results nor a successful build measure Linux GPU pacing.
+
+Repeat the Windows local lighting timings above with fixtures, flashlight
+shadows, sun and distant sun enabled. Use detail range 20, the default
+near filter, no tint and no extra flashlight slot. Keep AA, both bloom
+options, dithering and HDR off. These are interim lighting comparisons.
+All twelve frozen targets retain their original settings.
+
+Each row averages three hidden, offline 180-second runs, rotating mode
+order and alternating which renderer ran first. All reached tick 5850.
+Rates are FPS, including the slowest rolling minute. Frame times are in
+milliseconds. The last column totals frames over 8 ms across the three runs.
+
+| Mode | Renderer | Mean | Slowest minute | 1% low | 0.1% low | p99 | p99.9 | Time below 240 FPS | Over 8 ms |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Hard | OpenGL | 296.62 | 290.52 | 193.17 | 142.20 | 4.73 | 5.53 | 8.09% | 24 |
+| Hard | Vulkan | 343.05 | 336.75 | 207.13 | 171.60 | 4.44 | 5.35 | 3.42% | 4 |
+| Fast | OpenGL | 268.85 | 262.85 | 168.82 | 99.89 | 5.15 | 6.84 | 22.33% | 98 |
+| Fast | Vulkan | 315.50 | 309.09 | 194.10 | 166.71 | 4.79 | 5.58 | 7.17% | 2 |
+| PCSS | OpenGL | 234.77 | 227.96 | 153.81 | 101.63 | 5.80 | 7.06 | 58.50% | 67 |
+| PCSS | Vulkan | 268.65 | 261.37 | 169.84 | 146.62 | 5.52 | 6.34 | 27.77% | 6 |
+
+The camera, firing, projectile and unit samples agreed at all 901 points
+per pair. Light counts differed by one at 6–11 samples per pair and at
+4–13 samples between OpenGL runs. The second Hard pair had a p99.9 of
+5.63 ms on Vulkan and 5.52 ms on OpenGL. The other two pairs were
+5.18 vs 5.57 and 5.26 vs 5.50 ms. The four Vulkan frames over 8 ms
+were all in the second run.
+
+In a short diagnostic replay, 32 of the 50 longest intervals coincided
+with the presentation worker starting on an efficiency core. Extending
+the existing Windows scheduling request to that worker reduced the
+count to two in a repeat. The request leaves explicit process power
+settings alone. A 64-bit observer checked all three threads with
+automatic scheduling and both explicit settings.
+
 ## Device and frame lifetime
 
 1. For the first desktop prototype try Vulkan 1.3 with dynamic rendering

@@ -175,7 +175,8 @@ static void sample_target(unsigned image, unsigned x, unsigned level, int alpha)
 
 /* Draw a white plane twice as far from the light as the caster.
    Match pixel centres to the centres of the +Z face's texels. */
-static void local_receiver(unsigned view, const float light[4])
+static void local_receiver(unsigned view, const float light[4], int side, int filter, float width,
+	float height, float slope)
 {
 	struct vulkan_draw draw = {0};
 	struct vulkan_state state = {0};
@@ -183,11 +184,12 @@ static void local_receiver(unsigned view, const float light[4])
 	uint16_t *indices;
 	int i;
 
-	draw.viewport[2] = draw.viewport[3] = 16;
+	draw.viewport[2] = draw.viewport[3] = side;
 	draw.far_z = 1;
 	draw.pipeline.topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
 	draw.pipeline.colour = 15;
 	draw.shadow[0] = view;
+	draw.shadow_filter = filter;
 	state.lighting[2] = 1;
 	state.extent[0] = 8;
 	SDL_memcpy(state.light[0], light, 4 * sizeof(float));
@@ -201,9 +203,9 @@ static void local_receiver(unsigned view, const float light[4])
 		vertices[i].value[0][0] = i == 1 ? 3 : -1;
 		vertices[i].value[0][1] = i == 2 ? 3 : -1;
 		vertices[i].value[0][3] = 1;
-		vertices[i].value[10][0] = i == 1 ? 1.25f : 0.25f;
-		vertices[i].value[10][1] = i == 2 ? 1.25f : 0.25f;
-		vertices[i].value[10][2] = 0.75f;
+		vertices[i].value[10][0] = 0.5f + width * vertices[i].value[0][0] / 8;
+		vertices[i].value[10][1] = 0.5f + width * vertices[i].value[0][1] / 8;
+		vertices[i].value[10][2] = 0.5f + (height + slope * width * vertices[i].value[0][0]) / 8;
 		vertices[i].value[10][3] = 1;
 	}
 	vulkan_submit(&draw, &state);
@@ -262,12 +264,19 @@ static int local_shadows(void)
 	vulkan_delete(alpha);
 	vulkan_bind(target, 0);
 	vulkan_clear(1, black, 0, 0, 0, 0, 16, 16);
-	local_receiver(view, light);
+	local_receiver(view, light, 16, 0, 2, 2, 0);
 	vulkan_delete(view);
 	vulkan_back_buffer(target, "local.bmp");
 	vulkan_present();
 	vulkan_visibility_after_swap(samples, counted);
 	vulkan_visibility_read();
+	/* The capture waited for the fence. Only the shadow cache may
+	   use that result before the next swap. */
+	if (!query || vulkan_shadow_result(query) != 0)
+	{
+		SDL_Log("Completed shadow test still unavailable after capture");
+		return 1;
+	}
 	if (counted[0] || counted[1] || counted[2] || counted[3]) return 1;
 	vulkan_back_buffer(target, NULL);
 	vulkan_present();
@@ -292,6 +301,84 @@ static int local_shadows(void)
 	SDL_DestroySurface(picture);
 	if (!valid) SDL_Log("Incorrect first-person shadow mask");
 	return !valid || !query || vulkan_shadow_result(query) != 0;
+}
+
+/* Send scalar visibility through the same float to UNORM conversion as
+   the receiver. Rounding on the CPU can differ even for a constant. */
+static void reference_pixels(const float *values)
+{
+	struct vulkan_draw draw = {0};
+	struct vulkan_state state = {0};
+	struct draw_vertex *vertices;
+	uint16_t *indices;
+	int i;
+
+	draw.viewport[2] = draw.viewport[3] = 64;
+	draw.far_z = 1;
+	draw.pipeline.topology = VK_PRIMITIVE_TOPOLOGY_POINT_LIST;
+	draw.pipeline.colour = 15;
+	state.shader.abcd = 4 << 8;
+	vertices = vulkan_vertices(4096, sizeof(*vertices), 0, &indices);
+	SDL_memset(vertices, 0, 4096 * sizeof(*vertices));
+	for (i = 0; i < 4096; i++)
+	{
+		float (*v)[4] = vertices[i].value;
+
+		v[0][0] = (i % 64 - 31.5f) / 32;
+		v[0][1] = (31.5f - i / 64) / 32;
+		v[0][3] = 1;
+		v[3][0] = v[3][1] = v[3][2] = values[i];
+	}
+	vulkan_submit(&draw, &state);
+}
+
+/* Move the edge, tilt the receiver, touch the caster, then remove it.
+   check_local.py intersects the same planes without using a gather. */
+static int soft_shadows(const float *reference)
+{
+	static const float red[4] = { 1, 0, 0, 1 };
+	static const struct modern_shadow_vertex vertices[] = {
+		{ { -1, -1, 1 }, {0}, 1, {0} }, { { 0, -1, 1 }, {0}, 1, {0} },
+		{ { -1,  1, 1 }, {0}, 1, {0} }, { { 0,  1, 1 }, {0}, 1, {0} }
+	};
+	static const uint16_t indices[] = { 0, 1, 2, 2, 1, 3 };
+	static const float light[] = { 0, 0, 0, 4 };
+	float pose[] = { 1,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,0,1 };
+	struct vulkan_mesh *mesh = vulkan_shadow_mesh(vertices, 4, indices, 6);
+	unsigned cube = vulkan_shadow_cube(128), target = vulkan_target(1, 64, 64, 0, 0, 0);
+	int i, filter;
+
+	if (!mesh || !cube || !target) return 1;
+	for (i = 0; i < 6; i++) vulkan_shadow_face(cube, i, 1);
+	for (i = 0; i < 5; i++)
+	{
+		pose[0] = i == 1 ? 1.0625f : 1;
+		pose[12] = pose[0] - 1;
+		vulkan_shadow_face(cube, 4, 1);
+		if (i != 4) vulkan_shadow_cast(mesh, light, pose, 1, 0, NULL, 0, 0);
+		vulkan_shadow_end();
+		for (filter = 0; filter < 3; filter++)
+		{
+			char path[32];
+
+			vulkan_bind(target, 0);
+			vulkan_clear(1, red, 0, 0, 0, 0, 64, 64);
+			local_receiver(cube, light, 64, filter, 1, i == 3 ? 1 : 2, i == 2 ? 0.25f : 0);
+			SDL_snprintf(path, sizeof(path), "local-%d-%d.bmp", i, filter);
+			vulkan_back_buffer(target, path);
+			vulkan_present();
+			vulkan_bind(target, 0);
+			vulkan_clear(1, red, 0, 0, 0, 0, 64, 64);
+			reference_pixels(reference);
+			reference += 4096;
+			SDL_snprintf(path, sizeof(path), "reference-%d-%d.bmp", i, filter);
+			vulkan_back_buffer(target, path);
+			vulkan_present();
+		}
+	}
+	vulkan_shadow_release_meshes();
+	vulkan_delete(cube);
+	return 0;
 }
 
 static int shadow_maps(void)
@@ -357,6 +444,39 @@ static int check_picture(const char *path, unsigned first)
 	return valid;
 }
 
+/* Keep every green texture alive while its neighbours retire. After the
+   fences and deferred frees, fill the vacant slots with blue. */
+static int texture_slots(void)
+{
+	static const uint32_t colours[] = { 0xff0000ff, 0xff00ff00, 0xffff0000 };
+	unsigned source = vulkan_target(1, 64, 32, 0, 0, 0);
+	unsigned result = vulkan_target(2, 32, 32, 0, 0, 0);
+	unsigned textures[64], i, pass;
+
+	for (pass = 0; pass < 2; pass++)
+	{
+		for (i = 0; i < SDL_arraysize(textures); i++)
+		{
+			if (pass && (i & 1)) continue;
+			textures[i] = vulkan_texture();
+			vulkan_upload(textures[i], 0, 0, 1, 0, 1, 1, 1, 0, 0, 0, &colours[pass ? 2 : i & 1]);
+		}
+		for (i = 0; i < SDL_arraysize(textures); i += 2)
+		{
+			vulkan_bind(source, 0);
+			sample_target(textures[i + pass], 0, 0, 0);
+			sample_target(textures[i + 1 - pass], 32, 0, 0);
+			vulkan_copy(source, result, 0);
+			vulkan_back_buffer(result, "slots.bmp");
+			vulkan_present();
+			if (!check_picture("slots.bmp", pass)) return 1;
+			vulkan_delete(textures[i]);
+			if (pass) vulkan_delete(textures[i + 1]);
+		}
+	}
+	return 0;
+}
+
 int main(int argc, char **argv)
 {
 	static const int sizes[][2] = { { 320, 240 }, { 640, 360 }, { 256, 384 }, { 320, 240 } };
@@ -368,12 +488,22 @@ int main(int argc, char **argv)
 	uint64_t counted[3] = {0};
 	unsigned i, samples[3] = {0, 0, 1};
 
-	if (argc != 2 || !SDL_Init(SDL_INIT_VIDEO)) return 1;
+	if ((argc != 2 && argc != 3) || !SDL_Init(SDL_INIT_VIDEO)) return 1;
 	window = SDL_CreateWindow("Vulkan presentation", 320, 240, SDL_WINDOW_VULKAN | SDL_WINDOW_HIDDEN);
 	if (!window) return 1;
 	atexit(close_window);
 	if (!vulkan_initialize(window, SDL_atoi(argv[1]), 1)) return 1;
 	if (!SDL_strcmp(argv[1], "--local")) return local_shadows();
+	if (!SDL_strcmp(argv[1], "--textures")) return texture_slots();
+	if (!SDL_strcmp(argv[1], "--soft"))
+	{
+		size_t bytes;
+		float *reference = argc == 3 ? SDL_LoadFile(argv[2], &bytes) : NULL;
+		int result = !reference || bytes != 5 * 3 * 4096 * sizeof(float) || soft_shadows(reference);
+
+		SDL_free(reference);
+		return result;
+	}
 	if (!SDL_strcmp(argv[1], "--shadows")) return shadow_maps();
 	mask = vulkan_texture();
 	/* Read the fill order from alpha. Later reuse the texture name

@@ -6,6 +6,16 @@ int capture_fire(void)
 	return getenv("HALO_CAPTURE_FIRE") != NULL;
 }
 
+int capture_flashlight(void)
+{
+	return getenv("HALO_CAPTURE_FLASHLIGHT") != NULL;
+}
+
+int capture_scope(void)
+{
+	return getenv("HALO_CAPTURE_SCOPE") != NULL;
+}
+
 int capture_actor(const char *name)
 {
 	const char *actor = getenv("HALO_CAPTURE_ACTOR");
@@ -17,10 +27,15 @@ void capture_effect(const char *name, int target, int window)
 	extern long game_time_get(void);
 	extern unsigned char game_time_initialized(void);
 	static unsigned index;
+	long tick;
 	char path[512];
 
 	if (!strcmp(name, "sky")) capture_particle_count = 0;
-	if (!game_time_initialized() || game_time_get() != 100) return;
+	if (!game_time_initialized()) return;
+	tick = game_time_get();
+	/* Compare consecutive frames during zoom and a view on either side.
+	   A blur difference can disappear before the final flash. */
+	if (tick != 100 && (!getenv("HALO_CAPTURE_SUN") || (tick != 60 && tick != 99 && tick != 140))) return;
 	if (!strcmp(name, "particles")) platform_log("particle sprites %u", capture_particle_count);
 	snprintf(path, sizeof(path), "%s/p%03u-%d-%d-%s", config_string("debug.screenshot_directory"),
 		index++, target, window, name);

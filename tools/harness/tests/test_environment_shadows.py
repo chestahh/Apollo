@@ -87,6 +87,7 @@ def test_environmental_model_gpu_resource_lifecycle():
         'environment_order_casters', 'sun_detail_covers_near', 'sun_draw_batch', 'modern_environment_sun_static',
         'sun_unchanged_object_tiles', 'modern_environment_sun_finish', 'modern_environment_sun_model'))
     spots = read('port/linux/src/modern_spots_gl.inl')
+    code += function(spots, 'spot_draw_depth')
     code += function(spots, 'flush_spot_batch') + function(spots, 'modern_spot_end')
     code += structure(read('port/linux/include/modern_shadows.h'), 'modern_shadow_uniforms')
     code += function(spots, 'spot_bind')

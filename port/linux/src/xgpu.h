@@ -221,6 +221,9 @@ struct nv2a_pixel_shader_key
 };
 
 char *nv2a_pixel_shader_to_glsl(const struct nv2a_pixel_shader_key *key);
+#ifdef HALO_VULKAN
+BOOL nv2a_world_shadow_test(const struct nv2a_pixel_shader_key *key);
+#endif
 #ifndef HALO_GLES
 int nv2a_model_detail_blend(const struct nv2a_pixel_shader_key *key);
 #endif
