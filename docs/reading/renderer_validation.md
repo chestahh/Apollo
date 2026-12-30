@@ -231,6 +231,35 @@ Check that the selection survives as it does on OpenGL and no pixels
 remain from the previous mask. Check HDR display output separately on
 capable hardware.
 
+### Before timing a Windows build
+
+Run the two short 2× MSAA comparisons first. Use the east-facing
+Bigass Tropical route with Soft Fast and the moving Two Betrayals
+firefight with PCSS. The first caught a difference in the sun pass
+that disappeared in the screenshot. The second caught one in diffuse
+lighting that survived the conversion to a 10-bit window.
+
+Use the same routes and graphics settings as the timing builds with
+a fixed simulation step and one frame in flight for comparison. Verify
+the OpenGL driver thread at startup. Match the gameplay trace, five
+screenshots, all 19 passes of the selected frame, the four Bloom
+images and the window. Compare each channel at its stored precision.
+Check the Surface Bloom mask separately where the scene draws one.
+Stop at the first missing or differing result and name the pass.
+
+Compare the local random stream as well as the gameplay seed. In the
+fixed firefight, a pending decal texture could skip insertion at tick
+522. The next particles then used different random numbers even with
+the same player position, camera, projectile count and gameplay seed.
+Only the effects capture waits for the decal bitmap. Preserve the game's
+ordinary asynchronous request when timing.
+
+Repeat for the other ten route and shadow combinations before starting
+the timed runs. Record the source revision, local changes, executable
+and shader hashes, route definitions and display settings. A change to
+the rendering inputs invalidates the comparison. Use the normal frame
+queue and clock for the timed runs and keep capture work out of them.
+
 ## Checking OpenGL workarounds
 
 Trace the failure which led to each workaround. Reproduce it on the

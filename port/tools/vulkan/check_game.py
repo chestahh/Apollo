@@ -9,6 +9,7 @@ import re
 import shutil
 import struct
 import subprocess
+import zlib
 from tempfile import TemporaryDirectory
 
 
@@ -21,7 +22,8 @@ def loading_pattern():
 
 def capture(exe, maps, output, vulkan, level, pacing=False, long_pacing=False, transitions=False,
             scene=None, players=1, fire=False, lighting=None, redraw=False, soft=None, fixtures=False, flashlight=False,
-            sun=False, distant=False, tint=True, detail=12, cheaper=False, scope=False):
+            sun=False, distant=False, tint=True, detail=12, cheaper=False, scope=False, display=None,
+            settings=None, cycle=False, save=None):
     output.mkdir()
     with TemporaryDirectory() as tmp:
         root = Path(tmp)
@@ -33,18 +35,22 @@ def capture(exe, maps, output, vulkan, level, pacing=False, long_pacing=False, t
                 shutil.copy2(exe.parent / name, root / name)
         if vulkan:
             for name in ("draw.vert.spv", "draw.frag.spv", "draw.depth.frag.spv", "shadow.vert.spv",
-                         "shadow.frag.spv", "shadow.sky.frag.spv", "projector.vert.spv", "projector.frag.spv"):
+                         "shadow.frag.spv", "shadow.sky.frag.spv", "projector.vert.spv", "projector.frag.spv",
+                         "post.vert.spv", "post.frag.spv", "draw.surface.frag.spv", "resolve.frag.spv", "average.frag.spv",
+                         "draw.mask.frag.spv", "draw.mask.depth.frag.spv", "draw.mask.surface.frag.spv"):
                 shutil.copy2(exe.parent / name, root / name)
         for name in ("ui.map", (scene or "bloodgulch") + ".map"):
             shutil.copy2(maps / name, root / "maps" / name)
         (root / "maps" / "loading.tga").write_bytes(loading_pattern())
+        if transitions and scene:
+            shutil.copy2(maps / "bloodgulch.map", root / "maps" / "bloodgulch.map")
         if level:
             name = scene or "bloodgulch"
             folder = "" if name in ("a30", "b30", "c40") else "test\\"
             split = f"player_spawn_count {players}\n" if players > 1 else ""
             (root / "init.txt").write_text(f"{split}map_name levels\\{folder}{name}\\{name}\n")
         env = {k: v for k, v in os.environ.items() if not k.startswith("HALO_")}
-        env.update(HALO_DATA_ROOT=tmp, HALO_SAVE_ROOT=tmp, HALO_LOG_ROOT=tmp,
+        env.update(HALO_DATA_ROOT=tmp, HALO_SAVE_ROOT=str(save or root), HALO_LOG_ROOT=tmp,
                    HALO_NET_ONLINE="false", HALO_NET_JOIN_FROM_CLIPBOARD="false",
                    HALO_NET_ALLOW_UPNP="false", HALO_COMMUNITY_MAPS_ONLINE="false",
                    HALO_NET_PUBLIC_LOBBY="false", HALO_NET_ADDRESS="127.0.0.1",
@@ -83,6 +89,21 @@ def capture(exe, maps, output, vulkan, level, pacing=False, long_pacing=False, t
                 env["HALO_CAPTURE_REDRAW"] = "1"
         if fire:
             env["HALO_CAPTURE_FIRE"] = "1"
+        if settings is not None:
+            config = root / "config.toml"
+            config.write_bytes(settings)
+            env["HALO_CONFIG_FILE"] = str(config)
+        if cycle:
+            env["HALO_CAPTURE_CYCLE"] = "1"
+        if display is not None:
+            env["HALO_CAPTURE_POST"] = "1"
+            # A late visibility count changes subsequent flare intensities.
+            # Finish each frame before comparing the next tick. Pacing runs
+            # use the player's queue depth and never wait for a capture.
+            if not pacing:
+                env["HALO_FRAMES_IN_FLIGHT"] = "1"
+            for setting, value in display.items():
+                env["HALO_" + setting.upper()] = value
         if transitions:
             env.update(HALO_CAPTURE_TRANSITIONS="1", HALO_CUSTOM_EDITION_DISCOVERY="false",
                        HALO_EXIT_AFTER="80")
@@ -95,9 +116,11 @@ def capture(exe, maps, output, vulkan, level, pacing=False, long_pacing=False, t
         elif vulkan:
             env["VK_INSTANCE_LAYERS"] = "VK_LAYER_KHRONOS_validation"
             env["VK_LAYER_ENABLES"] = "VK_VALIDATION_FEATURE_ENABLE_SYNCHRONIZATION_VALIDATION_EXT"
+        if transitions and display is not None:
+            env["HALO_EXIT_AFTER"] = "200"
         with (output / "run.log").open("wb") as log_file:
             result = subprocess.run([game], cwd=root, env=env, stdout=log_file,
-                                    stderr=subprocess.STDOUT, timeout=100,
+                                    stderr=subprocess.STDOUT, timeout=240 if transitions and display is not None else 100,
                                     creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
         log = (output / "run.log").read_bytes()
         if (root / "debug.txt").exists():
@@ -110,6 +133,13 @@ def capture(exe, maps, output, vulkan, level, pacing=False, long_pacing=False, t
         if (os.name == "nt" and not vulkan and re.search(rb"OpenGL 4\.[^\n]*NVIDIA", log)
                 and b"On at driver startup" not in log):
             raise RuntimeError(f"NVIDIA driver threading was not enabled. See {output / 'run.log'}")
+        if cycle:
+            shutil.copy2(config, output / "saved.toml")
+        if display is not None and not transitions:
+            screenshots = list((root / "screenshots").glob("*.png"))
+            if len(screenshots) != 1:
+                raise RuntimeError(f"Expected one screenshot. See {output / 'run.log'}")
+            shutil.copy2(screenshots[0], output / "screenshot.png")
         if transitions:
             menus = re.findall(rb"transition \d+ menu (\d+)", log)
             debug = (output / "debug.txt").read_bytes()
@@ -117,7 +147,7 @@ def capture(exe, maps, output, vulkan, level, pacing=False, long_pacing=False, t
                 raise RuntimeError(f"Failed map transition. See {output}")
 
 
-def samples(directory):
+def samples(directory, *, loading=True):
     records = {}
     log = (directory / "run.log").read_bytes()
     for frame, tick, seeds, feedback in re.findall(
@@ -126,7 +156,10 @@ def samples(directory):
         if tick in records or (tick < 0) != (feedback == b"1"):
             raise RuntimeError(f"Unexpected capture at tick {tick} in {directory}")
         records[tick] = seeds, directory / f"frame{int(frame):05}.bmp"
-    if list(records) != [-1, -2, 60, 100, 140]:
+    if not loading:
+        # A warm launch can finish loading before the first feedback draw.
+        records = {tick: value for tick, value in records.items() if tick >= 0}
+    if list(records) != ([-1, -2, 60, 100, 140] if loading else [60, 100, 140]):
         raise RuntimeError(f"Missing capture points in {directory}. Use build_capture.py and check the log.")
     return records
 
@@ -192,19 +225,26 @@ def visibility(directory):
     return Counter(tuple(values) for values in history.values())
 
 
-def stages(directory, players, frames=1):
-    from build_capture import PASSES
+def stages(directory, players, frames=1, post=False):
+    from build_capture import PASSES, POST_PASSES
 
     images = {}
     views = defaultdict(list)
-    for path in sorted(directory.glob("*.rgba")):
+    paths = [path for path in directory.glob("p*") if path.suffix in (".rgba", ".half")]
+    for path in sorted(paths):
         number, target, window, stage, size = path.stem.split("-")
         width, height = map(int, size.split("x"))
-        if number != f"p{len(images):03}" or path.stat().st_size != width * height * 4:
+        stride = 4 if path.suffix == ".rgba" else 8
+        if number != f"p{len(images):03}" or path.stat().st_size != width * height * stride:
             raise RuntimeError(f"Missing or incomplete capture at {path}")
         images[path.name] = sha256(path.read_bytes()).digest()
         views[int(target), int(window)].append(stage)
-    if (any(labels != list(PASSES.values()) * frames for labels in views.values()) or
+    expected = list(PASSES.values())
+    primary = expected.copy()
+    if post:
+        index = primary.index("interface")
+        primary[index:index] = POST_PASSES.values()
+    if (any(labels != (expected if target else primary) * frames for (target, _), labels in views.items()) or
             {window for target, window in views if not target} != set(range(players))):
         raise RuntimeError(f"Missing pass or view in {directory}. Build with --effects.")
     return images
@@ -389,6 +429,299 @@ def check_effects(args, output):
         raise SystemExit("The effects captures differ. Inspect the images and visibility logs before sign-off.")
 
 
+def window_pixels(path):
+    """Compare the visible channels in RGB order without losing precision."""
+    width, height = map(int, path.stem.split("-")[-1].split("x"))
+    data = path.read_bytes()
+    stride = 8 if path.suffix == ".rgba16f" else 4
+    if len(data) != width * height * stride:
+        raise ValueError(f"Incomplete window capture in {path}")
+    if path.suffix in (".rgba8", ".bgra8"):
+        channels = [data[i::4] for i in range(3)]
+        bits = 8
+    elif path.suffix in (".rgb10", ".bgr10"):
+        channels = [bytearray() for _ in range(3)]
+        for (pixel,) in struct.iter_unpack("<I", data):
+            for index, channel in enumerate(channels):
+                channel.extend(struct.pack("<H", (pixel >> (index * 10)) & 1023))
+        bits = 10
+    elif path.suffix == ".rgba16f":
+        channels = [data[i::8] + data[i + 1::8] for i in (0, 2, 4)]
+        bits = 16
+    else:
+        raise ValueError(f"Unknown window format in {path}")
+    if path.suffix.startswith(".bgr"):
+        channels.reverse()
+    if data == data[:stride] * (width * height):
+        raise ValueError(f"Blank window in {path}")
+    return width, height, bits, sha256(b"".join(channels)).digest()
+
+
+def post_capture(directory, players, display):
+    frames = samples(directory)
+    images = stages(directory, players, post=True)
+    size = (1280, 960) if display.get("anti_aliasing") == "ssaa2x" else (640, 480)
+    if display.get("resolution_scaling") == "native":
+        size = tuple(map(int, display["window_size"].split("x")))
+    for tick in frames if "menus" in display else (60, 100, 140):
+        images[f"frame {tick}"] = sha256(b"".join(rgb(frames[tick][1], size))).digest()
+    passes = []
+    if display.get("bloom", "off") != "off":
+        if display.get("surface_bloom") == "true":
+            passes.append("mask")
+        passes.extend(("scene", "extract", "near", "wide"))
+    paths = sorted(directory.glob("b*.post"))
+    if [p.stem.split("-")[1] for p in paths] != passes * players:
+        raise ValueError(f"Missing or unexpected Bloom passes in {directory}")
+    for path in paths:
+        width, height = map(int, path.stem.split("-")[-1].split("x"))
+        stride = 1 if "-mask-" in path.name else 8 if any(k.endswith(".half") for k in images) else 4
+        if path.stat().st_size != width * height * stride:
+            raise ValueError(f"Incomplete pass in {path}")
+        images[path.name] = sha256(path.read_bytes()).digest()
+    windows = list(directory.glob("b*-window-*"))
+    if len(windows) != 1:
+        raise ValueError(f"Expected one window capture in {directory}")
+    images["window"] = window_pixels(windows[0])
+    screenshot = (directory / "screenshot.png").read_bytes()
+    if not screenshot.startswith(b"\x89PNG\r\n\x1a\n") or struct.unpack_from(">II", screenshot, 16) != size:
+        raise ValueError(f"Invalid screenshot in {directory}")
+    images["screenshot"] = sha256(screenshot).digest()
+    aa = display.get("anti_aliasing", "off")
+    expected = int(aa[4:-1]) if aa.startswith("msaa") else 0
+    actual = re.findall(rb"capture MSAA samples (\d+)", (directory / "run.log").read_bytes())
+    if actual != [str(expected).encode()]:
+        raise ValueError(f"Expected {expected} MSAA samples, got {actual} in {directory}")
+    images["visibility"] = visibility(directory)
+    images["seeds"] = [item[0] for item in frames.values()]
+    return images
+
+
+def settings_frames(directory):
+    changes = re.findall(rb"settings (\d+) tick (.+)", (directory / "run.log").read_bytes())
+    expected = [
+        "40 bloom default selected 1 mask 1 aa off samples 0 hdr 0",
+        "60 bloom off selected 1 mask 0 aa off samples 0 hdr 0",
+        "70 bloom stronger selected 1 mask 1 aa msaa2x samples 2 hdr 0",
+        "80 bloom strong selected 1 mask 1 aa msaa4x samples 4 hdr 1",
+        "100 bloom default selected 1 mask 1 aa off samples 0 hdr 0",
+        "110 bloom default selected 1 mask 1 aa smaa samples 0 hdr 0",
+        "120 bloom default selected 1 mask 1 aa fxaa samples 0 hdr 0",
+        "140 bloom default selected 1 mask 1 aa off samples 0 hdr 0",
+    ]
+    if [row.decode().strip() for _, row in changes] != expected:
+        raise RuntimeError(f"Unexpected settings in {directory}")
+    return {row.decode().strip(): sha256(b"".join(rgb(directory / f"frame{int(frame):05}.bmp", (640, 480)))).digest()
+            for frame, row in changes}
+
+
+def check_cache(args, output):
+    def run(name, saved, enabled=True, expected=0, prepare=False, reuse=False):
+        directory = output / name
+        capture(args.vulkan, args.maps, directory, True, True, scene="bloodgulch", fire=True, lighting="hard",
+                display=dict(bloom="default", surface_bloom="true", shader_cache=str(enabled).lower(),
+                             shader_prepare=str(prepare).lower()), save=saved)
+        log = (directory / "run.log").read_bytes()
+        loaded = re.findall(rb"opened pipeline cache with (\d+) bytes", log)
+        if loaded != ([str(expected).encode()] if enabled else []):
+            raise RuntimeError(f"Unexpected cache read in {directory}")
+        prepared = [int(n) for n in re.findall(rb"Vulkan: prepared (\d+) recorded pipelines", log)]
+        if bool(prepared) != prepare or bool(sum(prepared)) != reuse:
+            raise RuntimeError(f"Unexpected shader preparation in {directory}: {prepared}")
+        print(name, loaded, prepared, flush=True)
+        return [(seed, sha256(b"".join(rgb(path))).digest())
+                for seed, path in samples(directory, loading=False).values()]
+
+    with TemporaryDirectory() as tmp:
+        saved = Path(tmp)
+        reference = run("cold", saved)
+        cache, = (saved / "shader_cache").glob("vulkan-*.bin")
+        data = cache.read_bytes()
+        # The application header precedes the driver's version-one header.
+        if len(data) <= 48 or zlib.crc32(data[16:]) != struct.unpack_from("<I", data, 12)[0]:
+            raise RuntimeError("No usable pipeline cache from the first launch")
+        if run("warm", saved, expected=len(data) - 16) != reference:
+            raise RuntimeError("Loading cached pipelines changed the picture")
+        written = cache.stat().st_mtime_ns
+        if run("off", saved, enabled=False) != reference or cache.stat().st_mtime_ns != written:
+            raise RuntimeError("Disabling the cache changed the picture or wrote the cache")
+        for name, reuse in (("record", False), ("prepare", True)):
+            if run(name, saved, enabled=False, prepare=True, reuse=reuse) != reference or cache.stat().st_mtime_ns != written:
+                raise RuntimeError("Shader preparation changed the picture or wrote the disabled driver cache")
+        recipes = list(cache.parent.glob("vulkan-*.recipes"))
+        if not recipes:
+            raise RuntimeError("No map pipelines recorded")
+        for path in recipes:
+            path.write_bytes(path.read_bytes()[:-1])
+        if run("incomplete", saved, enabled=False, prepare=True) != reference:
+            raise RuntimeError("An incomplete map recipe changed the picture")
+        for name, offset in (("checksum", -1), ("uuid", 32), ("driver", 4), ("short", None)):
+            invalid = bytearray(data)
+            if offset is None:
+                del invalid[48:]
+            else:
+                invalid[offset] ^= 128
+            if name == "uuid":
+                struct.pack_into("<I", invalid, 12, zlib.crc32(invalid[16:]))
+            cache.write_bytes(invalid)
+            if run(name, saved) != reference or cache.read_bytes() == invalid or list(cache.parent.glob("*.tmp")):
+                raise RuntimeError(f"Cache recovery failed for {name}")
+
+
+def check_post(args, output):
+    def pair(scene, players=1, *, label=None, settings=None, effective=None, cycle=False, still=False, **display):
+        label = label or "-".join([scene, str(players)] + [f"{k}={v}" for k, v in display.items()])
+        runs = []
+        for api, exe in (("gl", args.opengl), ("vk", args.vulkan)):
+            directory = output / f"{label}-{api}"
+            fire = bool(scene) and not still
+            capture(exe, args.maps, directory, api == "vk", bool(scene), scene=scene, players=players,
+                    fire=fire, lighting="hard" if fire else None, display=display, settings=settings, cycle=cycle)
+            if "menu_open" in display and b"there is no widget named" in (directory / "run.log").read_bytes():
+                raise RuntimeError(f"Failed to open menu in {directory}")
+            images = post_capture(directory, players, effective or display)
+            if still:
+                frames = re.findall(rb"still (\d+) tick (\d+) seeds ([0-9a-f]+ [0-9a-f]+)",
+                                    (directory / "run.log").read_bytes())
+                if [int(t) for _, t, _ in frames] != [64, 92]:
+                    raise RuntimeError(f"Missing weapon or radar frame in {directory}")
+                for frame, tick, seeds in frames:
+                    pixels = rgb(directory / f"frame{int(frame):05}.bmp")
+                    images[f"still {int(tick)}"] = seeds, sha256(b"".join(pixels)).digest()
+            if cycle:
+                images.update(settings_frames(directory))
+            runs.append(images)
+        left, right = runs
+        if left["seeds"] != right["seeds"]:
+            raise RuntimeError(f"Simulation drift in {label}")
+        if left != right:
+            changed = [k for k in sorted(left.keys() | right.keys()) if left.get(k) != right.get(k)]
+            raise RuntimeError(f"{label} differs in {changed}")
+        print(label, "matched", left["window"][2], "bits per channel", flush=True)
+        return left
+
+    def compare_settings(left, right, setting, changes=True):
+        if left["seeds"] != right["seeds"]:
+            raise RuntimeError(f"Simulation drift across {setting} controls")
+        if (left["frame 100"] != right["frame 100"]) != changes:
+            raise RuntimeError(f"Unexpected image response to {setting}")
+
+    if args.post == "menus":
+        def menu(name, **options):
+            display = dict(window_size="1280x960", resolution_scaling="native", menus="pc",
+                           bloom="strong", surface_bloom="false", high_res_text="true")
+            display.update(options)
+            if display["menus"] == "pc":
+                display["menu_open"] = ("main_menu/settings_select/player_setup/player_profile_edit/"
+                                        "video_settings/screen_effects/screen_effects_settings_screen")
+            return pair(None, label=name, **display)
+
+        base = menu("video")
+        compare_settings(base, menu("text", high_res_text="false"), "High resolution text")
+        menu("classic", menus="xbox")
+        menu("original", resolution_scaling="original")
+        menu("colour", color_depth="10")
+        menu("dither", dithering="true")
+        menu("msaa", anti_aliasing="msaa2x", color_depth="10", dithering="true")
+    elif args.post == "transitions":
+        runs = []
+        for api, exe in (("gl", args.opengl), ("vk", args.vulkan)):
+            directory = output / api
+            capture(exe, args.maps, directory, api == "vk", True, transitions=True, scene="b30",
+                    settings=b'[display]\nbloom = "default"\nsurface_bloom = true\n',
+                    display=dict(anti_aliasing="msaa2x", shader_prepare="true"))
+            visits = re.findall(rb"visit (\d+) frame (\d+) bloom (\w+) selected (\d) mask (\d)",
+                                (directory / "run.log").read_bytes())
+            states = [(step, bloom, selected, mask) for step, _, bloom, selected, mask in visits]
+            if states != [(b"0", b"default", b"1", b"1"), (b"1", b"off", b"1", b"0"),
+                          (b"4", b"default", b"1", b"1")]:
+                raise RuntimeError(f"Unexpected Bloom state {states} in {directory}")
+            images = {p.name: sha256(p.read_bytes()).digest() for p in directory.iterdir()
+                      if p.suffix in (".post", ".half", ".rgba")}
+            for step, frame, *_ in visits:
+                images[f"visit {int(step)}"] = sha256(b"".join(rgb(directory / f"frame{int(frame):05}.bmp"))).digest()
+            masks = sorted(directory.glob("*-mask-*.post"))
+            if len(masks) != 2 or not any(masks[0].read_bytes()) or masks[0].read_bytes() == masks[1].read_bytes():
+                raise RuntimeError(f"Missing or stale mask after a map change in {directory}")
+            runs.append(images)
+        left, right = runs
+        if left != right:
+            changed = [k for k in sorted(left.keys() | right.keys()) if left.get(k) != right.get(k)]
+            raise RuntimeError(f"Map transitions differ in {changed}")
+        print("Map transitions matched", len(left), "images")
+    elif args.post == "settings":
+        def saved(value):
+            return f"[display]\nbloom = {value}\nsurface_bloom = true\n".encode()
+
+        on = dict(bloom="default", surface_bloom="true")
+        off = dict(bloom="off", surface_bloom="true")
+        active = pair("b30", **on)
+        disabled = pair("b30", **off)
+        compare_settings(active, disabled, "Bloom")
+        for value, expected, reference in (("true", on, active), ("false", off, disabled)):
+            legacy = pair("b30", label=f"legacy-{value}", settings=saved(value), effective=expected)
+            override = pair("b30", label=f"override-{value}", settings=saved("true" if value == "false" else "false"),
+                            effective=expected, bloom=value)
+            if legacy != reference or override != reference:
+                raise RuntimeError(f"Incorrect boolean Bloom setting for {value}")
+        changed = pair("b30", label="cycle", settings=saved('"default"'), effective=on, cycle=True)
+        if changed["frame 60"] != disabled["frame 60"] or any(
+                changed[k] != active[k] for k in active if k not in ("frame 60", "visibility")):
+            raise RuntimeError("Bloom or AA state survived a settings change")
+        for api in ("gl", "vk"):
+            restored = (output / f"cycle-{api}" / "saved.toml").read_bytes()
+            if pair("b30", label=f"restart-{api}", settings=restored, effective=on) != active:
+                raise RuntimeError(f"Settings did not survive a restart after {api}")
+    elif args.post == "filtering":
+        pair("bloodgulch", label="weapon-and-radar", still=True)
+        previous = pair("bloodgulch", anisotropic_filtering="0")
+        for level in ("2", "4", "8", "16"):
+            current = pair("bloodgulch", anisotropic_filtering=level)
+            compare_settings(previous, current, f"{level}x anisotropic filtering")
+            previous = current
+        pair("b30", anisotropic_filtering="16", bloom="default", surface_bloom="true")
+    elif args.post == "bloom":
+        for hdr in ("false", "true"):
+            strengths = [set(), set()]
+            for bloom in ("off", "default", "strong", "stronger"):
+                off, on = [pair("b30", hdr=hdr, bloom=bloom, surface_bloom=s) for s in ("false", "true")]
+                compare_settings(off, on, f"Surface Bloom with Bloom {bloom} and HDR {hdr}", bloom != "off")
+                for seen, run in zip(strengths, (off, on)):
+                    seen.add(run["frame 100"])
+            if any(len(seen) != 4 for seen in strengths):
+                raise RuntimeError(f"Indistinguishable Bloom strengths with HDR {hdr}")
+        off, on = [pair("beavercreek", bloom="default", surface_bloom=s) for s in ("false", "true")]
+        compare_settings(off, on, "Surface Bloom on an ineligible surface", False)
+    elif args.post == "colour":
+        pair("b30", color_depth="10")
+        pair("b30", dithering="true", bloom="default", surface_bloom="true")
+        for curve in ("neutral", "reinhard", "aces", "gt7"):
+            pair("b30", hdr="true", hdr_tone_mapping=curve, bloom="strong", surface_bloom="true")
+        for exposure in ("0.25", "4.0"):
+            pair("b30", hdr="true", hdr_exposure=exposure, bloom="stronger")
+        pair("b30", hdr="true", hdr_output="true")
+    else:
+        base = pair("b30", anti_aliasing="off", bloom="default", surface_bloom="true")
+        for aa in ("fxaa", "smaa", "ssaa2x", "msaa2x", "msaa4x", "msaa8x"):
+            run = pair("b30", anti_aliasing=aa, bloom="default", surface_bloom="true")
+            if base["seeds"] != run["seeds"] or base["window"] == run["window"]:
+                raise RuntimeError(f"Invalid AA control or no visible change with {aa}")
+        pair("bloodgulch", 2, anti_aliasing="smaa", bloom="default", surface_bloom="true")
+        pair("bloodgulch", 2, anti_aliasing="msaa4x")
+        # At this width an uneven two-sample resolve shows up every
+        # fifth column. Check the full image, including partially covered edges.
+        native = dict(anti_aliasing="msaa2x", window_size="2560x1440", resolution_scaling="native")
+        pair("b30", label="msaa2x-native", **native)
+        pair("b30", label="msaa2x-native-deep", color_depth="10", dithering="true",
+             bloom="default", surface_bloom="true", **native)
+        pair("b30", label="msaa2x-native-hdr", hdr="true", **native)
+        pair("b30", anti_aliasing="msaa4x", reversed_depth="false")
+        pair("b30", anti_aliasing="msaa4x", bloom="default", surface_bloom="true", hdr="true")
+        pair("b30", anti_aliasing="msaa4x", bloom="default", surface_bloom="true", dithering="true")
+        pair("b30", anti_aliasing="msaa2x", bloom="default", surface_bloom="true", dithering="true",
+             color_depth="10")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     mode = parser.add_mutually_exclusive_group()
@@ -398,6 +731,9 @@ def main():
     mode.add_argument("--spots", choices=("hard", "fast", "pcss"), help="Compare fixtures and the flashlight")
     mode.add_argument("--sun", choices=("hard", "fast", "pcss"), help="Compare near and distant sun shadows")
     mode.add_argument("--scope", choices=("hard", "fast", "pcss"), help="Pan into and out of a scoped view")
+    mode.add_argument("--cache", action="store_true", help="Check Vulkan pipeline cache reuse and recovery")
+    mode.add_argument("--post", choices=("bloom", "colour", "aa", "filtering", "settings", "menus", "transitions"),
+                      help="Compare post-processing and window pixels")
     mode.add_argument("--pacing", action="store_true", help="Time 300 uncapped Blood Gulch frame intervals")
     mode.add_argument("--long-pacing", action="store_true", help="Time 6,000 intervals on faster devices")
     mode.add_argument("--transitions", action="store_true", help="Restart, unload and recover from a refused map")
@@ -410,6 +746,14 @@ def main():
     output.mkdir()
     for name in ("ui.map", "bloodgulch.map"):
         print(name, sha256((args.maps / name).read_bytes()).hexdigest())
+    if args.cache:
+        return check_cache(args, output)
+    if args.post == "menus":
+        return check_post(args, output)
+    if args.post:
+        for name in ("b30.map", "beavercreek.map") if args.post == "bloom" else ("b30.map",):
+            print(name, sha256((args.maps / name).read_bytes()).hexdigest())
+        return check_post(args, output)
     if args.effects or args.lighting or args.soft or args.spots or args.sun or args.scope:
         return check_effects(args, output)
     if args.pacing or args.long_pacing:

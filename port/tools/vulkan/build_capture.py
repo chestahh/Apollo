@@ -54,9 +54,16 @@ CAPTURE = """{
 
             /* Wait for the new scene's clock. A fade can leave the
             old scene drawing for several more ticks. */
-            if (tick == 60 && previous != tick && !feedback)
+            if (tick == (getenv("HALO_CAPTURE_POST") ? 110 : 60) && previous != tick && !feedback)
             {
                 platform_log("transition %d menu %d", step, game_time_menu_scene());
+                if (getenv("HALO_CAPTURE_POST") && !game_time_menu_scene())
+                {
+                    platform_log("visit %d frame %lu bloom %s selected %d mask %d", step, device.frame,
+                        config_string("display.bloom"), config_boolean("display.surface_bloom"), (int)surface_bloom_enabled);
+                    screenshot_every = 1;
+                    if (step < 2 && !config_write("display.bloom", step ? "default" : "off")) abort();
+                }
                 switch (step++)
                 {
                 case 0: main_reset_map(); break;
@@ -71,10 +78,23 @@ CAPTURE = """{
         }
         else
         {
+            /* Without a shot the weapon stays still through the radar sweep. */
+            if ((tick == 64 || tick == 92) && getenv("HALO_CAPTURE_POST") && !getenv("HALO_CAPTURE_FIRE"))
+            {
+                platform_log("still %lu tick %ld seeds %08lx %08lx", device.frame, tick,
+                    get_random_seed(), *get_global_local_random_seed_address());
+                screenshot_every = 1;
+            }
             if (tick == 60 || tick == 100 || tick == 140 || (tick < 0 && feedback && ++loading <= 2))
             {
                 platform_log("capture %lu tick %ld seeds %08lx %08lx feedback %d", device.frame,
                     tick < 0 ? -loading : tick, get_random_seed(), *get_global_local_random_seed_address(), feedback);
+                /* Saving a PNG prints its timestamp over later frames. */
+                if (tick == 140 && getenv("HALO_CAPTURE_POST"))
+                {
+                    platform_log("capture MSAA samples %d", (int)anti_aliasing_samples);
+                    platform_screenshot_request();
+                }
                 screenshot_every = 1;
             }
             if (tick >= 140) platform_request_quit();
@@ -131,8 +151,18 @@ PASSES = {
 }
 
 
+POST_PASSES = {"halo_screen_bloom": "bloom", "halo_screen_tone_map": "tonemap", "halo_screen_anti_alias": "aa"}
+
+
 def effects(graph, build, scratch, vulkan):
     hooks = []
+    # A tone mapping error can disappear when AA filters the view.
+    render = Path("source/render/render.c").read_text(encoding="utf-8")
+    for call, label in POST_PASSES.items():
+        start = render.index(f"\t\t\t{call}(")
+        marker = render[start:render.index(");", start) + 2]
+        capture = f'capture_effect("{label}", rasterizer_target, render.window_index);'
+        hooks.append((marker, marker + '\n\t\t\tif (getenv("HALO_CAPTURE_POST")) ' + capture, 1))
     for call, label in PASSES.items():
         marker = f"\t\t{call};"
         capture = f'capture_effect("{label}", rasterizer_target, render.window_index);'
@@ -142,7 +172,13 @@ def effects(graph, build, scratch, vulkan):
         else:
             hooks.append((marker, marker + "\n\t\t" + capture, 1))
     graph = instrument(graph, build, scratch, "source/render/render.c", *hooks,
-                       prefix="extern void capture_effect(const char *, int, int);\n")
+                       prefix="#include <stdlib.h>\nextern void capture_effect(const char *, int, int);\n")
+    # A pending bitmap skips decal insertion and its local random draws.
+    # Wait in the capture only so the next particles have the same inputs.
+    bitmap = "TAG_BLOCK_GET_ELEMENT(&bitmap_group->bitmaps, bitmap_index, struct bitmap_data),\n"
+    graph = instrument(graph, build, scratch, "source/effects/decals.c",
+                       (bitmap + "\t\t\t\tFALSE,\n\t\t\t\tTRUE))",
+                        bitmap + "\t\t\t\tTRUE,\n\t\t\t\tTRUE))", 1))
     # Supply a known flash at the window boundary without damaging a player.
     marker = "struct render_screen_flash *screen_flash)\n{"
     flash = """
@@ -271,11 +307,46 @@ def effects(graph, build, scratch, vulkan):
                        prefix="#include <stdlib.h>\n")
     if vulkan:
         source = Path(__file__).with_name("capture_effects_vk.inl").read_text(encoding="utf-8")
-        present = "void vulkan_present(void)"
+        present = '#include "post.inl"'
+        extract = "post_draw(post_downsample, wide, highlights,"
+        combine = "bloom_blur(highlights, near_scratch, w, h, 0.009f * h);"
+        capture_source(scratch, "port/linux/vulkan/post.inl",
+                       (extract, 'if (mask) capture_post_vk("mask", mask, image->size.width, image->size.height);\n'
+                        'capture_post_vk("scene", scene, w, h);\ncapture_post_vk("extract", highlights, w, h);\n'
+                        + extract, 1),
+                       (combine, combine + '\ncapture_post_vk("near", highlights, w, h);\n'
+                        'capture_post_vk("wide", wide, ww, wh);', 1))
         graph = instrument(graph, build, scratch, "port/linux/vulkan/vulkan.c",
                            (present, source + "\n" + present, 1),
-                           ("if (present_thread && !vsync", "if (!snapshot_count && present_thread && !vsync", 1),
+                           ("struct image *back_buffer;", "struct image *back_buffer; struct snapshot *window_snapshot;", 1),
+                           ("info.imageUsage = VK_IMAGE_USAGE_TRANSFER_DST_BIT", "info.imageUsage = "
+                            "VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT", 1),
+                           ("image.newLayout = VK_IMAGE_LAYOUT_PRESENT_SRC_KHR;", "copy_window_vk(slot, &image);\n"
+                            "\timage.newLayout = VK_IMAGE_LAYOUT_PRESENT_SRC_KHR;", 2),
+                           *((f"VK_PIPELINE_STAGE_{stage}_BIT, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT,",
+                              "VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT,", 1)
+                             for stage in ("TRANSFER", "COLOR_ATTACHMENT_OUTPUT")),
+                           ("if (present_thread && !vsync", "capture_window_vk();\n"
+                            "\tif (!snapshot_count && present_thread && !vsync", 1),
                            ("if (statistics && ++presents", "save_snapshots();\n\tif (statistics && ++presents", 1))
+    else:
+        extract = "bloom_draw(extract, source_texture, post.bloom_framebuffers[_bloom_highlights],"
+        combine = "/* HDR combines these two textures"
+        graph = instrument(graph, build, scratch, "port/linux/src/xgpu_post.c",
+                           ('#include "xgpu.h"', '#include "xgpu.h"\nextern void capture_post_gl('
+                            'const char *, GLuint, unsigned, unsigned, GLenum);', 1),
+                           (extract, 'if (surface) capture_post_gl("mask", surface_bloom.texture, surface_bloom.width, '
+                            'surface_bloom.height, GL_R8);\n'
+                            'capture_post_gl("scene", post.bloom_textures[_bloom_scene], across, down, format);\n'
+                            + extract, 1),
+                           ("glViewport(0, 0, wide_width, wide_height);\n\tbloom_draw(_post_program_bloom_downsample, "
+                            "post.bloom_textures[_bloom_highlights]", 'capture_post_gl("extract", '
+                            'post.bloom_textures[_bloom_highlights], across, down, format);\n'
+                            'glViewport(0, 0, wide_width, wide_height);\n\tbloom_draw(_post_program_bloom_downsample, '
+                            'post.bloom_textures[_bloom_highlights]', 1),
+                           (combine, 'capture_post_gl("near", post.bloom_textures[_bloom_highlights], across, down, format);\n'
+                            'capture_post_gl("wide", post.bloom_textures[_bloom_wide], wide_width, wide_height, format);\n'
+                            + combine, 1))
     return graph
 
 
@@ -293,7 +364,9 @@ def main():
     output.mkdir(parents=True, exist_ok=True)
     exe = "OpenCE.exe" if windows else "opence"
     shaders = ["draw.vert.spv", "draw.frag.spv", "draw.depth.frag.spv", "shadow.vert.spv",
-               "shadow.frag.spv", "shadow.sky.frag.spv", "projector.vert.spv", "projector.frag.spv"] if vulkan else []
+               "shadow.frag.spv", "shadow.sky.frag.spv", "projector.vert.spv", "projector.frag.spv",
+               "post.vert.spv", "post.frag.spv", "draw.surface.frag.spv", "resolve.frag.spv", "average.frag.spv",
+               "draw.mask.frag.spv", "draw.mask.depth.frag.spv", "draw.mask.surface.frag.spv"] if vulkan else []
     with TemporaryDirectory(dir=output) as tmp:
         scratch = Path(tmp).resolve().relative_to(Path.cwd())
         graph = instrument(graph, build, scratch, "source/math/random_math.c",
@@ -311,10 +384,16 @@ def main():
         # Pin the focus plasma and flash phases. Leave widget timeouts and input alone.
         graph = instrument(graph, build, scratch, "source/interface/ui_widget.c",
                            ("long time = system_milliseconds();", "long time = 10000;", 1),
-                           ("widget_globals.current_system_milliseconds *", "10000UL *", 3))
+                           ("widget_globals.current_system_milliseconds *", "10000UL *", 3),
+                           ("perform_filesystem_initialization();",
+                            "perform_filesystem_initialization();\n\t\tui_widget_port_wait_for_profiles();", 1))
         graph = instrument(graph, build, scratch, "source/interface/progress_bar.c",
                            ("last_t= progress;", "progress= 0.5f;\n\tlast_t= progress;", 1),
                            ("current_time= GetTickCount();", "current_time= 10000;", 1))
+        # Finish profile enumeration before the first menu tick. Keep the
+        # Xbox menu shortcut visible when the two drivers load at different speeds.
+        graph = instrument(graph, build, scratch, "port/linux/game/menu_switch.c",
+                           ("elapsed = system_milliseconds() - menu_switch.main_menu_since;", "elapsed = 0;", 1))
         hook = 'if (screenshot_every < 0)\n\t\tscreenshot_every = config_integer("debug.screenshot_every");'
         capture = CAPTURE
         changes = []
@@ -323,7 +402,11 @@ def main():
             source = Path(__file__).with_name("capture_effects.inl").read_text(encoding="utf-8")
             write = "static void write_screenshot(struct render_target_entry *target)"
             changes.append((write, source + "\n" + write, 1))
-            capture = capture.replace("screenshot_every = 0;", "capture_visibility(tick);\n        screenshot_every = 0;")
+            if not vulkan:
+                bind = "glBindFramebuffer(GL_READ_FRAMEBUFFER, 0);"
+                changes.append((bind, bind + "\n\t\tcapture_window_gl(window_width, window_height);", 1))
+            capture = capture.replace("screenshot_every = 0;", "capture_visibility(tick);\n"
+                                      '        screenshot_every = getenv("HALO_CAPTURE_CYCLE") && capture_settings(tick);')
         graph = instrument(graph, build, scratch, "port/linux/src/d3d8_gl.c", *changes, (hook, capture, 1))
         graph = graph.replace(str(build / exe), str(output / exe))
         ninja = scratch / "capture.ninja"

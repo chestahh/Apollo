@@ -14,7 +14,8 @@ Conventions carried over from the Xbox:
 - Clip space is D3D's (depth 0..1, y down in window space). glClipControl
   (GL_UPPER_LEFT, GL_ZERO_TO_ONE) makes GL agree, so viewports, scissors and
   texture rows line up with D3D's top-left origin; the window blit at
-  Present flips the image back for display.
+  Present flips the image back for display. OpenGL ES and llvmpipe
+  instead flip Y in the vertex shader and reverse the winding.
 - Render targets and textures are identified by the physical address in
   their Data field. A texture whose data is a render target samples the GL
   render target directly (render-to-texture).
@@ -97,6 +98,9 @@ struct xgpu_capabilities xgpu_capabilities;
 OpenGL ES, which has no glClipControl: its depth from -1 would lose the
 precision near 0 that reversing gains */
 BOOL xgpu_reversed_depth;
+#ifndef HALO_GLES
+BOOL xgpu_flip_clip_y;
+#endif
 
 /* A record of the device's own (a vertex array, a render target, a
 framebuffer, a program): the renderer cannot go on without it. The web
@@ -1814,7 +1818,7 @@ int render_material_prepare_set_draw_flags(int flags)
 	{
 		memset(device.textures, 0, sizeof(device.textures));
 		if (prepare_fbo) glBindFramebuffer(GL_DRAW_FRAMEBUFFER, prepare_draw_target);
-		xgpu_gl_end_external_pass();
+		if (device.gl_ready) xgpu_gl_end_external_pass();
 	}
 	material_preparing = flags;
 	return previous;
@@ -1824,6 +1828,14 @@ int render_material_prepare_set_draw_flags(int flags)
 int render_material_prepare_mode(int enabled)
 {
 #ifndef HALO_GLES
+#ifdef HALO_VULKAN
+	if (vulkan_ready)
+	{
+		render_material_prepare_set_draw_flags(enabled);
+		if (!enabled) vulkan_finish_preparation();
+		return 1;
+	}
+#endif
 	if (!device.gl_ready) return 0;
 	material_preparing = enabled;
 	if (enabled & MATERIAL_PREPARE_SHADOWS)
@@ -1872,11 +1884,15 @@ int render_material_prepare_mode(int enabled)
 #endif
 }
 
-/* The game owns map boundaries; only this backend knows whether GL exists. */
+/* Prepare the active renderer when the game changes maps. */
 void render_prepare_map(char const *name)
 {
 #ifdef HALO_VULKAN
-	if (vulkan_ready) vulkan_reset_targets();
+	if (vulkan_ready)
+	{
+		vulkan_reset_targets();
+		vulkan_prepare_map(platform_save_root(), config_boolean("display.shader_prepare") ? name : NULL);
+	}
 #endif
 #ifndef HALO_GLES
 	prepare_spot_models = FALSE;
@@ -1892,6 +1908,9 @@ void render_prepare_map(char const *name)
 
 void render_prepare_end(void)
 {
+#ifdef HALO_VULKAN
+	if (vulkan_ready) vulkan_prepare_end();
+#endif
 #ifndef HALO_GLES
 	prepare_spot_models = FALSE;
 	if (device.gl_ready)
@@ -2784,7 +2803,7 @@ struct xgpu_render_target *xgpu_render_target_find(unsigned long data)
 
 /* the framebuffer of these textures, or with renderbuffers, of these
 multisampled renderbuffers (render_target_multisample) */
-static GLuint framebuffer_find(GLuint color, GLuint depth, BOOL renderbuffers, GLuint sample_depth)
+static GLuint framebuffer_find(GLuint color, GLuint depth, BOOL renderbuffers, GLuint sample_color, GLuint sample_depth)
 {
 	struct framebuffer_entry *entry, **link;
 	GLenum draw_buffer = color ? GL_COLOR_ATTACHMENT0 : GL_NONE;
@@ -2809,6 +2828,11 @@ static GLuint framebuffer_find(GLuint color, GLuint depth, BOOL renderbuffers, G
 	glBindFramebuffer(GL_FRAMEBUFFER, entry->framebuffer);
 	if (renderbuffers)
 	{
+#ifndef HALO_GLES
+		if (sample_color)
+			glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D_MULTISAMPLE, sample_color, 0);
+		else
+#endif
 		if (color)
 			glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_RENDERBUFFER, color);
 #ifndef HALO_GLES
@@ -2837,25 +2861,28 @@ static GLuint framebuffer_find(GLuint color, GLuint depth, BOOL renderbuffers, G
 
 static GLuint framebuffer_get(GLuint color, GLuint depth)
 {
-	return framebuffer_find(color, depth, FALSE, 0);
+	return framebuffer_find(color, depth, FALSE, 0, 0);
 }
 
-static GLuint multisample_framebuffer(GLuint color, struct xgpu_render_target *depth)
+static GLuint multisample_framebuffer(struct xgpu_render_target *color, struct xgpu_render_target *depth)
 {
-	GLuint sample_depth = 0;
+	GLuint sample_color = 0, sample_depth = 0;
 #ifndef HALO_GLES
+	if (color) sample_color = color->sample_color;
 	if (depth) sample_depth = depth->sample_depth;
 #endif
-	return framebuffer_find(color, depth ? depth->multisample : 0, TRUE, sample_depth);
+	return framebuffer_find(color ? color->multisample : 0, depth ? depth->multisample : 0,
+		TRUE, sample_color, sample_depth);
 }
 
 #ifndef HALO_GLES
 static void framebuffers_forget(GLuint attachment, BOOL renderbuffers);
 static void sample_views_dispose(struct xgpu_render_target *target)
 {
+	if (target->sample_color) glDeleteTextures(1, &target->sample_color);
 	if (target->sample_stencil) glDeleteTextures(1, &target->sample_stencil);
 	if (target->sample_depth) glDeleteTextures(1, &target->sample_depth);
-	target->sample_stencil = target->sample_depth = 0;
+	target->sample_color = target->sample_stencil = target->sample_depth = 0;
 	target->sample_views_failed = FALSE;
 }
 #endif
@@ -2891,8 +2918,8 @@ static void render_target_resolve(struct xgpu_render_target *target)
 		return;
 	target->unresolved = FALSE;
 	/* (both found first: making a framebuffer binds it) */
-	read = target->depth ? multisample_framebuffer(0, target) :
-		multisample_framebuffer(target->multisample, NULL);
+	read = target->depth ? multisample_framebuffer(NULL, target) :
+		multisample_framebuffer(target, NULL);
 	draw = target->depth ? framebuffer_get(0, target->texture) : framebuffer_get(target->texture, 0);
 	glBindFramebuffer(GL_READ_FRAMEBUFFER, read);
 	glBindFramebuffer(GL_DRAW_FRAMEBUFFER, draw);
@@ -2902,6 +2929,35 @@ static void render_target_resolve(struct xgpu_render_target *target)
 		target->depth ? GL_DEPTH_BUFFER_BIT | GL_STENCIL_BUFFER_BIT : GL_COLOR_BUFFER_BIT, GL_NEAREST);
 	xgpu_gl_state_invalidate();
 }
+
+#ifndef HALO_GLES
+/* NVIDIA can merge nearby colours in a multisampled attachment before
+   the resolve. A fixed view can then change by a level between frames.
+   Integer storage keeps each sample intact. The attachment still has
+   the original format, so blending and the resolve are unchanged. */
+static void multisample_color(struct xgpu_render_target *target, int samples)
+{
+	const char *vendor = (const char *)glGetString(GL_VENDOR);
+	GLenum storage = target->format == GL_RGBA8 ? GL_RGBA8UI : GL_RGBA16UI;
+	GLuint image;
+	GLint maximum = 0;
+
+	if (!vendor || strcmp(vendor, "NVIDIA Corporation")) return;
+	glGetIntegerv(GL_MAX_INTEGER_SAMPLES, &maximum);
+	if (maximum < samples) return;
+	glGenTextures(1, &image);
+	glBindTexture(GL_TEXTURE_2D_MULTISAMPLE, image);
+	glTexStorage2DMultisample(GL_TEXTURE_2D_MULTISAMPLE, samples, storage, target->gl_width, target->gl_height, GL_TRUE);
+	glGenTextures(1, &target->sample_color);
+	glTextureView(target->sample_color, GL_TEXTURE_2D_MULTISAMPLE, image, target->format, 0, 1, 0, 1);
+	glDeleteTextures(1, &image);
+	if (glGetError() != GL_NO_ERROR)
+	{
+		glDeleteTextures(1, &target->sample_color);
+		target->sample_color = 0;
+	}
+}
+#endif
 
 /* a target's renderbuffer with these samples a pixel (0: none, its storage
 a pixel, the renderbuffer kept for the framebuffers made of it): its pixels
@@ -2915,20 +2971,28 @@ static void render_target_multisample(struct xgpu_render_target *target, int sam
 		return;
 	render_target_resolve(target);
 #ifndef HALO_GLES
-	if (target->sample_depth) framebuffers_forget(target->multisample, TRUE);
+	/* The new count can allow a texture view where the old count
+	   required a renderbuffer. Both use the same cache key. */
+	if (target->multisample) framebuffers_forget(target->multisample, TRUE);
 	sample_views_dispose(target);
 #endif
 	if (!target->multisample)
 		glGenRenderbuffers(1, &target->multisample);
-	glBindRenderbuffer(GL_RENDERBUFFER, target->multisample);
-	glRenderbufferStorageMultisample(GL_RENDERBUFFER, samples, target->format,
-		samples ? (GLsizei)target->gl_width : 1, samples ? (GLsizei)target->gl_height : 1);
-	glBindRenderbuffer(GL_RENDERBUFFER, 0);
+#ifndef HALO_GLES
+	if (samples && !target->depth) multisample_color(target, samples);
+	if (!target->sample_color)
+#endif
+	{
+		glBindRenderbuffer(GL_RENDERBUFFER, target->multisample);
+		glRenderbufferStorageMultisample(GL_RENDERBUFFER, samples, target->format,
+			samples ? (GLsizei)target->gl_width : 1, samples ? (GLsizei)target->gl_height : 1);
+		glBindRenderbuffer(GL_RENDERBUFFER, 0);
+	}
 	target->samples = samples;
 	if (!samples)
 		return;
-	draw = target->depth ? multisample_framebuffer(0, target) :
-		multisample_framebuffer(target->multisample, NULL);
+	draw = target->depth ? multisample_framebuffer(NULL, target) :
+		multisample_framebuffer(target, NULL);
 #ifdef HALO_GLES
 	/* (ES blits into no multisampled framebuffer: it is cleared instead. A
 	change of the setting is taken up between frames, and the frame clears
@@ -3018,7 +3082,7 @@ static BOOL bind_targets(BOOL *has_depth)
 		render_target_multisample(&depth->target, samples);
 	if (samples)
 	{
-		state_framebuffer(multisample_framebuffer(color ? color->target.multisample : 0,
+		state_framebuffer(multisample_framebuffer(color ? &color->target : NULL,
 			depth ? &depth->target : NULL));
 		if (color)
 			color->target.unresolved = TRUE;
@@ -3195,14 +3259,23 @@ void halo_hdr_calibration_show(int pattern, int paper_white, int peak_brightness
 	hdr_calibration.peak_brightness = hdr_nits(peak_brightness, 250, 10000);
 }
 
+static void hdr_calibration_fill(const GLint corners[4], const float color[3], const float ring[4])
+{
+#ifdef HALO_VULKAN
+	vulkan_fill(corners, color, ring);
+#else
+	xgpu_post_fill(corners, color, ring);
+#endif
+}
+
 /* a rectangle of the menus' 640 by 480 units (the screen's middle, as the
 menus are drawn) as corners in the window, row 0 at the bottom, where the
 back buffer is drawn at window's x, y, width and height */
-static void hdr_calibration_place(const struct render_target_entry *back_buffer, const int window[4], float left,
+static void hdr_calibration_place(int width, int height, const int window[4], float left,
 	float top, float right, float bottom, GLint corners[4])
 {
-	float across = (float)window[2] / (float)back_buffer->target.width;
-	float down = (float)window[3] / (float)back_buffer->target.height;
+	float across = (float)window[2] / (float)width;
+	float down = (float)window[3] / (float)height;
 	float offset = (float)(halo_screen_width() - 640) / 2.0f;
 
 	corners[0] = window[0] + (GLint)((left + offset) * across + 0.5f);
@@ -3213,25 +3286,25 @@ static void hdr_calibration_place(const struct render_target_entry *back_buffer,
 
 /* a square, and a ring in it, of the menus' units: its left and top, the
 square's colour and the ring's (scRGB) */
-static void hdr_calibration_square(const struct render_target_entry *back_buffer, const int window[4], float left,
+static void hdr_calibration_square(int width, int height, const int window[4], float left,
 	float top, float square_color, float ring_color)
 {
 	/* (the square's side, and the ring's radii) */
 	const float SIDE = 180.0f, OUTER = 62.0f, INNER = 42.0f;
-	float down = (float)window[3] / (float)back_buffer->target.height;
+	float down = (float)window[3] / (float)height;
 	float color[3], ring[4];
 	GLint corners[4];
 
-	hdr_calibration_place(back_buffer, window, left, top, left + SIDE, top + SIDE, corners);
+	hdr_calibration_place(width, height, window, left, top, left + SIDE, top + SIDE, corners);
 	color[0] = color[1] = color[2] = square_color;
 	ring[0] = ring[1] = ring[2] = ring[3] = 0.0f;
-	xgpu_post_fill(corners, color, ring);
+	hdr_calibration_fill(corners, color, ring);
 	color[0] = color[1] = color[2] = ring_color;
 	ring[0] = (float)(corners[0] + corners[2]) / 2.0f;
 	ring[1] = (float)(corners[1] + corners[3]) / 2.0f;
 	ring[2] = OUTER * down;
 	ring[3] = INNER * down;
-	xgpu_post_fill(corners, color, ring);
+	hdr_calibration_fill(corners, color, ring);
 }
 
 /* the calibration screen's pattern, over its menus, between its rows and
@@ -3241,7 +3314,7 @@ once the square is as bright as the display goes. Paper white's: a grey
 scale up to white at the paper white shown, as the menus' white then is,
 beside a square of that white with a ring in it at the peak, the light past
 white. */
-static void hdr_calibration_draw(const struct render_target_entry *back_buffer, const int window[4])
+static void hdr_calibration_draw(int width, int height, const int window[4])
 {
 	/* (scRGB, 1.0 at 80 nits) */
 	const float BRIGHTEST = 10000.0f / 80.0f;
@@ -3250,7 +3323,7 @@ static void hdr_calibration_draw(const struct render_target_entry *back_buffer, 
 
 	if (hdr_calibration.pattern == HDR_CALIBRATION_PEAK)
 	{
-		hdr_calibration_square(back_buffer, window, 230.0f, 146.0f, peak, BRIGHTEST);
+		hdr_calibration_square(width, height, window, 230.0f, 146.0f, peak, BRIGHTEST);
 	}
 	else
 	{
@@ -3264,28 +3337,40 @@ static void hdr_calibration_draw(const struct render_target_entry *back_buffer, 
 
 			/* (the menus' values are gamma encoded, as the presentation's) */
 			color[0] = color[1] = color[2] = powf((float)(grey + 1) / (float)GREYS, 2.2f) * paper;
-			hdr_calibration_place(back_buffer, window, 100.0f + 26.0f * (float)grey, 166.0f,
+			hdr_calibration_place(width, height, window, 100.0f + 26.0f * (float)grey, 166.0f,
 				100.0f + 26.0f * (float)(grey + 1), 306.0f, corners);
-			xgpu_post_fill(corners, color, ring);
+			hdr_calibration_fill(corners, color, ring);
 		}
-		hdr_calibration_square(back_buffer, window, 360.0f, 146.0f, paper, peak);
+		hdr_calibration_square(width, height, window, 360.0f, 146.0f, paper, peak);
 	}
 }
 
 static BOOL bloom_active;
 static BOOL surface_bloom_enabled;
 static unsigned char surface_bloom_lightmap;
+#ifdef HALO_VULKAN
+static unsigned vulkan_surface(const D3DSurface *surface);
+static float vulkan_bloom_gain;
+#endif
 
 void halo_surface_bloom_lightmap(int sand)
 {
+#ifndef HALO_VULKAN
 	struct render_target_entry *entry;
 	BOOL has_depth;
+#endif
 
 	if (!surface_bloom_enabled || !bloom_active || material_preparing)
 		return;
 	if (!surface_bloom_lightmap)
 	{
 		/* Don't allocate or clear a mask until the first sand draw in this view. */
+#ifdef HALO_VULKAN
+		if (!sand || !device.render_target || device.render_target->Data != device.back_buffer.Data ||
+			!device.depth_stencil || !device.depth_stencil->Data)
+			return;
+		surface_bloom_enabled = vulkan_surface_begin(vulkan_surface(device.render_target));
+#else
 		if (!sand || !device.render_target || device.render_target->Data != device.back_buffer.Data ||
 			!bind_targets(&has_depth) || !has_depth)
 			return;
@@ -3293,6 +3378,7 @@ void halo_surface_bloom_lightmap(int sand)
 		surface_bloom_enabled = entry && xgpu_post_surface_bloom_begin(gl_state.framebuffer,
 			entry->target.gl_width, entry->target.gl_height, entry->target.samples);
 		xgpu_gl_state_invalidate();
+#endif
 		if (!surface_bloom_enabled)
 			return;
 	}
@@ -3303,8 +3389,12 @@ void halo_surface_bloom_end(void)
 {
 	if (surface_bloom_lightmap)
 	{
+#ifdef HALO_VULKAN
+		vulkan_surface_end();
+#else
 		xgpu_post_surface_bloom_end(surface_bloom_enabled);
 		xgpu_gl_state_invalidate();
+#endif
 		surface_bloom_lightmap = _surface_bloom_none;
 	}
 }
@@ -3322,15 +3412,26 @@ static void hdr_read(void)
 #ifndef HALO_GLES
 	BOOL dithering;
 #endif
+#ifndef HALO_VULKAN
 	struct render_target_entry *entry;
 	GLenum format = back_buffer_format();
+#endif
 	int value;
 
-	if (!device.gl_ready || (hdr.read && hdr.read_at == config_changes()))
+	if (!xgpu_texture_ready())
 		return;
+#ifdef HALO_VULKAN
+	if (hdr.float_window != (vulkan_window_bits() == 16) || hdr.ten_bit_window != (vulkan_window_bits() == 10))
+		hdr.read = FALSE;
+#endif
+	if (hdr.read && hdr.read_at == config_changes()) return;
 	if (!hdr.read)
 	{
-#ifdef HALO_GLES
+#ifdef HALO_VULKAN
+		hdr.float_window = vulkan_window_bits() == 16;
+		hdr.ten_bit_window = vulkan_window_bits() == 10;
+		hdr.window_steps = hdr.ten_bit_window ? 1023.0f : 255.0f;
+#elif defined(HALO_GLES)
 		glGetInternalformativ(GL_RENDERBUFFER, GL_RGBA16F, GL_SAMPLES, 1, &hdr.maximum_samples);
 #else
 		GLint component_type = GL_NONE, bits = 0;
@@ -3365,7 +3466,12 @@ static void hdr_read(void)
 #ifdef HALO_GLES
 	supported = xgpu_capabilities.color_buffer_half_float;
 #endif
+#ifdef HALO_VULKAN
+	supported = vulkan_hdr_supported();
+	active = wanted && supported;
+#else
 	active = wanted && supported && xgpu_post_prepare_hdr();
+#endif
 	bloom_active = FALSE;
 	bloom = config_string("display.bloom");
 	if (!strcmp(bloom, "stronger"))
@@ -3374,6 +3480,12 @@ static void hdr_read(void)
 		bloom_strength = 1.25f;
 	else
 		bloom_strength = !strcmp(bloom, "default") ? 1.0f : 0.0f;
+#ifdef HALO_VULKAN
+	vulkan_bloom_gain = (active ? 0.18f : 0.95f) * bloom_strength;
+	bloom_active = bloom_strength > 0;
+	surface_bloom_enabled = bloom_active && config_boolean("display.surface_bloom");
+	if (!bloom_active) vulkan_bloom_reset();
+#else
 	if (bloom_strength > 0.0f)
 	{
 		bloom_active = xgpu_post_prepare_bloom(active, bloom_strength);
@@ -3383,6 +3495,7 @@ static void hdr_read(void)
 		xgpu_post_prepare_surface_bloom(active);
 	if (!surface_bloom_enabled)
 		xgpu_post_surface_bloom_dispose();
+#endif
 	/* (logged as it changes) */
 	if (active != hdr.active || wanted != hdr.wanted ||
 		(active && (value != hdr.tone_mapping.curve || (float)exposure != hdr.tone_mapping.exposure)))
@@ -3403,11 +3516,15 @@ static void hdr_read(void)
 	hdr.active = active;
 #ifndef HALO_GLES
 	/* (a floating-point window has no steps to dither to) */
-	dithering = config_boolean("display.dithering") && !hdr.float_window && xgpu_post_prepare_hdr();
+	dithering = config_boolean("display.dithering") && !hdr.float_window;
+#ifndef HALO_VULKAN
+	if (dithering) dithering = xgpu_post_prepare_hdr();
+#endif
 	if (dithering != hdr.dithering)
 		platform_log("display: dithering %s (%d-bit window)", dithering ? "on" : "off", hdr.window_steps > 255.0f ? 10 : 8);
 	hdr.dithering = dithering;
 #endif
+#ifndef HALO_VULKAN
 	if (back_buffer_format() == format)
 		return;
 	for (entry = render_targets; entry; entry = entry->next)
@@ -3424,6 +3541,7 @@ static void hdr_read(void)
 	xgpu_gl_state_invalidate();
 	/* (multisampling's samples, which may be fewer for half floats) */
 	anti_aliasing_prepare();
+#endif
 }
 
 /* ---------- device creation */
@@ -3613,6 +3731,10 @@ static BOOL gl_initialize(void)
 		long every = config_integer("debug.gpu_flush_draws");
 		const char *renderer = (const char *)glGetString(GL_RENDERER);
 
+		/* llvmpipe includes the bottom edge with an upper-left clip
+		origin. Use the ES winding and Y transform for Direct3D's top
+		edge rule, including ties at individual MSAA sample positions. */
+		xgpu_flip_clip_y = renderer && strstr(renderer, "llvmpipe");
 		if (every < 0)
 			every = renderer && strstr(renderer, "Mesa Intel") ? 3 : 0;
 		if (every > 0)
@@ -3688,6 +3810,13 @@ static void anti_aliasing_prepare(void)
 {
 	int mode;
 
+#ifdef HALO_VULKAN
+	if (vulkan_ready && anti_aliasing_value >= 0)
+	{
+		anti_aliasing_samples = vulkan_prepare_samples(anti_aliasing_values[anti_aliasing_value].samples);
+		return;
+	}
+#endif
 	if (!device.gl_ready || anti_aliasing_value < 0)
 		return;
 	mode = anti_aliasing_values[anti_aliasing_value].mode;
@@ -3874,6 +4003,14 @@ HRESULT WINAPI Direct3D_CreateDevice(UINT adapter, D3DDEVTYPE device_type, void 
 			vulkan_ready = platform_video_initialize(width, height);
 			if (vulkan_ready)
 			{
+				stats_log_set_renderer("Vulkan", vulkan_device_name());
+				if (config_boolean("display.shader_cache")) vulkan_open_cache(platform_save_root());
+				maximum_target_size = vulkan_limit(0);
+				vulkan_depth_mode(xgpu_reversed_depth);
+				if (anti_aliasing_value < 0) anti_aliasing_read();
+				else anti_aliasing_prepare();
+				/* Loading can draw before the first frame update. */
+				hdr_read();
 				for (index = 0; index < XGPU_VERTEX_ATTRIBUTE_COUNT; index++)
 					device.attributes[index][3] = 1.0f;
 				memory_watch_initialize();
@@ -3965,7 +4102,7 @@ int halo_scoreboard_pointer_update(int offered, struct halo_ui_pointer *pointer)
 	struct platform_ui_pointer state;
 
 	memset(pointer, 0, sizeof(*pointer));
-	if (!platform_scoreboard_pointer(offered != 0, &state) || !device.gl_ready)
+	if (!platform_scoreboard_pointer(offered != 0, &state) || !xgpu_texture_ready())
 		return 0;
 	ui_point_from_window_on(state.x, state.y, FALSE, &pointer->x, &pointer->y);
 	ui_point_from_window_on(state.click_x, state.click_y, FALSE, &pointer->click_x, &pointer->click_y);
@@ -4405,7 +4542,7 @@ HRESULT WINAPI D3DDevice_EndVisibilityTest(DWORD index)
 	/* (numbered whether its count will come or not) */
 	test = ++device.visibility_ended[index];
 #ifdef HALO_VULKAN
-	vulkan_visibility_end(index, test, target_scale[0] * target_scale[1]);
+	vulkan_visibility_end(index, test, target_scale[0] * target_scale[1] * (float)target_samples);
 	return S_OK;
 #endif
 #ifdef HALO_GLES
@@ -6442,6 +6579,9 @@ static void apply_raster_state(BOOL has_depth)
 	if (memcmp(gl_state.viewport, viewport, sizeof(viewport)))
 	{
 		memcpy(gl_state.viewport, viewport, sizeof(viewport));
+#ifndef HALO_GLES
+		if (xgpu_flip_clip_y) glClipControl(GL_LOWER_LEFT, GL_ZERO_TO_ONE);
+#endif
 		glViewport(viewport[0], viewport[1], viewport[2], viewport[3]);
 	}
 	/* the game never issues a scissor rectangle, and the NV2A scissor register
@@ -6535,13 +6675,7 @@ static void apply_raster_state(BOOL has_depth)
 	state_enable(&gl_state.cull_face, GL_CULL_FACE, rs[D3DRS_CULLMODE] != D3DCULL_NONE);
 	if (rs[D3DRS_CULLMODE] != D3DCULL_NONE)
 	{
-#ifdef HALO_GLES
-		/* the vertex shader flips y in clip space, which (unlike desktop
-		GL's upper-left clip origin) also flips the winding */
-		GLenum front_face = rs[D3DRS_FRONTFACE] == D3DFRONT_CCW ? GL_CW : GL_CCW;
-#else
-		GLenum front_face = rs[D3DRS_FRONTFACE] == D3DFRONT_CCW ? GL_CCW : GL_CW;
-#endif
+		GLenum front_face = (rs[D3DRS_FRONTFACE] == D3DFRONT_CCW) != xgpu_flip_clip_y ? GL_CCW : GL_CW;
 		GLenum cull_mode = rs[D3DRS_CULLMODE] == rs[D3DRS_FRONTFACE] ? GL_FRONT : GL_BACK;
 
 		if (gl_state.front_face != front_face)
@@ -7204,9 +7338,21 @@ static struct program_entry *prepare_draw(BOOL immediate)
 	return entry;
 }
 
+#ifdef HALO_VULKAN
+static void vulkan_material_draw(void);
+#endif
+
 void render_material_prepare_draw(void)
 {
-	if (material_preparing) prepare_draw(FALSE);
+	if (!material_preparing) return;
+#ifdef HALO_VULKAN
+	if (vulkan_ready)
+	{
+		vulkan_material_draw();
+		return;
+	}
+#endif
+	prepare_draw(FALSE);
 }
 
 /* ---------- tracing (debug.gpu_trace_frame) */
@@ -9630,11 +9776,20 @@ void WINAPI D3DDevice_Clear(DWORD count, CONST D3DRECT *rectangles, DWORD flags,
 
 int halo_screen_bloom_active(void)
 {
-	return bloom_active && device.gl_ready;
+	return bloom_active && xgpu_texture_ready();
 }
 
 void halo_screen_bloom(short x0, short y0, short x1, short y1)
 {
+#ifdef HALO_VULKAN
+	GLint corners[4];
+	unsigned target;
+
+	if (!bloom_active || !vulkan_ready) return;
+	target = vulkan_screen_view(corners, x0, y0, x1, y1);
+	if (!target) return;
+	bloom_active = vulkan_bloom(target, corners, vulkan_bloom_gain);
+#else
 	struct render_target_entry *entry;
 	struct xgpu_render_target *target;
 	GLuint destination;
@@ -9651,7 +9806,7 @@ void halo_screen_bloom(short x0, short y0, short x1, short y1)
 	corners[2] = scaled_pixel(x1, target->scale[0]);
 	corners[3] = scaled_pixel(y1, target->scale[1]);
 	render_target_resolve(target);
-	destination = target->samples ? multisample_framebuffer(target->multisample, NULL) : framebuffer_get(target->texture, 0);
+	destination = target->samples ? multisample_framebuffer(target, NULL) : framebuffer_get(target->texture, 0);
 	if (!xgpu_post_bloom(target->texture, destination, target->gl_width, target->gl_height, corners,
 		target->format, hdr.active))
 		bloom_active = FALSE;
@@ -9659,6 +9814,7 @@ void halo_screen_bloom(short x0, short y0, short x1, short y1)
 		target->unresolved = TRUE;
 	glBindVertexArray(device.vertex_array);
 	xgpu_gl_state_invalidate();
+#endif
 }
 
 /* display.anti_aliasing's pass over a window's 3D view, before the HUD and
@@ -9666,6 +9822,16 @@ menus are drawn over it (source/render/render.c); the window's bounds in the
 game's units of the screen */
 void halo_screen_anti_alias(short x0, short y0, short x1, short y1)
 {
+#ifdef HALO_VULKAN
+	GLint corners[4];
+	int mode = anti_aliasing();
+	unsigned target;
+
+	if (!vulkan_ready || (mode != _anti_aliasing_fxaa && mode != _anti_aliasing_smaa)) return;
+	target = vulkan_screen_view(corners, x0, y0, x1, y1);
+	if (!target) return;
+	vulkan_anti_alias(target, corners, mode == _anti_aliasing_smaa ? xgpu_post_smaa_lookup : NULL);
+#else
 	struct render_target_entry *target;
 	GLint corners[4];
 	int mode = anti_aliasing();
@@ -9686,6 +9852,7 @@ void halo_screen_anti_alias(short x0, short y0, short x1, short y1)
 		target->target.format, target->target.gl_width, target->target.gl_height, corners);
 	glBindVertexArray(device.vertex_array);
 	xgpu_gl_state_invalidate();
+#endif
 }
 
 /* display.hdr's tone mapping of a window's 3D view, before the HUD and
@@ -9694,6 +9861,20 @@ then finds the edges the display shows); in place, into the multisampled
 renderbuffer with multisampling */
 void halo_screen_tone_map(short x0, short y0, short x1, short y1)
 {
+#ifdef HALO_VULKAN
+	int view[4];
+	float tone[4];
+	unsigned target;
+
+	if (!vulkan_ready || !hdr.active) return;
+	target = vulkan_screen_view(view, x0, y0, x1, y1);
+	if (!target) return;
+	tone[0] = (float)hdr.tone_mapping.curve;
+	tone[1] = hdr.tone_mapping.exposure;
+	tone[2] = hdr.tone_mapping.peak;
+	tone[3] = hdr.tone_mapping.paper;
+	vulkan_tone_map(target, view, bloom_active ? vulkan_bloom_gain : 0, tone);
+#else
 	struct render_target_entry *target;
 	GLuint source, destination;
 	GLint corners[4];
@@ -9710,7 +9891,7 @@ void halo_screen_tone_map(short x0, short y0, short x1, short y1)
 	render_target_resolve(&target->target);
 	/* (both found first: making a framebuffer binds it) */
 	source = framebuffer_get(target->target.texture, 0);
-	destination = target->target.samples ? multisample_framebuffer(target->target.multisample, NULL) : source;
+	destination = target->target.samples ? multisample_framebuffer(&target->target, NULL) : source;
 	if (xgpu_post_tone_map(source, target->target.texture, destination, target->target.gl_width,
 		target->target.gl_height, corners, &hdr.tone_mapping, bloom_active) && target->target.samples)
 	{
@@ -9718,6 +9899,7 @@ void halo_screen_tone_map(short x0, short y0, short x1, short y1)
 	}
 	glBindVertexArray(device.vertex_array);
 	xgpu_gl_state_invalidate();
+#endif
 }
 
 /* the blur of a shadow map larger than the Xbox's (rasterizer_shadow_convolve):
@@ -9769,18 +9951,16 @@ int halo_shadow_map_blur(const void *source, const void *destination)
 #ifndef HALO_GLES
 /* the screenshot key's PNG (controls.screenshot; the Android guest has none
 of the SDL calls it takes) */
-static void write_key_screenshot(struct render_target_entry *target)
+static void save_key_screenshot(SDL_Surface *surface)
 {
 	char directory[512], path[640], timestamp[32], filename[64];
 	SDL_Time now;
 	SDL_DateTime date;
-	SDL_Surface *surface = NULL;
 	unsigned int collision;
-	unsigned long width = target->target.gl_width, height = target->target.gl_height;
-	GLint framebuffer, draw_framebuffer, pack_buffer, alignment, row_length, skip_rows, skip_pixels;
-	GLenum error;
-	unsigned long row, column;
+	int row, column;
 
+	if (!surface)
+		goto failed;
 	if (snprintf(directory, sizeof(directory), "%s/screenshots", platform_data_root()) >= (int)sizeof(directory))
 	{
 		SDL_SetError("Screenshot directory path is too long");
@@ -9805,6 +9985,30 @@ static void write_key_screenshot(struct render_target_entry *target)
 		SDL_SetError("Too many screenshots with the same timestamp");
 		goto failed;
 	}
+	/* Destination alpha is scratch data in the game, not transparency. */
+	for (row = 0; row < surface->h; row++)
+	{
+		unsigned char *pixels = (unsigned char *)surface->pixels + (size_t)row * surface->pitch;
+
+		for (column = 0; column < surface->w; column++)
+			pixels[column * 4 + 3] = 0xff;
+	}
+	if (!SDL_SavePNG(surface, path))
+		goto failed;
+	console_printf(FALSE, "Saved screenshot as %s", filename);
+	return;
+
+failed:
+	console_printf(FALSE, "Screenshot failed: %.180s", SDL_GetError());
+}
+
+static void write_key_screenshot(struct render_target_entry *target)
+{
+	SDL_Surface *surface = NULL;
+	unsigned long width = target->target.gl_width, height = target->target.gl_height;
+	GLint framebuffer, draw_framebuffer, pack_buffer, alignment, row_length, skip_rows, skip_pixels;
+	GLenum error;
+
 	if (!width || !height || width > INT_MAX / 4 || height > INT_MAX)
 	{
 		SDL_SetError("Invalid screenshot dimensions");
@@ -9843,24 +10047,13 @@ static void write_key_screenshot(struct render_target_entry *target)
 		SDL_SetError("OpenGL screenshot readback failed (%04x)", (unsigned)error);
 		goto failed;
 	}
-	/* Destination alpha is scratch data in the game, not transparency. */
-	for (row = 0; row < height; row++)
-	{
-		unsigned char *pixels = (unsigned char *)surface->pixels + (size_t)row * surface->pitch;
-
-		for (column = 0; column < width; column++)
-			pixels[column * 4 + 3] = 0xff;
-	}
-	if (!SDL_SavePNG(surface, path))
-		goto failed;
+	save_key_screenshot(surface);
 	SDL_DestroySurface(surface);
-	console_printf(FALSE, "Saved screenshot as %s", filename);
 	return;
 
 failed:
 	console_printf(FALSE, "Screenshot failed: %.180s", SDL_GetError());
-	if (surface)
-		SDL_DestroySurface(surface);
+	SDL_DestroySurface(surface);
 }
 
 #endif
@@ -10349,11 +10542,15 @@ void WINAPI D3DDevice_Present(CONST RECT *source_rectangle, CONST RECT *destinat
 	if (vulkan_ready)
 	{
 		char path[512] = {0};
+		int window[4];
 
 		if (screenshot_every > 0 && device.frame % (unsigned long)screenshot_every == 0 &&
 			*config_string("debug.screenshot_directory"))
 			snprintf(path, sizeof(path), "%s/frame%05lu.bmp", config_string("debug.screenshot_directory"), device.frame);
+		if (platform_screenshot_take_request()) vulkan_screenshot(save_key_screenshot);
 		vulkan_back_buffer(vulkan_surface(&device.back_buffer), *path ? path : NULL);
+		if (vulkan_output(hdr.sdr_white, hdr.dithering, window) && hdr_calibration_shown(FALSE) && hdr.display_on)
+			hdr_calibration_draw(halo_screen_width(), SCREEN_HEIGHT, window);
 		platform_video_swap();
 		vulkan_visibility_after_swap(device.visibility_known, device.visibility_counted);
 		hud_hires_mod_end_frame();
@@ -10421,7 +10618,7 @@ void WINAPI D3DDevice_Present(CONST RECT *source_rectangle, CONST RECT *destinat
 			window[1] = y;
 			window[2] = width;
 			window[3] = height;
-			hdr_calibration_draw(back_buffer, window);
+			hdr_calibration_draw(back_buffer->target.width, back_buffer->target.height, window);
 		}
 		glBindVertexArray(device.vertex_array);
 		glBindFramebuffer(GL_READ_FRAMEBUFFER, 0);

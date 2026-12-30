@@ -28,6 +28,9 @@ def present_framebuffer(tmp_path_factory):
     work = tmp_path_factory.mktemp("present-framebuffer")
     (work / "cache.inc").write_text("\n".join(
         function(renderer, name) for name in ("device_record_new", "framebuffer_find", "framebuffer_get", "multisample_attach_depth")))
+    (work / "samples.inc").write_text("\n".join(
+        function(renderer, name) for name in ("framebuffers_forget", "sample_views_dispose",
+                                              "multisample_framebuffer", "render_target_multisample")))
     (work / "present.inc").write_text(commands)
     executable = work / ("test.exe" if os.name == "nt" else "test")
     target = ["--target=i686-pc-windows-msvc", "-fuse-ld=lld"] if os.name == "nt" else ["-m32"]
@@ -40,7 +43,7 @@ def present_framebuffer(tmp_path_factory):
     return executable
 
 
-@pytest.mark.parametrize("case", ["new", "primed", "changed", "hdr", "hdr-fallback", "dither", "dither-fallback", "depth-views"])
+@pytest.mark.parametrize("case", ["new", "primed", "changed", "hdr", "hdr-fallback", "dither", "dither-fallback", "depth-views", "sample-count"])
 def test_presentation_targets_window(present_framebuffer, case):
     result = subprocess.run([str(present_framebuffer), case], capture_output=True, text=True, timeout=10)
     assert result.returncode == 0, result.stdout + result.stderr

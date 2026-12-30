@@ -1173,7 +1173,9 @@ static BOOL platform_window_color_refused(void)
 	else
 		platform_log("display.color_depth: no 10-bit window (%s); the window has 8 bits a channel", SDL_GetError());
 	platform_window_color = _window_color_8_bit;
+#ifndef HALO_VULKAN
 	platform_window_color_attributes(_window_color_8_bit);
+#endif
 	if (platform_window)
 		SDL_DestroyWindow(platform_window);
 	platform_window = NULL;
@@ -1425,10 +1427,12 @@ BOOL platform_video_initialize(unsigned long width, unsigned long height)
 	platform_video_tried = TRUE;
 	if (!platform_sdl_initialize())
 		return FALSE;
-#ifndef HALO_VULKAN
 #ifndef HALO_ANDROID
 	if (platform_window_color == _window_color_none)
 		platform_window_color = platform_window_color_setting();
+#endif
+#ifndef HALO_VULKAN
+#ifndef HALO_ANDROID
 	if (platform_window_color != _window_color_8_bit)
 		platform_window_color_attributes(platform_window_color);
 #endif
@@ -1547,6 +1551,8 @@ BOOL platform_video_initialize(unsigned long width, unsigned long height)
 		platform_window = NULL;
 		return FALSE;
 	}
+	vulkan_window_color(platform_window_color == _window_color_float ? 16 :
+		platform_window_color == _window_color_10_bit ? 10 : 8);
 #else
 	platform_gl_context = SDL_GL_CreateContext(platform_window);
 #ifdef HALO_GLES

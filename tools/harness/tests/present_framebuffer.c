@@ -12,7 +12,7 @@ enum
     FALSE, TRUE, GL_FRAMEBUFFER, GL_DRAW_FRAMEBUFFER, GL_READ_FRAMEBUFFER,
     GL_COLOR_ATTACHMENT0, GL_NONE, GL_RENDERBUFFER, GL_DEPTH_STENCIL_ATTACHMENT,
     GL_TEXTURE_2D, GL_TEXTURE_2D_MULTISAMPLE, GL_FRAMEBUFFER_COMPLETE, GL_SCISSOR_TEST, GL_TRUE,
-    GL_COLOR_BUFFER_BIT, GL_RGBA16F, GL_LINEAR
+    GL_COLOR_BUFFER_BIT, GL_RGBA16F, GL_LINEAR, GL_DEPTH_BUFFER_BIT, GL_STENCIL_BUFFER_BIT, GL_NEAREST
 };
 
 struct framebuffer_entry
@@ -84,6 +84,11 @@ static void glClear(GLenum mask)
 static void glBlitFramebuffer(int sx0, int sy0, int sx1, int sy1,
     int dx0, int dy0, int dx1, int dy1, GLenum mask, GLenum filter)
 {
+    if (filter == GL_NEAREST)
+    {
+        assert(draw_binding && read_binding && colors[read_binding] == expected_texture);
+        return;
+    }
     if (draw_binding != 0 || read_binding == 0 || colors[read_binding] != expected_texture)
     {
         fprintf(stderr, "presentation blit reads FBO %u and draws FBO %u; expected window 0\n",
@@ -92,6 +97,27 @@ static void glBlitFramebuffer(int sx0, int sy0, int sx1, int sy1,
     }
     blits++;
 }
+
+typedef int GLsizei;
+struct xgpu_render_target
+{
+    GLuint texture, multisample, sample_color, sample_depth, sample_stencil;
+    int gl_width, gl_height, format, depth, samples, sample_views_failed;
+};
+
+static void glDeleteFramebuffers(int count, GLuint *name) { }
+static void glDeleteTextures(int count, GLuint *name) { }
+static void glGenRenderbuffers(int count, GLuint *name) { *name = 8; }
+static void glBindRenderbuffer(GLenum target, GLuint name) { }
+static void glRenderbufferStorageMultisample(GLenum target, int count, GLenum format, int w, int h) { }
+static void render_target_resolve(struct xgpu_render_target *target) { }
+static void multisample_color(struct xgpu_render_target *target, int samples)
+{
+    /* This driver supports integer storage up to four samples. */
+    if (samples <= 4) target->sample_color = 15;
+}
+
+#include "samples.inc"
 
 static int xgpu_post_present(GLuint texture, int x, int y, int width, int height, float white, float steps)
 {
@@ -121,11 +147,25 @@ int main(int argc, char **argv)
     int floating;
 
     assert(argc == 2);
+    if (!strcmp(argv[1], "sample-count"))
+    {
+        struct xgpu_render_target target = {0};
+        target.texture = expected_texture = 12;
+        target.gl_width = 640;
+        target.gl_height = 480;
+        render_target_multisample(&target, 8);
+        assert(colors[draw_binding] == 8);
+        render_target_multisample(&target, 4);
+        assert(colors[draw_binding] == 15);
+        render_target_multisample(&target, 8);
+        assert(colors[draw_binding] == 8);
+        return 0;
+    }
     if (!strcmp(argv[1], "depth-views"))
     {
-        GLuint first = framebuffer_find(11, 7, TRUE, 0);
-        GLuint second = framebuffer_find(12, 7, TRUE, 0);
-        GLuint other = framebuffer_find(12, 8, TRUE, 0);
+        GLuint first = framebuffer_find(11, 7, TRUE, 0, 0);
+        GLuint second = framebuffer_find(12, 7, TRUE, 0, 0);
+        GLuint other = framebuffer_find(12, 8, TRUE, 0, 0);
         GLuint regular = framebuffer_get(11, 7);
         GLuint later;
         refuse_new_image_on = first;
@@ -135,7 +175,8 @@ int main(int argc, char **argv)
         assert(depth_types[first] == GL_RENDERBUFFER && depth_images[first] == 7);
         refuse_new_image_on = 0;
         assert(multisample_attach_depth(7, 9));
-        later = framebuffer_find(15, 7, TRUE, 9);
+        later = framebuffer_find(15, 7, TRUE, 13, 9);
+        assert(colors[later] == 13 && colors[first] == 11);
         assert(depth_images[first] == 9 && depth_images[second] == 9 && depth_images[later] == 9);
         assert(depth_types[first] == GL_TEXTURE_2D_MULTISAMPLE && depth_types[later] == GL_TEXTURE_2D_MULTISAMPLE);
         assert(depth_types[regular] == GL_TEXTURE_2D && depth_images[regular] == 7);

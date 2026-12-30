@@ -902,22 +902,26 @@ static void textures_fit(BOOL smaa, GLenum format, unsigned long width, unsigned
 }
 
 #ifndef HALO_GLES
-/* a lookup texture of SMAA's from its zlib stream; 0 if it does not
-inflate */
-static GLuint lookup_texture(const unsigned int *stream, unsigned long stream_size, GLenum format,
-	GLenum data_format, unsigned long width, unsigned long height, unsigned long texel_size)
+/* Both desktop renderers use the same two compressed SMAA tables. */
+int xgpu_post_smaa_lookup(int area, void *texels, unsigned bytes)
 {
-	uLongf size = (uLongf)(width * height * texel_size);
-	unsigned char *texels = malloc(size);
-	GLuint texture = 0;
-	int result;
+	const unsigned int *stream = area ? xgpu_smaa_area_texture : xgpu_smaa_search_texture;
+	unsigned long stream_size = area ? xgpu_smaa_area_texture_size : xgpu_smaa_search_texture_size;
+	uLongf size = bytes;
+	int result = uncompress(texels, &size, (const Bytef *)stream, (uLong)stream_size);
 
-	if (!texels)
-		return 0;
-	result = uncompress(texels, &size, (const Bytef *)stream, (uLong)stream_size);
 	/* (the size says whether it is whole, as with the game's zlib 1.1,
 	which could stop short of saying the stream had ended) */
-	if ((result == Z_OK || result == Z_BUF_ERROR) && size == (uLongf)(width * height * texel_size))
+	return (result == Z_OK || result == Z_BUF_ERROR) && size == bytes;
+}
+
+static GLuint lookup_texture(GLenum format, GLenum data_format, unsigned width, unsigned height, unsigned texel_size)
+{
+	unsigned size = width * height * texel_size;
+	unsigned char *texels = malloc(size);
+	GLuint texture = 0;
+
+	if (texels && xgpu_post_smaa_lookup(format == GL_RG8, texels, size))
 	{
 		glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
 		texture = texture_new(format, width, height, data_format, texels);
@@ -1034,10 +1038,8 @@ BOOL xgpu_post_prepare(BOOL smaa)
 #ifndef HALO_GLES
 	if (smaa && !post.area)
 	{
-		post.area = lookup_texture(xgpu_smaa_area_texture, xgpu_smaa_area_texture_size, GL_RG8, GL_RG,
-			160, 560, 2);
-		post.search = lookup_texture(xgpu_smaa_search_texture, xgpu_smaa_search_texture_size, GL_R8, GL_RED,
-			64, 16, 1);
+		post.area = lookup_texture(GL_RG8, GL_RG, 160, 560, 2);
+		post.search = lookup_texture(GL_R8, GL_RED, 64, 16, 1);
 		if (!post.area || !post.search)
 		{
 			platform_log("anti-aliasing: cannot inflate SMAA's lookup textures");

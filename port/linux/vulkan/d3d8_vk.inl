@@ -29,7 +29,23 @@ static unsigned vulkan_surface(const D3DSurface *surface)
 		width = scaled_pixel((float)width, scale[0]);
 		height = scaled_pixel((float)height, scale[1]);
 	}
+	if (!depth && surface->Data == device.back_buffer.Data)
+		return vulkan_screen(surface->Data, width, height, hdr.active, hdr.dithering || hdr.ten_bit_window);
 	return vulkan_target(surface->Data, width, height, depth != FALSE, shadow_scale, slot);
+}
+
+/* Bloom, tone mapping and AA use the same part of the back buffer.
+   A transfer must stay inside the image even at the edge of a view. */
+static unsigned vulkan_screen_view(int view[4], short x0, short y0, short x1, short y1)
+{
+	long width = halo_screen_width();
+
+	view[0] = scaled_pixel(x0 < 0 ? 0 : x0, screen_scale[0]);
+	view[1] = scaled_pixel(y0 < 0 ? 0 : y0, screen_scale[1]);
+	view[2] = scaled_pixel(x1 > width ? width : x1, screen_scale[0]);
+	view[3] = scaled_pixel(y1 > SCREEN_HEIGHT ? SCREEN_HEIGHT : y1, screen_scale[1]);
+	if (view[2] <= view[0] || view[3] <= view[1]) return 0;
+	return vulkan_surface(&device.back_buffer);
 }
 
 static int vulkan_targets(void)
@@ -39,7 +55,9 @@ static int vulkan_targets(void)
 	if (!vulkan_ready || !device.viewport.Width || !device.viewport.Height) return FALSE;
 	colour = vulkan_surface(device.render_target);
 	if (!colour) return FALSE;
-	vulkan_bind(colour, vulkan_surface(device.depth_stencil));
+	target_samples = vulkan_bind_samples(colour, vulkan_surface(device.depth_stencil),
+		device.render_target->Data == device.back_buffer.Data ||
+		(device.depth_stencil && device.depth_stencil->Data == device.depth_buffer.Data), anti_aliasing_samples);
 	return TRUE;
 }
 
@@ -101,7 +119,7 @@ static void vulkan_raster(struct vulkan_draw *draw)
 	vulkan_viewport(draw->viewport);
 	draw->near_z = xgpu_reversed_depth ? 1 - device.viewport.MaxZ : device.viewport.MinZ;
 	draw->far_z = xgpu_reversed_depth ? 1 - device.viewport.MinZ : device.viewport.MaxZ;
-	key->depth = device.depth_stencil && rs[D3DRS_ZENABLE];
+	key->depth = (device.depth_stencil || material_preparing) && rs[D3DRS_ZENABLE];
 	key->write = key->depth && rs[D3DRS_ZWRITEENABLE];
 	key->compare = rs[D3DRS_ZFUNC] & 7;
 	if (xgpu_reversed_depth)
@@ -117,11 +135,11 @@ static void vulkan_raster(struct vulkan_draw *draw)
 			draw->units = 0;
 		}
 	}
-	key->stencil = device.depth_stencil && rs[D3DRS_STENCILENABLE];
-	key->test = rs[D3DRS_STENCILFUNC] & 7;
-	key->fail = vulkan_stencil(rs[D3DRS_STENCILFAIL]);
-	key->zfail = vulkan_stencil(rs[D3DRS_STENCILZFAIL]);
-	key->pass = vulkan_stencil(rs[D3DRS_STENCILPASS]);
+	draw->stencil.enabled = device.depth_stencil && rs[D3DRS_STENCILENABLE];
+	draw->stencil.test = rs[D3DRS_STENCILFUNC] & 7;
+	draw->stencil.fail = vulkan_stencil(rs[D3DRS_STENCILFAIL]);
+	draw->stencil.zfail = vulkan_stencil(rs[D3DRS_STENCILZFAIL]);
+	draw->stencil.pass = vulkan_stencil(rs[D3DRS_STENCILPASS]);
 	draw->reference = rs[D3DRS_STENCILREF];
 	draw->read_mask = rs[D3DRS_STENCILMASK];
 	draw->write_mask = rs[D3DRS_STENCILWRITEMASK];
@@ -129,10 +147,10 @@ static void vulkan_raster(struct vulkan_draw *draw)
 	   zero still distinguishes the stock shadow exclusions. */
 	if (device.depth_stencil && modern_environment_marking())
 	{
-		key->stencil = 1;
-		if (!rs[D3DRS_STENCILENABLE]) key->test = VK_COMPARE_OP_ALWAYS;
-		key->fail = key->zfail = VK_STENCIL_OP_KEEP;
-		key->pass = VK_STENCIL_OP_REPLACE;
+		draw->stencil.enabled = 1;
+		if (!rs[D3DRS_STENCILENABLE]) draw->stencil.test = VK_COMPARE_OP_ALWAYS;
+		draw->stencil.fail = draw->stencil.zfail = VK_STENCIL_OP_KEEP;
+		draw->stencil.pass = VK_STENCIL_OP_REPLACE;
 		draw->reference = (draw->reference & 127) | 128;
 		draw->read_mask = rs[D3DRS_STENCILENABLE] ? draw->read_mask & 127 : 0;
 		draw->write_mask = 128;
@@ -161,6 +179,11 @@ static void vulkan_stage(struct vulkan_draw *draw, struct vulkan_state *state, u
 
 	state->uv[i][0] = state->uv[i][1] = 1;
 	if (!texture || !texture->Data || !mode || mode == 4 || mode == 5 || mode == 17) return;
+	state->shader.signs |= (ts[D3DTSS_COLORSIGN] >> 28) << (4 * i);
+	if (ts[D3DTSS_ALPHAKILL] == D3DTALPHAKILL_ENABLE) state->shader.kill |= 1 << i;
+	/* A loading pass has bitmap headers only. The address is a
+	   placeholder and must never enter the texture cache. */
+	if (material_preparing) return;
 	/* As in xgpu_render_target_find, a selected shadow takes precedence
 	over an ordinary surface at the same Xbox address. */
 	draw->texture[i] = shadow_scale ?
@@ -257,6 +280,13 @@ static void vulkan_stage(struct vulkan_draw *draw, struct vulkan_state *state, u
 		for (j = 0; j < (mode == 2 ? 3 : 2); j++)
 			if (sampler->address[j] == VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER)
 			{
+				/* Filtering all three axes with a black border and
+				   adding the border afterwards rounds differently. */
+				if (mode == 2 && vulkan_volume_border())
+				{
+					sampler->custom = ts[D3DTSS_BORDERCOLOR];
+					break;
+				}
 				state->border[i] = ts[D3DTSS_BORDERCOLOR];
 				state->uv[i][mode == 2 ? j : 2 + j] = 1;
 			}
@@ -269,8 +299,6 @@ static void vulkan_stage(struct vulkan_draw *draw, struct vulkan_state *state, u
 			D3D__RenderState[D3DRS_DESTBLEND] == D3DBLEND_SRCALPHA)
 			state->alpha[3] |= description.hires_point_threshold ? 6 : 2;
 	}
-	state->shader.signs |= (ts[D3DTSS_COLORSIGN] >> 28) << (4 * i);
-	if (ts[D3DTSS_ALPHAKILL] == D3DTALPHAKILL_ENABLE) state->shader.kill |= 1 << i;
 	state->shader.bump[i][0] = dword_to_float(ts[D3DTSS_BUMPENVMAT00]);
 	state->shader.bump[i][1] = dword_to_float(ts[D3DTSS_BUMPENVMAT01]);
 	state->shader.bump[i][2] = dword_to_float(ts[D3DTSS_BUMPENVMAT10]);
@@ -296,6 +324,12 @@ static void vulkan_model_instructions(struct draw_state *state, const struct ver
 		const uint32_t *mul = state->program[i - 1];
 		uint32_t *add = state->program[i];
 		unsigned temp = (mul[0] >> 20) & 15;
+		unsigned source = add[2] & 255;
+
+		/* The distant lights accumulate in a temporary even when
+		   neither point light needs a plasma visibility test. */
+		if ((add[0] & 15) == 4 && (source == 32 + 24 || source == 32 + 26))
+			add[2] |= 1u << 19;
 
 		if (temp < 12 && mul[0] == ((15u << 24) | (temp << 20) | 2) &&
 			mul[1] >= xyzw && mul[1] < xyzw + 12 && mul[1] != xyzw + temp &&
@@ -423,7 +457,7 @@ static int vulkan_program(struct vulkan_draw *draw, struct vulkan_state *state)
 	{
 		if (!program || !program->instructions || program->instruction_count > DRAW_INSTRUCTIONS) return FALSE;
 		state->formats[2] = vulkan_instructions(raw, program);
-		vulkan_model_lighting(draw, state, program);
+		if (!material_preparing) vulkan_model_lighting(draw, state, program);
 	}
 	raw->reversed = xgpu_reversed_depth;
 	raw->modes = rs[D3DRS_PSTEXTUREMODES];
@@ -463,6 +497,9 @@ static int vulkan_program(struct vulkan_draw *draw, struct vulkan_state *state)
 	state->fog_parameters[1] = dword_to_float(rs[D3DRS_FOGEND]);
 	state->fog_parameters[2] = dword_to_float(rs[D3DRS_FOGDENSITY]);
 	for (i = 0; i < 4; i++) vulkan_stage(draw, state, i);
+	/* The low five bits select the shadow maps. Capture the material
+	   flag while the MCC environment shader is still active. */
+	if (mcc_environment_shader_active()) state->lighting[3] |= 32;
 	/* Use the GL combiner checks before skipping an unlit world
 	   receiver or deferring the shadow until the highlight is known. */
 	if (state->lighting[2] == 1 || state->lighting[2] == 2)
@@ -474,7 +511,7 @@ static int vulkan_program(struct vulkan_draw *draw, struct vulkan_state *state)
 		key.alpha_test_function = state->alpha[0] ? rs[D3DRS_ALPHAFUNC] : 0;
 		key.alpha_test_samples = target_samples > 1 && !rs[D3DRS_ALPHABLENDENABLE];
 		key.coverage_alpha = (state->alpha[3] & 2) != 0;
-		key.mcc_bump_attenuation = mcc_environment_shader_active();
+		key.mcc_bump_attenuation = (state->lighting[3] & 32) != 0;
 		if (nv2a_world_shadow_test(&key)) state->alpha[3] |= 1u << 30;
 	}
 	return TRUE;
@@ -530,7 +567,7 @@ static void vulkan_constants(struct vulkan_layout *layout)
 			layout->attribute[i].format = VK_FORMAT_R32G32B32A32_SFLOAT;
 			layout->attribute[i].offset = i * 16;
 		}
-	if (constants != DRAW_ATTRIBUTES)
+	if (constants != DRAW_ATTRIBUTES && !material_preparing)
 		vulkan_upload_range(constants, device.attributes, sizeof(device.attributes));
 }
 
@@ -575,102 +612,6 @@ static unsigned vulkan_immediate(struct vulkan_layout *layout, unsigned size, un
 	return size * layout->stride[0];
 }
 
-/* On llvmpipe the GL framebuffer and Vulkan disagree about horizontal
-edges through a pixel centre. A geometry shader also changes interpolation
-on this driver. For the two-node model transform, find the row on the CPU
-and let the vertex shader check the tie again before moving either end. */
-static float vulkan_model_row(const struct vulkan_state *state, const unsigned char *vertex, unsigned height)
-{
-	const float (*c)[4] = state->shader.c;
-	float v[3], p[3], y, w, weight, row;
-	short blend;
-	unsigned i, j, a, b;
-
-	memcpy(v, vertex, sizeof(v));
-	memcpy(&blend, vertex + 30, sizeof(blend));
-	weight = blend < -32767 ? -1 : blend / 32767.0f;
-	a = 60 + (unsigned)(vertex[28] * (c[7][3] / 255) + 0.001f);
-	b = 60 + (unsigned)(vertex[29] * (c[7][3] / 255) + 0.001f);
-	for (i = 0; i < 3; i++)
-	{
-		const float *first = c[a + i < 192 ? a + i : 191];
-		const float *second = c[b + i < 192 ? b + i : 191];
-		float r[4];
-
-		for (j = 0; j < 4; j++) r[j] = first[j] * weight + second[j] * (1 - weight);
-		p[i] = v[0] * r[0] + v[1] * r[1] + v[2] * r[2] + r[3];
-	}
-	y = p[0] * c[1][0] + p[1] * c[1][1] + p[2] * c[1][2] + c[1][3];
-	w = p[0] * c[3][0] + p[1] * c[3][1] + p[2] * c[3][2] + c[3][3];
-	if (!(w > 0)) return 0;
-	y = (y * c[58][1] + (c[59][1] + 0.5f - state->offset[1]) * w) / state->scale[1];
-	y = height * 0.5f - y / w * (height * 0.5f);
-	if (!(y > 0 && y < height)) return 0;
-	row = (int)y + 0.5f;
-	return fabsf(y - row) <= 1.0f / 512 ? row : 0;
-}
-
-static void vulkan_strip_edges(struct vulkan_layout *layout, struct vulkan_state *state, unsigned height,
-	unsigned first, unsigned size, const WORD *source, unsigned elements, unsigned low)
-{
-	const uint32_t (*code)[4] = state->shader.program;
-	const unsigned char *vertices;
-	/* The device submits one strip at a time. Every referenced row is
-	overwritten before use and vulkan_stream copies it before returning. */
-	static float rows[UINT16_MAX + 1];
-	unsigned i, j;
-	BOOL found = FALSE;
-
-	/* Position, two normalised node indices and their blend weight.
-	Check the indexed matrix reads and the position transform. */
-	if (size > UINT16_MAX + 1u || layout->count != 1 || layout->stride[0] != 32 || layout->attribute[15].format ||
-		layout->attribute[0].format != VK_FORMAT_R32G32B32_SFLOAT || layout->attribute[0].offset ||
-		layout->attribute[5].format != VK_FORMAT_R8G8_UNORM || layout->attribute[5].offset != 28 ||
-		layout->attribute[6].format != VK_FORMAT_R16_SNORM || layout->attribute[6].offset != 30 ||
-		!device.streams[0].data || device.streams[0].stride != 32 || !height || !state->scale[1] ||
-		!(state->shader.c[7][3] > 0 && state->shader.c[7][3] <= 256) || state->shader.length < 13 ||
-		(code[0][0] & 15) != 2 || code[0][1] != 0x3615 || code[0][2] != 0x1fe27) return;
-	for (i = 0; i < 3; i++)
-		if ((code[2 + i][0] & 15) != 2 || code[2 + i][2] != 0x375c + i ||
-			(code[7 + i][0] & 15) != 4 || code[7 + i][2] != 0x375c + i ||
-			(code[10 + i][0] & 15) != 6 || code[10 + i][1] != 0x3610 || code[10 + i][2] != 0x3607 + i) return;
-	for (i = 0; i < state->shader.length; i++)
-		for (j = 1; j <= 3; j++)
-			if ((code[i][j] & 255) == 31) return;
-
-	vertices = (const unsigned char *)PLATFORM_PHYSICAL_TO_VIRTUAL(device.streams[0].data) + first * 32;
-	for (i = 0; i < size; i++) rows[i] = vulkan_model_row(state, vertices + i * 32, height);
-	for (i = 2; i < elements; i++)
-	{
-		unsigned a = source[i - 2] - low, b = source[i - 1] - low, c = source[i] - low;
-
-		if (a == b || b == c || a == c) continue;
-		for (j = 0; j < 3; j++)
-		{
-			unsigned next = a;
-
-			if (rows[a] && fabsf(rows[a]) == fabsf(rows[b]))
-			{
-				rows[a] = rows[b] = -fabsf(rows[a]);
-				found = TRUE;
-			}
-			a = b;
-			b = c;
-			c = next;
-		}
-	}
-	if (found)
-	{
-		/* Negative rows mark the endpoints. Only a draw with a tie needs
-		an extra stream. Register 15 is unused by this program. */
-		layout->attribute[15].format = VK_FORMAT_R32_SFLOAT;
-		layout->attribute[15].binding = layout->count;
-		layout->stride[layout->count] = sizeof(*rows);
-		vulkan_upload_range(layout->count++, rows, size * sizeof(*rows));
-		state->formats[3] = height;
-	}
-}
-
 static BOOL vulkan_streams(struct vulkan_draw *draw, struct vulkan_state *state, unsigned first,
 	unsigned size, const WORD *source, unsigned elements, unsigned low)
 {
@@ -684,7 +625,8 @@ static BOOL vulkan_streams(struct vulkan_draw *draw, struct vulkan_state *state,
 		unsigned stream = e->stream, stride = device.streams[stream].stride;
 		unsigned format;
 
-		if (!device.streams[stream].data || e->type == D3DVSDT_NONE) continue;
+		if (e->type == D3DVSDT_NONE || (!material_preparing && !device.streams[stream].data)) continue;
+		if (material_preparing) stride = 0;
 		format = vulkan_format(e->type);
 		if (!vulkan_vertex_format(format) || (e->offset & (e->bytes == 2 ? 1 : 3)) ||
 			(stride & 3) || stride > 2048 ||
@@ -701,10 +643,14 @@ static BOOL vulkan_streams(struct vulkan_draw *draw, struct vulkan_state *state,
 		if (e->type == D3DVSDT_NORMPACKED3) packed |= 1u << e->reg;
 		if (e->type == D3DVSDT_D3DCOLOR) colours |= 1u << e->reg;
 	}
-	if (source && binding[0] == 1 && draw->pipeline.topology == VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP &&
-		vulkan_bottom_edge_rule())
-		vulkan_strip_edges(&layout, state, draw->viewport[3], first, size, source, elements, low);
 	vulkan_constants(&layout);
+	if (material_preparing)
+	{
+		for (i = 0; i < 16; i++)
+			if (binding[i]) layout.stride[binding[i] - 1] = (width[i] + 3) & ~3u;
+		draw->pipeline.layout = layout;
+		return TRUE;
+	}
 	for (i = 0; i < 16; i++)
 		if (binding[i])
 		{
@@ -719,6 +665,35 @@ static BOOL vulkan_streams(struct vulkan_draw *draw, struct vulkan_state *state,
 	state->formats[1] = colours;
 	draw->pipeline.layout = layout;
 	return TRUE;
+}
+
+/* Material preparation supplies a model declaration but no geometry.
+   Prepare the packed strip layout and leave any other stride or topology
+   to the recorded pipelines or the first real draw. */
+static void vulkan_material_draw(void)
+{
+	const struct vertex_shader_object *program = current_program();
+	struct vulkan_draw draw = {0};
+	struct vulkan_state state = {0};
+	int deep = hdr.dithering || hdr.ten_bit_window;
+
+	if (!device.vertex_shader || device.fixed_function || !vulkan_program(&draw, &state)) return;
+	draw.pipeline.topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP;
+	vulkan_raster(&draw);
+	if (!vulkan_streams(&draw, &state, 0, 0, NULL, 0, 0)) return;
+	if (material_preparing & MATERIAL_PREPARE_STOCK)
+	{
+		if (per_pixel_lighting()) state.lighting[0] = program->lighting.lights;
+		vulkan_prepare_material(&draw, &state, hdr.active, deep, anti_aliasing_samples);
+	}
+	if ((material_preparing & MATERIAL_PREPARE_SHADOWS) && program->shadow_model)
+	{
+		state.lighting[0] = program->plasma_lighting.lights;
+		state.lighting[2] = 3;
+		draw.shadow_filter = modern_shadows_filter();
+		draw.spots = config_boolean("display.environment_fixtures") || config_boolean("display.flashlight_shadows");
+		vulkan_prepare_material(&draw, &state, hdr.active, deep, anti_aliasing_samples);
+	}
 }
 
 static void vulkan_draw_vertices(D3DPRIMITIVETYPE type, unsigned first, unsigned count, const WORD *source, BOOL immediate)
@@ -741,6 +716,7 @@ static void vulkan_draw_vertices(D3DPRIMITIVETYPE type, unsigned first, unsigned
 	if (!count || count > 0x100000 || type < D3DPT_POINTLIST || type >= D3DPT_MAX || !vulkan_targets()) return;
 	if (!immediate && !device.vertex_shader) return;
 	if (!vulkan_program(&draw, &state)) return;
+	if (surface_bloom_lightmap == _surface_bloom_sand) state.alpha[3] |= 1u << 31;
 	draw.pipeline.topology = topology[type];
 	vulkan_raster(&draw);
 	if (source)

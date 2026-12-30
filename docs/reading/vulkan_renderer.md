@@ -924,13 +924,10 @@ subtexel tie on the affected sampler axes.
 On Mesa 25.0.7, the same projected vertices produced different coverage
 when a horizontal edge crossed pixel centres. GL included the bottom edge
 and Vulkan included the top. This moved one row of a motion sensor blip
-and put three model pixels over the sky. Moving every vertex near a pixel
-centre also changed unrelated surfaces. The software path checks exact
-ties for screen-space fans. For skinned triangle strips it checks connected
-endpoints and supplies the marked rows only on draws with a tie. The
-vertex shader checks the projected position again. This keeps the normal
-vertex streams on hardware and avoids a geometry stage, which changed
-interpolation on the software driver.
+and put three model pixels over the sky. The first correction moved the
+endpoints of selected edges in Vulkan. With MSAA, moving those endpoints
+also changed interpolation in neighbouring pixels. See M8 for the
+replacement.
 
 #### Comparing the effects
 
@@ -1372,6 +1369,246 @@ the existing Windows scheduling request to that worker reduced the
 count to two in a repeat. The request leaves explicit process power
 settings alone. A 64-bit observer checked all three threads with
 automatic scheduling and both explicit settings.
+
+### M8 desktop effects and display settings
+
+OpenGL is still the default build. With `--vulkan`, the game calls the
+same three operations in [render.c](../../source/render/render.c) after
+the lens flares and before the HUD. Each operation uses the player's
+part of the back buffer. A player can see the next player's bright
+pixels through a blur if either the input or the scratch image is
+sampled outside that rectangle.
+
+1. Bloom downsamples the view, estimates local brightness, extracts
+   highlights, then blurs at two scales. The first eligible sand draw
+   starts a second colour attachment. Subsequent lightmap draws mark
+   sand or cover it. The mask belongs to that view. With Bloom off the
+   Surface Bloom selection remains saved and no mask is read.
+2. In SDR the composite adds light in the remaining headroom. In HDR
+   it feeds the tone mapping pass. Both keep the alpha channel for the
+   game. Tone mapping reads the resolved scene before writing the
+   original target. The UI is drawn after this pass.
+3. FXAA and SMAA read a copy of the view. SMAA clears the edge and
+   weight targets before each view and uses the same two lookup tables
+   as OpenGL. Supersampling uses the game's resolution selection and
+   the final scale to the window. MSAA instead keeps multisampled
+   attachments beside the colour, depth and mask images. Resolve colour
+   before sampling it. For shadows, read depth and stencil at the same
+   sample and project the receiver to the centre of the pixel. Scale
+   visibility counts by the actual sample count.
+
+At 2560×1440 on the Windows NVIDIA driver, a two-sample Vulkan
+resolve gave one sample a weight of 129/256 in every fifth column.
+The render pass resolve gave the same result. Compare the individual
+samples before comparing the resolved image. For two samples on this
+driver, fetch each value by integer coordinates and give them equal
+weight. For 8-bit targets, including the Surface Bloom mask, writing
+the column and row indices into the two samples of a 256×256 square
+checks all input pairs. NVIDIA OpenGL rounded odd sums down except
+at 31, 63, 95, 127, 159, 191 and 223. A 16-bit normalised target
+rounded odd sums up. For HDR the OpenGL resolve also rounds to the
+nearest half float with ties up. The Vulkan attachment truncated the
+same averages. Round before storing, including the range below the
+smallest normal half float.
+
+Check cutouts at partial coverage. The two-sample case can select one
+sample at quarter coverage and none one rounding step below it. On
+NVIDIA, OpenGL adds the half-pixel offset in the same operation as
+multiplying by the reciprocal width. Check the alpha, derivatives and
+sample mask before adjusting the shadow filter.
+
+Also check the texture coordinates of the caster. In a Bigass Tropical
+east-facing replay a cutout changed one sun depth texel. The caster
+positions and source coordinates agreed. The transformed coordinate
+at one vertex differed by one float step. After interpolation the
+filtered alpha fell on opposite sides of 127/255. NVIDIA OpenGL rounds
+the first product, fuses the second and adds the translation last.
+Keep the threshold and the filter unchanged.
+
+For the sun, the receiver depth is clamped to the depth range after
+projection to the pixel centre. Both backends use the same half-pixel
+tolerance when testing a multisampled level surface against itself.
+
+For Soft shadows, check the overlap between near and distant tiles.
+Compare the weights, the blocker counts, the radius and the first
+noncentral tap in that order. In the east-facing replay, NVIDIA OpenGL
+attenuated the object radius in one fused operation. It rounded the
+Fast pattern and the scaled offset separately before adding the centre.
+A single float step in the radius changed the bilinear weights on the
+detail tile. The same filter runs on models and level surfaces.
+
+On llvmpipe with four samples, a horizontal edge can pass through a
+sample without touching a pixel centre. Recording the primitive at each
+sample showed that the two renderers selected adjacent triangles on
+model and water surfaces. For NV2A draws on llvmpipe, OpenGL now uses
+the lower-left clip origin and reverses Y and winding as on OpenGL ES.
+This keeps the same window coordinates and depth range, but includes
+the top edge. Vulkan can use the original vertices without the CPU
+scan for horizontal edges or the texture coordinate adjustment.
+
+The Vulkan shader uses the same tone curves as OpenGL. Fold the inverse
+gamma with a single-precision denominator. On the NVIDIA driver, match
+the fused operations in the GT7 curve before encoding luminance. On
+llvmpipe, keep the OpenGL expression order. Test both with and without
+Bloom to distinguish the composite from the curve.
+
+When checking a one-level difference at the window, keep dithering on
+and restart with 8-bit output. This keeps the 16-bit back buffer. In a
+moving Two Betrayals replay the same two samples differed before Bloom
+at both output depths. The 8-bit conversion hid both differences and
+the 10-bit conversion exposed one. Check both samples before averaging.
+A later blend can separate two averages that initially rounded alike.
+
+In this case the transparent draw used an inverted weight in the
+particle mask and a distance fade in the vertex program. NVIDIA OpenGL
+subtracts the weighted product in one operation. The fade can read
+the product from a different register than the one it writes. Track
+the source lane across intervening writes to other lanes.
+
+This check reads the window before presentation. It cannot establish
+whether the brief black blocks reported on a 10-bit display are gone.
+The [colour depth setting](../../port/linux/README.md) remains
+experimental and defaults to 8.
+
+The display draw handles the window format, letterboxing, scaling and
+dithering. A key screenshot records the back buffer at draw resolution
+with opaque alpha. Compare the actual window separately. A floating-point
+window on an SDR desktop cannot establish physical HDR output.
+
+#### Comparing effects
+
+Build the private capture executables as for M7. Run these checks with
+the paths to the two executables, the local Xbox maps and a new directory
+for each command. Keep the pictures and saved settings private.
+For deterministic effects comparisons, use one frame in flight on both
+renderers. A delayed visibility count can change a flare for several
+frames even when each sample agrees. Compare the complete visibility
+histories as well as the images. Check asynchronous readback separately
+at the default queue depth and leave the benchmark settings unchanged.
+
+```sh
+python port/tools/vulkan/check_game.py --post bloom    GL VK MAPS OUT_BLOOM
+python port/tools/vulkan/check_game.py --post settings GL VK MAPS OUT_SETTINGS
+python port/tools/vulkan/check_game.py --post transitions GL VK MAPS OUT_TRANSITIONS
+python port/tools/vulkan/check_game.py --post aa       GL VK MAPS OUT_AA
+python port/tools/vulkan/check_game.py --post filtering GL VK MAPS OUT_FILTERING
+python port/tools/vulkan/check_game.py --post colour   GL VK MAPS OUT_COLOUR
+python port/tools/vulkan/check_game.py --post menus    GL VK MAPS OUT_MENUS
+python port/tools/vulkan/check_game.py --cache         GL VK MAPS OUT_CACHE
+```
+
+The filtering test captures the weapon without firing and the edge of the
+radar sweep. It then compares each level with OpenGL on a device that
+supports 16× anisotropy and checks that changing levels changes the picture.
+On the Windows NVIDIA test system, solid colours in successive mip levels
+showed different blend weights despite equal sampler settings. Increasing
+the texture gradient in eighths of a mip level showed the Vulkan blend
+starting earlier. The NVIDIA sampler correction centres the blend as in
+OpenGL. It leaves isotropic filtering and point selection of mip levels alone.
+
+In the moving Two Betrayals firefight, compare the three-dimensional
+light falloff near each face of the texture. The loading screen can
+leave a grey border on that stage. Even with the same coordinates,
+derivatives and mip level, adding the border after filtering transparent
+black changed the light reflected on the weapon. Use the sampler's
+custom colour for volumes when the device supports it without a format
+and the custom sampler limit covers the full sampler budget. Keep the
+shader calculation available on other devices.
+
+The radar mask uses the same nonzero border alpha as the sweep. At the
+edge of the 64-pixel render target, the filter can reach beyond the sampled
+mip level even though it would stay inside the original texture. Weight the
+border at the dimensions of each sampled level before blending the levels.
+The first-person weapon also exercises the vertex program's distant lights
+when neither point light tests for occlusion. Its colour accumulates in
+temporary registers before interpolation.
+
+The checks compare random streams, visibility results, intermediate
+attachments, three frames, a PNG from the screenshot command and the
+window before presentation. Capture the primary view after Bloom,
+tone mapping and AA separately. A one-step difference in tone mapping
+can disappear during filtering or grow into a different edge in SMAA.
+A requested MSAA count that the device
+cannot supply is reported separately from a pixel mismatch. The settings
+test writes to a private configuration using the menu's settings functions.
+It compares the old boolean values and environment overrides with the
+corresponding string choices. It switches off Bloom while Surface Bloom
+is selected, changes filters and precision, then returns to the original
+settings. Each renderer also starts from each saved configuration.
+
+The menu test includes the first two draws that read the loading
+screen back. The window format and dithering must be known before the
+first draw. The private builds wait for profile enumeration and keep
+the Xbox menu shortcut visible so driver startup time cannot advance
+its fade. The test compares both menu styles, original and native
+resolution, high resolution text, 10-bit colour, dithering and MSAA.
+
+The transition test turns Bloom off on a restart of The Silent
+Cartographer, restores it, returns to the menu and tries a missing
+Custom Edition map. It then loads Blood Gulch and returns to the menu.
+Check that Surface Bloom stays selected, the mask disappears while
+Bloom is off and the new level supplies its own mask. Compare the
+intermediate images, window output and gameplay pictures across both
+renderers.
+
+#### Preparing shaders
+
+With `display.shader_cache` enabled, Vulkan saves the driver's pipeline
+data under `shader_cache/vulkan-<vendor>-<device>.bin`. The cache is
+optional. Its limit is 64 MiB. The loader checks the driver, byte count,
+checksum and Vulkan header, including the pipeline cache UUID. A failed
+load must still allow the first draw. The cache test uses a private save
+directory and compares three gameplay frames across cold, warm, disabled,
+damaged, mismatched and truncated cache runs. Loading can finish before
+the feedback effect starts, so this check compares gameplay only.
+
+`display.shader_prepare` works with either cache setting. On the first
+visit, the game's material scan supplies shader variants during loading.
+The renderer can infer the packed model layout from the declaration.
+It must leave the placeholder bitmap addresses and vertex buffers
+alone. Stencil operations can change between a first-person draw and
+the world without changing the pipeline. Record them with the masks
+and reference value on the command buffer.
+
+Vulkan records up to 512 game pipelines per map under
+`shader_cache/vulkan-<map checksum>.recipes`. The records describe
+render states, declarations and shader instructions. Validate the file
+and each description before preparing it. At draw time the entire key
+and program must match. Two compiler slots are shared with decal
+preparation. Join the jobs before releasing unused pipelines. The
+cache check repeats a map with the driver cache off, verifies that
+recorded pipelines are prepared, then truncates the records and checks
+the fallback to normal compilation.
+
+#### Display checks by caller
+
+Use [the settings table](../../port/linux/README.md) for the saved
+values, defaults and environment variables. The desktop menu comes from
+[port_settings.py](../../tools/port_settings.py). Its generated widgets
+are checked against the shipped XML by `tools/test_video_settings.py`
+and `tools/test_android_dynamic_lighting.py`. Menu choices that control
+several lighting settings also need the individual configuration checks.
+The following table describes what to observe. Record the results separately.
+
+| Settings under `display` | Where to check the result |
+| --- | --- |
+| `fullscreen`, `mode`, `resolution`, `window_size`, `window_scale`, `resolution_scaling` | Check the drawable and back buffer separately at window creation, resize and a mode change. Include letterboxing, the original resolution and the supersampling limit. |
+| `vsync`, `max_fps`, `frames_in_flight`, `nvidia_threading` | Check swap interval on focus changes, actual frame intervals, queue depth and the OpenGL profile at startup. Vulkan creates no OpenGL context. |
+| `show_fps`, `latency_meter`, `stats_log` | Compare the counter and input indicator in motion. Check that the periodic log names the selected device and map. |
+| `interpolation`, `direct_camera`, `fov`, `reticle_scale`, `viewmodel_fov`, `viewmodel_visible`, `passenger_third_person` | Check the moving camera, zoom, reticle, gun and passenger view. Compare against a stationary frame and the same view after dismounting. |
+| `anti_aliasing`, `color_depth`, `dithering`, `bloom`, `surface_bloom`, `hdr`, `hdr_exposure`, `hdr_tone_mapping`, `hdr_output`, `hdr_paper_white`, `hdr_peak_brightness` | Check the view passes above, the window selected at startup, calibration bars, display headroom and the SDR fallback. HDR settings are file controls. |
+| `high_res_hud`, `high_res_text`, `widescreen_loading` | Compare the HUD, scaled menu text, title pictures and loading frames. Check replacements with and without bitmap mods. |
+| `menus`, `menu_language`, `menu_cursor`, `map_selection_layout`, `map_thumbnail_style` | Check the PC and Xbox menus, cursor position, map list and vote pictures, including after returning from play. |
+| `hud_button_style` and its Xbox, PlayStation and Switch choices, `hud_bumper_style`, the Duke, Slim and 360 bumper and Start/Back choices, `keyboard_glyphs`, `menu_button_glyphs`, `menu_glyph_style` | Switch input devices. Check prompt text, glyphs and placement in the HUD and menus. |
+| `player_names`, `player_name_scale`, `match_timer`, `time_remaining`, `kill_feed`, `text_chat`, `chat_style`, `scoreboard_team_layout`, `scoreboard_stats`, `scoreboard_background`, `scoreboard_background_color` | Check name placement, timers, messages, scoreboard columns, tint and pointer coordinates. |
+| `anisotropic_filtering`, `per_pixel_lighting`, `structure_culling`, `model_detail`, `draw_distance`, `reversed_depth` | Compare oblique surfaces, moving models, distant geometry, cutouts, depth ordering and visibility counts. Record the device limit. |
+| `shader_cache`, `shader_prepare`, `texture_prepare_mb`, `mcc_texture_prepare_mb` | Compare a cold map load, first draw, reload and a fresh process. Keep the MCC and Xbox or Custom Edition budgets separate. Check the programs and bytes actually prepared. |
+| `shadow_resolution`, `shadow_map_reuse`, `modern_shadows`, `soft_shadow_filter`, `environment_fixtures`, `emissive_shader_shadows`, `flashlight_shadows`, `flashlight_extra_slot`, `environment_sun`, `environment_distant_sun`, `sun_colour_tint`, `near_shadow_filter`, `sun_shadow_detail_range` | Repeat M5–M7 on a fresh map. Check Hard and both Soft filters under the same post-processing and sample counts as the performance run. |
+| `plasma_occlusion`, `jackal_shield_lighting`, `weapon_glow`, `vehicle_lighting`, `world_lighting`, `needler_lighting`, `ammo_counter_lighting`, `fuel_rod_lighting`, `covenant_shield_lighting`, `muzzle_lighting`, `plasma_lighting` | Isolate the M6 emitters, compare occlusion and receivers, then combine them in the firefight. |
+| `viewmodel_shield`, `first_person_legs`, `overshield_effect`, `shield_glow`, `shield_glow_intensity`, `shield_look` | Check the first-person model, recharge, damage and shield loss. Verify the effect disappears when the state ends. |
+
+`screen_width` and `dxt1_astc` are Android settings. Check them with the
+guest and host in M10.
 
 ## Device and frame lifetime
 

@@ -6,6 +6,7 @@ layout(binding=6) uniform texture2D maps[6];
 layout(constant_id=0) const bool nvidia = false;
 layout(constant_id=1) const bool llvmpipe = false;
 layout(constant_id=2) const bool sun_projector = false;
+layout(constant_id=3) const int sun_multisampled = 0;
 layout(location=0) out vec4 result;
 
 #include "dot.glsl"

@@ -44,6 +44,9 @@ layout(binding=1) uniform sampler3D volume;
 layout(binding=2) uniform samplerCube environment;
 #endif
 layout(location=0) out vec4 colour;
+#ifdef SURFACE_BLOOM
+layout(location=1) out float surface_light;
+#endif
 
 /* Register numbers are the PS input bytes' low nibbles. */
 vec4 reg[16];
@@ -96,6 +99,18 @@ vec2 sample_position(int i, vec2 position)
 #endif
 }
 
+#ifdef HALO_VULKAN
+/* The hardware sampler supplies transparent black. Add the game's
+   border in proportion to the texels outside each sampled mip level. */
+float border_weight(vec3 edge, vec3 axes)
+{
+	vec3 outside = clamp(0.5 - edge, 0, 1) * axes;
+	if (nvidia) outside = roundEven(outside * 256) / 256;
+	float weight = outside.x + (1 - outside.x) * outside.y;
+	return weight + (1 - weight) * outside.z;
+}
+#endif
+
 vec4 texture_stage(int i, uint mode)
 {
 #ifdef HALO_VULKAN
@@ -105,11 +120,6 @@ vec4 texture_stage(int i, uint mode)
 #define textureLod(s,coord,lod) texture(s,coord)
 #endif
 	vec4 uv = texcoord[i];
-#ifdef HALO_VULKAN
-	/* The bottom-edge rule changes coverage, but the fan still
-	samples at the original pixel centre. */
-	if (llvmpipe && formats.w != 0) uv += dFdy(uv) * edge_offset;
-#endif
 	float w = uv.w;
 #ifdef HALO_VULKAN
 	if ((features & (256u << i)) != 0) w = 1;
@@ -139,9 +149,12 @@ vec4 texture_stage(int i, uint mode)
 #ifdef HALO_VULKAN
 		if ((features & (16u << i)) != 0)
 		{
-			vec2 edge = min(p.xy, 1 - p.xy) * vec2(textureSize(surface, 0));
-			vec2 outside = clamp(0.5 - edge, 0, 1) * uv_scale[i].zw;
-			float weight = outside.x + (1 - outside.x) * outside.y;
+			float level = max(0, textureQueryLod(surface, p.xy).x);
+			vec3 axes = vec3(uv_scale[i].zw, 0);
+			vec2 edge = min(p.xy, 1 - p.xy);
+			float low = border_weight(vec3(edge * textureSize(surface, int(level)), 0), axes);
+			float high = border_weight(vec3(edge * textureSize(surface, int(ceil(level))), 0), axes);
+			float weight = mix(low, high, fract(level));
 			value += weight * unpackUnorm4x8(border_colour[i]).bgra;
 		}
 		if (i == 0 && (features & 1) != 0) value = value.aaar;
@@ -161,9 +174,11 @@ vec4 texture_stage(int i, uint mode)
 #ifdef HALO_VULKAN
 		if ((features & (16u << i)) != 0)
 		{
-			vec3 edge = min(p, 1 - p) * vec3(textureSize(volume, 0));
-			vec3 inside = 1 - clamp(0.5 - edge, 0, 1) * uv_scale[i].xyz;
-			value += (1 - inside.x * inside.y * inside.z) * unpackUnorm4x8(border_colour[i]).bgra;
+			float level = max(0, textureQueryLod(volume, p).x);
+			vec3 edge = min(p, 1 - p);
+			float low = border_weight(edge * textureSize(volume, int(level)), uv_scale[i].xyz);
+			float high = border_weight(edge * textureSize(volume, int(ceil(level))), uv_scale[i].xyz);
+			value += mix(low, high, fract(level)) * unpackUnorm4x8(border_colour[i]).bgra;
 		}
 #endif
 		return value;
@@ -255,6 +270,17 @@ mat3 combine(uint inputs, uint outputs, bool alpha)
 	vec3 ab = !alpha && (bits & 2) != 0 ? vec3(dot3(a,b)) : a*b;
 	vec3 cd = !alpha && (bits & 1) != 0 ? vec3(dot3(c,d)) : c*d;
 	bool mux = (operation.x & 256) != 0 ? reg[12].a >= 0.5 : (int(reg[12].a * 255 + 0.5) & 1) != 0;
+#ifdef HALO_VULKAN
+	/* As in mcc_environment_shader_emit, the lightmap already includes
+	   the response of a flat surface. Apply only the bump's change. */
+	if (!alpha && inputs == 0x484b0a01u && (bits & 2) != 0 && (lighting.w & 32) != 0)
+	{
+		/* NVIDIA GL computes the difference before adding one.
+		   Adding one first loses detail in the lightmap. */
+		float response = nvidia ? 1.0 + (ab.x - b.z) : 1.0 + ab.x - b.z;
+		ab = vec3(max(0.0, response));
+	}
+#endif
 	mat3 result = mat3(ab, cd, (bits & 4) != 0 ? (mux ? cd : ab) : ab + cd);
 #ifdef HALO_VULKAN
 	/* On llvmpipe, GL factors a common multiplier before rounding.
@@ -265,10 +291,35 @@ mat3 combine(uint inputs, uint outputs, bool alpha)
 	/* NVIDIA GL rounds the reflection before adding the diffuse
 	   product. The scope blur weights its third sample the same way. */
 	bool sum = nvidia && !alpha && (bits & 7) == 0;
-	if (sum && ((receiver == 3 && inputs == 0x08040b1du) || inputs == 0xcc118b11u))
+	if (sum && (inputs == 0x08040b1du || inputs == 0xcc118b11u || inputs == 0x1c0b050du))
 	{
 		precise vec3 weighted = fma(a, b, cd);
 		result[2] = weighted;
+	}
+	/* The particle mask squares a signed value. GL multiplies by
+	   twice the unsigned alpha, then subtracts the signed value. */
+	if (nvidia && alpha && inputs == 0x5c5cu && (bits & 7) == 4)
+	{
+		precise vec3 scaled = (2 * max(reg[12].aaa, 0)) * d;
+		precise vec3 product = scaled - d;
+		result[1] = product;
+		result[2] = mux ? product : ab;
+	}
+	/* In the specular reflection GL multiplies the unsigned normal
+	   by the dot product before subtracting the bias. Rounding the
+	   signed normal's product instead changes the highlight. */
+	if (sum && inputs == 0x48cc8a40u)
+	{
+		precise vec3 scaled = (2 * max(reg[8].rgb, 0)) * b;
+		precise vec3 reflected = (scaled - b) - max(reg[10].rgb, 0) + 0.5;
+		result[2] = reflected;
+	}
+	/* GL adds the doubled detail texture to the lit model before
+	   subtracting the signed texture's bias. */
+	if (sum && inputs == 0x0c204920u)
+	{
+		precise vec3 combined = (a + 2 * max(reg[9].rgb, 0)) - 1;
+		result[2] = combined;
 	}
 	/* In the scope blur, GL subtracts the first half bias after
 	   adding the two samples and rounds the unblurred term first. */
@@ -277,21 +328,46 @@ mat3 combine(uint inputs, uint outputs, bool alpha)
 		precise vec3 biased = (max(reg[9].rgb, 0) + c) - 0.5;
 		result[2] = biased;
 	}
-	/* NVIDIA GL forms the ground detail term (1 - weight) * b
-	   with one rounding. The scope uses a different weight for ab. */
-	if (sum && (inputs == 0x380a1809u || inputs == 0x3809180cu))
+	/* GL folds the inverted weight into the product on ground,
+	   reflections and particles. The scope uses a different ab. */
+	bool ground = (!alpha && inputs == 0x311a1118u) || inputs == (alpha ? 0x381a1819u : 0x380a1809u);
+	bool reflection = inputs == (alpha ? 0x2c120c11u : 0x2c020c01u);
+	if (nvidia && (bits & 7) == 0 &&
+		(ground || reflection || (!alpha && (inputs == 0x2c0d0c0bu || inputs == 0x250c0508u || inputs == 0x3809180cu))))
 	{
-		precise vec3 first = inputs == 0x380a1809u ? fma(-min(c, 1), b, b) : ab;
+		precise vec3 first = inputs == 0x3809180cu ? ab : fma(-min(c, 1), b, b);
 		precise vec3 weighted = fma(c, d, first);
 		result[2] = weighted;
 	}
-	/* NVIDIA GL rounds the weighted difference first when blending
-	   detail maps or applying the model's colour mask. */
-	bool detail = sum && (inputs == 0x3a0a1a09u || inputs == 0x3c201c01u);
-	if (nvidia && (alpha || detail) && (bits & 4) == 0 && weight < 32 && (inputs >> 24) == (weight | 32))
+	else if ((sum && (inputs == 0x1aa03a09u || inputs == 0x0d202d09u)) ||
+		(nvidia && (bits & 7) == 0 && inputs == (alpha ? 0x1ba03b1cu : 0x1ba03b0cu)))
 	{
-		precise vec3 delta = c * (d - b);
-		result[2] = b + delta;
+		/* The model and particle combiners invert the second weight.
+		   Rounding 1 - a before multiplying changes the particle mask. */
+		precise vec3 weighted = fma(a, b, fma(-min(a, 1), d, d));
+		result[2] = weighted;
+	}
+	else if (sum && inputs == 0x340c0000u)
+		result[2] = fma(vec3(-clamp(reg[4].a, 0, 1)), b, b);
+	/* The water opacity program keeps the two products. Factoring the
+	   shared blue channel changes the opacity in a 16-bit buffer. */
+	else if (nvidia && alpha && inputs == 0x29120911u && (bits & 7) == 0)
+	{
+		precise vec3 opacity = fma(c, d, ab);
+		result[2] = opacity;
+	}
+	else if (nvidia && (bits & 4) == 0 && weight < 32 && (inputs >> 24) == (weight | 32))
+	{
+		/* GL subtracts the weight in the product when blending from
+		   white. A half-grey detail map rounds both products first. */
+		bool white = inputs == 0x3c201c01u || inputs == 0x3a201a09u || inputs == 0x34201408u;
+		bool grey = inputs == 0x39a01909u || inputs == 0x2da00d09u;
+		if (alpha || (sum && (white || grey || inputs == 0x3a0a1a09u || inputs == 0x3c011c02u)))
+		{
+			precise vec3 delta = white ? fma(c, d, -c) : grey ? cd - c * b : c * (d - b);
+			/* Only the inverted operand saturates at an extrapolated edge. */
+			result[2] = mix(b + delta, cd, greaterThan(c, vec3(1)));
+		}
 	}
 #endif
 	for (int i = 0; i < 3; i++)
@@ -355,7 +431,7 @@ const uint model_lights = (features >> 23) & 3u;
 rounds each distant light's colour before adding ambient light. */
 float distant_facing(vec3 n, vec3 direction)
 {
-	if (nvidia && receiver == 3 && (lighting.w & 15) != 0)
+	if (nvidia && receiver == 3)
 		return fma(n.z, direction.z, fma(n.y, direction.y, n.x * direction.x));
 	return dot(n, direction);
 }
@@ -376,10 +452,13 @@ vec3 model_lighting()
 	float first = max(max(facing, -facing * c[14].z), 0);
 	float second = max(distant_facing(n, -c[25].xyz), 0);
 	vec3 light;
-	if (nvidia && receiver == 3 && (lighting.w & 15) != 0)
+	/* The GL fixture program rounds the base light before applying
+	   fixture visibility even when this model has no local shadow. */
+	if (nvidia && receiver == 3 && (spots || (lighting.w & 15) != 0))
 	{
-		precise vec3 base = c[27].xyz + first * c[24].xyz * distant.x * (1 - sunlight.a)
-			+ second * c[26].xyz * distant.y * (1 - sunlight.a);
+		precise vec3 x = first * c[24].xyz * distant.x;
+		precise vec3 y = second * c[26].xyz * distant.y;
+		precise vec3 base = c[27].xyz + fma(x, vec3(-sunlight.a), x) + fma(y, vec3(-sunlight.a), y);
 		light = base;
 	}
 	else light = c[27].xyz + first * c[24].xyz * distant.x * (1 - sunlight.a)
@@ -493,10 +572,28 @@ void shade()
 	reg[1] = final_colour[0];
 	reg[2] = final_colour[1];
 	reg[15].rgb = final_input(efg >> 24) * final_input(efg >> 16);
+#ifdef HALO_VULKAN
+	/* GL contracts the inverted diffuse term of the fog combiner. */
+	if (nvidia && (efg >> 16) == 0x0d24u)
+	{
+		vec3 e = final_input(efg >> 24);
+		reg[15].rgb = fma(-clamp(reg[4].rgb, 0, 1), e, e);
+	}
+#endif
 	reg[14].rgb = final_input(5 | ((efg >> 1) & 32)) + final_input(12 | (efg & 32));
 	if ((efg & 128) != 0) reg[14] = clamp(reg[14], 0, 1);
 	vec3 a = final_input(abcd >> 24);
 	colour.rgb = a * final_input(abcd >> 16) + (1-a) * final_input(abcd >> 8) + final_input(abcd);
+#ifdef HALO_VULKAN
+	/* GL folds the inverted fog weight into the multiplication
+	   before adding the diffuse term. Rounding the weight first
+	   changes individual 16-bit samples. */
+	if (nvidia && abcd == 0x0c3d000fu && efg == 0x0d243c00u)
+	{
+		precise vec3 weight = fma(-a, vec3(clamp(reg[13].a, 0, 1)), a);
+		colour.rgb = weight + reg[15].rgb;
+	}
+#endif
 	colour.a = final_input(efg >> 8).b;
 }
 
@@ -523,6 +620,9 @@ vec3 shadow_blur()
 
 void main()
 {
+#ifdef MULTISAMPLE
+	gl_SampleMask[0] = -1;
+#endif
 #ifdef HALO_VULKAN
 	if ((features & 4096u) != 0)
 	{
@@ -535,11 +635,30 @@ void main()
 	if (spots && receiver == 0) colour.rgb *= beam_visibility(world_position);
 	if ((features & 2) != 0) colour.a = mix(1, colour.a, reg[8].g);
 	colour = clamp(colour, 0, 1);
+#ifdef SURFACE_BLOOM
+	surface_light = (features & (1u << 31)) != 0 ? dot(colour.rgb, vec3(0.2126, 0.7152, 0.0722)) : 0;
+#endif
 	if ((features & 8) != 0)
 	{
+#ifdef MULTISAMPLE
+		/* At a cutout edge cover a fraction of the samples and leave
+		   the original alpha for later passes. */
+		float alpha = colour.a * 255;
+		float distance = alpha - float(alpha_test.z);
+		if (alpha_test.y < 4) distance = -distance;
+		/* At quarter coverage NVIDIA GL can keep one of two
+		   samples. Rounding the quotient first can drop it. */
+		float width = max(fwidth(alpha), 1.0);
+		float coverage = nvidia ? fma(distance, 1 / width, 0.5) : distance / width + 0.5;
+		coverage = clamp(coverage, 0, 1);
+		int samples = int(coverage * float(alpha_test.w) + 0.5);
+		if (samples == 0) discard;
+		gl_SampleMask[0] = (1 << samples) - 1;
+#else
 		uint a = uint(colour.a * 255 + 0.5);
 		uint bit = a < alpha_test.z ? 1 : a == alpha_test.z ? 2 : 4;
 		if ((alpha_test.y & bit) == 0) discard;
+#endif
 	}
 #endif
 }

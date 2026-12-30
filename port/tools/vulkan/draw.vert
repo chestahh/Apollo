@@ -118,7 +118,10 @@ void execute_instruction(uvec4 instruction)
 	if (pixel_lights && (instruction.y >> 24) != 0)
 	{
 		vec3 n = r[(instruction.y >> 24) - 1].xyz;
-		world_normal = vec4(n, length(n));
+		/* Match the GL vertex program's accumulation order before
+		   interpolating the normal length for per-pixel lighting. */
+		float magnitude = nvidia ? sqrt(fma(n.z, n.z, fma(n.y, n.y, n.x * n.x))) : length(n);
+		world_normal = vec4(n, magnitude);
 	}
 	if ((pixel_lights || vertex_lights) && (instruction.w >> 24) != 0)
 		world_position = r[(instruction.w >> 24) - 1].xyz;
@@ -138,12 +141,12 @@ void execute_instruction(uvec4 instruction)
 	vec4 scalar = ilu(s, d);
 #ifdef HALO_VULKAN
 	/* NVIDIA GL contracts the particle fade v.w - distance * scale.
-	   Preserve the factors across intervening writes to other lanes.
-	   The short program's register numbers and masks are constants. */
-	if (nvidia && (program_flags & 65535u) <= 48)
+	   Preserve the factors across writes to other lanes. The longer
+	   program can write the difference to a second register. */
+	if (nvidia)
 	{
-		if (m == 3 && temp == fade_register && (bits >> 24) == 3 &&
-			(instruction.y & 255) == temp && (instruction.y & 0x20000) != 0 &&
+		if (m == 3 && fade_register < 16 && (bits >> 24) == 3 &&
+			(instruction.y & 255) == fade_register && (instruction.y & 0x20000) != 0 &&
 			((instruction.y >> 11) & 3) == 2 && ((instruction.w >> 11) & 3) == 3)
 			product.z = fma(-fade_product.x, fade_product.y, d.z);
 		if (m != 0 && m != 13 && (bits & (2u << 24)) != 0)
@@ -165,7 +168,8 @@ void execute_instruction(uvec4 instruction)
 	   registers between the two point lights and the two distant lights.
 	   Keep position and normal transforms on the invariant path. */
 	uint source = instruction.z & 255;
-	if (vertex_lights && m == 4 && ((instruction.z >> 24) != 0 || source == 32 + 24 || source == 32 + 26))
+	if ((nvidia && (instruction.z & (1u << 19)) != 0) ||
+		(vertex_lights && m == 4 && ((instruction.z >> 24) != 0 || source == 32 + 24 || source == 32 + 26)))
 		product = fma(a, b, d);
 #endif
 	if ((bits & 0x80000000u) != 0)
@@ -282,23 +286,6 @@ void main()
 	gl_Position = control.y != 0 ? attribute_register(0) : clip_position;
 #ifdef HALO_VULKAN
 	if ((program_flags & (1u << 20)) != 0) world_position = attribute_register(0).xyz;
-	/* Mesa's GL framebuffer includes the bottom edge. Move screen
-	fans one exact raster step and track the shift for texture sampling.
-	Strips move only connected endpoints past half a step. */
-	bool fan = (program_flags & 65536u) != 0 && gl_Position.w == 1;
-	bool edge = (program_flags & 131072u) != 0 && attribute_value[15].x < 0;
-	edge_offset = 0;
-	if ((fan || edge) && formats.w != 0 && gl_Position.w > 0)
-	{
-		float h = float(formats.w) * 0.5;
-		float y = h - gl_Position.y / gl_Position.w * h;
-		float centre_y = floor(y) + 0.5;
-		if (fan ? y == centre_y : (centre_y == -attribute_value[15].x && abs(y - centre_y) <= 1.0 / 512.0))
-		{
-			gl_Position.y = (h - centre_y - (fan ? 1.0 / 256.0 : 0.002)) / h * gl_Position.w;
-			if (fan) edge_offset = h - gl_Position.y * h - y;
-		}
-	}
 #endif
 	gl_PointSize = 1;
 	diffuse = clamp(o[3], 0, 1);

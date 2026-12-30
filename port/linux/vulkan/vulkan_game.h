@@ -11,6 +11,7 @@ pointer to a D3D object survives submission.
 #include "nv2a_draw.h"
 
 struct SDL_Window;
+struct SDL_Surface;
 struct modern_shadow_vertex;
 struct vulkan_mesh;
 
@@ -59,18 +60,25 @@ struct vulkan_layout
 struct vulkan_pipeline
 {
 	unsigned attached, topology, cull, colour, blend, source, destination, operation;
-	unsigned depth, write, compare, stencil, test, fail, pass, zfail;
+	unsigned depth, write, compare;
+	unsigned surface, format, samples, coverage;
 	struct vulkan_layout layout;
 };
 
 struct vulkan_sampler
 {
-	unsigned address[3], min, mag, mip, minimum_lod, anisotropy, border;
+	unsigned address[3], min, mag, mip, minimum_lod, anisotropy, border, custom;
 	float bias;
+};
+
+struct vulkan_stencil_state
+{
+	unsigned char enabled, test, fail, pass, zfail;
 };
 
 struct vulkan_draw
 {
+	struct vulkan_stencil_state stencil;
 	struct vulkan_pipeline pipeline;
 	struct vulkan_sampler sampler[4];
 	unsigned texture[4];
@@ -86,15 +94,40 @@ struct vulkan_draw
 };
 
 int vulkan_initialize(struct SDL_Window *window, int frames_in_flight, int statistics);
+const char *vulkan_device_name(void);
+void vulkan_open_cache(const char *root);
+void vulkan_prepare_map(const char *root, const char *name);
+void vulkan_prepare_end(void);
+void vulkan_finish_preparation(void);
+void vulkan_prepare_material(struct vulkan_draw *draw, const struct vulkan_state *state, int hdr, int deep, unsigned samples);
 unsigned vulkan_max_anisotropy(void);
+int vulkan_volume_border(void);
 void vulkan_swap_interval(int interval);
 void vulkan_present(void);
+void vulkan_window_color(int bits);
+int vulkan_window_bits(void);
+int vulkan_output(float scale, int dither, int rectangle[4]);
+void vulkan_fill(const int corners[4], const float color[3], const float ring[4]);
+int vulkan_surface_begin(unsigned target);
+void vulkan_surface_end(void);
+void vulkan_post_reset(void);
+void vulkan_depth_mode(int reversed);
+unsigned vulkan_prepare_samples(unsigned requested);
+unsigned vulkan_bind_samples(unsigned colour, unsigned depth, int screen, unsigned samples);
+void vulkan_bloom_reset(void);
+int vulkan_bloom(unsigned target, const int corners[4], float gain);
+void vulkan_tone_map(unsigned target, const int corners[4], float gain, const float tone[4]);
+typedef int (*vulkan_smaa_lookup)(int area, void *texels, unsigned bytes);
+void vulkan_anti_alias(unsigned target, const int corners[4], vulkan_smaa_lookup lookup);
+unsigned vulkan_screen(unsigned address, unsigned width, unsigned height, int hdr, int deep);
+int vulkan_hdr_supported(void);
 void vulkan_visibility_begin(void);
 void vulkan_visibility_end(unsigned slot, uint64_t test, float area);
 /* The device owns both arrays. Keep them alive through the next read. */
 void vulkan_visibility_after_swap(unsigned *samples, uint64_t *counted);
 void vulkan_visibility_read(void);
 void vulkan_back_buffer(unsigned texture, const char *capture);
+void vulkan_screenshot(void (*save)(struct SDL_Surface *surface));
 unsigned vulkan_target(unsigned address, unsigned width, unsigned height, int depth, unsigned scale, unsigned slot);
 unsigned vulkan_target_find(unsigned address, unsigned scale, unsigned slot);
 void vulkan_evict_shadows(unsigned maximum_scale);
@@ -104,7 +137,6 @@ void vulkan_bind(unsigned colour, unsigned depth);
 void vulkan_copy(unsigned source, unsigned destination, unsigned width);
 void vulkan_clear(unsigned mask, const float *colour, float depth, unsigned stencil, int x, int y, int w, int h);
 int vulkan_vertex_format(unsigned format);
-int vulkan_bottom_edge_rule(void);
 unsigned vulkan_stream(unsigned slot, const void *source, unsigned bytes, unsigned generation);
 void vulkan_range(unsigned count, unsigned elements, int base);
 void *vulkan_vertices(unsigned count, unsigned stride, unsigned indices, uint16_t **out);
@@ -128,7 +160,7 @@ void vulkan_shadow_bsp(const struct vulkan_mesh *mesh, const float *light, const
 	unsigned nodes, unsigned alpha, const float *uv, const unsigned char *owners, int sky);
 void vulkan_shadow_project(unsigned target, const float projection[16], unsigned layer, int clear);
 int vulkan_shadow_view(int viewport[4], float pixel_center[2]);
-int vulkan_shadow_snapshot(unsigned *scene, int copied);
+int vulkan_shadow_snapshot(unsigned *scene, int copied, int reversed);
 struct vulkan_projection
 {
 	float frame[16], camera[16], projection[16];

@@ -3,6 +3,11 @@
 typedef unsigned long DWORD;
 typedef int BOOL;
 static BOOL xgpu_reversed_depth;
+#ifdef HALO_GLES
+#define xgpu_flip_clip_y 1
+#else
+static BOOL xgpu_flip_clip_y;
+#endif
 #define XGPU_VERTEX_ATTRIBUTE_COUNT 16
 #define XGPU_VERTEX_CONSTANT_COUNT 192
 #define XGPU_VERTEX_CONSTANT_BIAS 96
@@ -125,9 +130,12 @@ int main(int argc, char **argv)
 		char *shader;
 #ifndef HALO_GLES
 		xgpu_reversed_depth = reversed;
+		xgpu_flip_clip_y = i & 1;
 #endif
 		shader = nv2a_vertex_shader_to_glsl(programs[i], lengths[i], packed ? 2 : 0,
 			per_pixel && model ? &lighting : NULL, enabled);
+		CHECK((strstr(shader, "gl_Position.y = -gl_Position.y") != NULL) == xgpu_flip_clip_y,
+			"clip origin controls the Y transform in program %u", i);
 		CHECK((strstr(shader, "position.z += depth_bias * position.w") != NULL) == xgpu_reversed_depth,
 			"depth bias follows the desktop depth mode in program %u", i);
 #ifndef HALO_GLES
