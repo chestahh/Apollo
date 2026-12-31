@@ -1,5 +1,6 @@
 """Run an old shortcut against the two files a desktop update installs."""
 
+import json
 import os
 from pathlib import Path
 import shutil
@@ -9,7 +10,7 @@ import sys
 import pytest
 
 from tools import ci_build, symbolize_crash
-from tools.harness import function, read
+from tools.harness import constant, function, read
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -23,6 +24,27 @@ WINDOWS = sys.platform == "win32"
 def test_desktop_release_contains_both_entry_points(platform, game, legacy):
     files = {Path(name).name for name in ci_build.OUTPUTS[platform]}
     assert {game, legacy} <= files
+
+
+@pytest.mark.parametrize("config", ["debug", "release"])
+def test_desktop_package(config):
+    platform = "windows" if WINDOWS else "linux"
+    folder = ROOT / "dist" / f"halo-{platform}-{config}"
+    if not folder.is_dir():
+        pytest.skip("needs the staged desktop build")
+    files = {path.name for path in folder.iterdir() if path.is_file()}
+    assert len(files) <= constant(read("port/linux/src/updater.c"), "MAXIMUM_UPDATE_FILES")
+    assert not {"config.toml", "saves", "maps"} & {path.name for path in folder.iterdir()}
+    manifest = folder / "recomplauncher.json"
+    assert manifest.read_bytes() == (ROOT / manifest.name).read_bytes()
+    data = json.loads(manifest.read_text(encoding="utf-8"))
+    game = "OpenCE.exe" if WINDOWS else "opence"
+    assert set(data["prepare"]["program"]) & files == {game}
+    assert set(data["start"]["program"]) & files == {game}
+    assert ("halo.exe" if WINDOWS else "halo") in files
+    if not WINDOWS:
+        for name in (game, "halo", "halo-server"):
+            assert os.access(folder / name, os.X_OK)
 
 
 @pytest.mark.parametrize("image", ["halo.exe", "OpenCE.exe"])
@@ -140,11 +162,14 @@ static int updater_unpack(const char *zip, char names[][256], int *count, char *
 {
     strcpy(names[0], UPDATE_GAME);
     strcpy(names[1], UPDATE_LAUNCHER);
-    *count = 2;
+    strcpy(names[2], "recomplauncher.json");
+    *count = 3;
     return 1;
 }
 ''',
         function(updater, "updater_install"),
+        function(updater, "zip_name_allowed"),
+        function(updater, "updater_clean_up"),
         read("tools/fixtures/executable_migration.c"),
     ])
 
