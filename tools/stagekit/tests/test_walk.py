@@ -1,6 +1,25 @@
 """scenarios/walk.c: a biped in the chamber, the scripted bot on its controller."""
 
+import runner
+
 PLAY = dict(seconds=30)
+
+
+def test_recomplauncher_plays_the_same_map(stagekit, play, tmp_path):
+    standalone = play("walk")
+    library = tmp_path / "Library \u65e5\u672c"
+    log = tmp_path / "debug.txt"
+    log.write_text("standalone")
+    runner.generate(stagekit, "walk", library)
+    managed = runner.play(tmp_path, library=library, **PLAY)
+    assert managed.logged() == standalone.logged()
+    assert "EXCEPTION" not in managed.debug
+    assert (library / "config.toml").is_file()
+    assert (library / "saves").is_dir()
+    assert (library / "logs/debug.txt").is_file()
+    assert log.read_text() == "standalone"
+    assert not (tmp_path / "config.toml").exists()
+    assert not (tmp_path / "save").exists()
 
 
 def test_stands_on_the_floor(play):
