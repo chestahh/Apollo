@@ -272,14 +272,20 @@ jobs:
           apk=dist/halo-android-release/OpenCE.apk
           tools=$(dirname "$(find "$ANDROID_HOME/build-tools" -name apksigner | sort -V | tail -1)")
           signer() {
-            "$tools/apksigner" verify --print-certs "$1" | sed -n 's/^Signer #1 certificate SHA-256 digest: //p'
+            # APK Signature Scheme v3 labels the signer by SDK range instead of number.
+            "$tools/apksigner" verify --print-certs "$1" |
+              sed -n 's/^Signer .* certificate SHA-256 digest: \([[:xdigit:]]\{64\}\)$/\1/p' | sort -u
           }
           version() {
             "$tools/aapt" dump badging "$1" | sed -n "s/^package: name='com\.halo\.decomp' versionCode='\([0-9]*\)'.*/\1/p"
           }
           current=$(signer "$apk")
           code=$(version "$apk")
-          test -n "$current"
+          if [[ ${#current} != 64 || -z "$code" ]]; then
+            echo "::error::expected one Android signing certificate and the com.halo.decomp version code"
+            exit 1
+          fi
+          echo "Verified com.halo.decomp version code $code"
           if [[ "$GITHUB_REF" != refs/heads/main ]]; then
             test "$code" = 1
             exit 0
