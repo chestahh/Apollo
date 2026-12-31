@@ -1410,11 +1410,13 @@ static void platform_video_shutdown(void)
 {
 	if (!platform_window || SDL_GetCurrentThreadID() != platform_event_thread)
 		return;
+#ifndef HALO_VULKAN
 	if (platform_gl_context)
 	{
 		SDL_GL_DestroyContext(platform_gl_context);
 		platform_gl_context = NULL;
 	}
+#endif
 	SDL_DestroyWindow(platform_window);
 	platform_window = NULL;
 }

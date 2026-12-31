@@ -231,6 +231,23 @@ Check that the selection survives as it does on OpenGL and no pixels
 remain from the previous mask. Check HDR display output separately on
 capable hardware.
 
+Use repeated tread marks on reflective ground to check HDR. Compare the
+back buffer immediately after decals and again after reflections. Alpha
+must stop at one while RGB can exceed one. Verify that the second pass
+leaves depth, stencil and visibility counts intact. Check that a nonfinite
+channel cannot spread through Bloom. Compare Neutral with HDR enabled
+and no curve specified, then select each curve explicitly. Check the
+paper white scale, peak ring, OK, Cancel and restart on an HDR display.
+Record SDR fallback separately.
+
+Repeat a visible impact with Classic, Basic and Advanced decal projection.
+Keep the impact point, target pose and camera fixed for the comparison,
+then move the target through several frames. Verify that the control
+changes the intended receivers and leaves level and item behaviour
+alone. Include a map change and a return to Classic. Run these additional
+checks separately from the frozen routes so the original settings and
+performance targets stay comparable.
+
 ### Before timing a Windows build
 
 Run the two short 2× MSAA comparisons first. Use the east-facing

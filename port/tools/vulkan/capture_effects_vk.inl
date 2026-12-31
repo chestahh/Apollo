@@ -35,6 +35,7 @@ static void capture_image(unsigned id, const char *path, unsigned width, unsigne
 	struct image *src = images[id];
 	struct snapshot *shot = snapshot_new(path, width, height, stride, ext);
 	VkBufferImageCopy copy = {0};
+	int unresolved = src->unresolved;
 
 	copy.imageSubresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
 	copy.imageSubresource.layerCount = 1;
@@ -42,6 +43,9 @@ static void capture_image(unsigned id, const char *path, unsigned width, unsigne
 	transition(src, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
 	record_commands(frame);
 	copy_to_host(commands, src->image, src->layout, shot->buffer, &copy);
+	/* Reading the intermediate pixels can resolve the very samples
+	   that the window shader is meant to read directly. */
+	src->unresolved = unresolved;
 }
 
 void capture_effect_vk(unsigned id, const char *path)

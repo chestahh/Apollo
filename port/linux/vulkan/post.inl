@@ -94,7 +94,8 @@ static VkPipeline post_program(enum post_pass pass)
 		post_vertex = shader("post.vert.spv");
 		post_fragment = shader("post.frag.spv");
 	}
-	if (pass == post_average && !average_fragment) average_fragment = shader("average.frag.spv");
+	if ((pass == post_average || pass == post_average_present) && !average_fragment)
+		average_fragment = shader("average.frag.spv");
 	entry.key.topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
 	entry.key.format = format / 4;
 	entry.key.samples = sample_count(colour);
@@ -131,7 +132,7 @@ static void post_draw_bound(enum post_pass pass, unsigned a, unsigned b, unsigne
 		/* Discarded pixels must not carry the previous view's edges. */
 		vulkan_clear(1, zero, 0, 0, 0, 0, colour->size.width, colour->size.height);
 	}
-	if (pass == post_resolve_depth || pass == post_average) draw.environment[0] = a;
+	if (pass == post_resolve_depth || pass == post_average || pass == post_average_present) draw.environment[0] = a;
 	else draw.texture[0] = a;
 	draw.texture[1] = b;
 	draw.texture[2] = c;
@@ -350,7 +351,15 @@ int vulkan_output(float scale, int dither, int rectangle[4])
 	state.bounds[0] = extent.height;
 	if (window_bits == 16) state.sigma = scale;
 	else if (dither) state.gain = window_bits == 10 ? 1023.0f : 255.0f;
-	post_draw(post_present, 0, back, 0, 0, rectangle[0], rectangle[1], width, height, &state);
+	/* At native resolution each window pixel reads exactly one pair.
+	   Avoid writing and sampling a full intermediate image. Keep the
+	   ordinary resolve for filtering, letterboxing and other formats. */
+	if (src->unresolved && src->format == DEEP_COLOUR && sample_count(src) == 2 &&
+		driver_id == VK_DRIVER_ID_NVIDIA_PROPRIETARY &&
+		src->size.width == extent.width && src->size.height == extent.height)
+		post_draw(post_average_present, 0, src->multisample, 0, 0, 0, 0, width, height, &state);
+	else
+		post_draw(post_present, 0, back, 0, 0, rectangle[0], rectangle[1], width, height, &state);
 	return 1;
 }
 

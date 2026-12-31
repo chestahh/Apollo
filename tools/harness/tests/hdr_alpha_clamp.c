@@ -15,7 +15,8 @@ static float drawn_color, drawn_alpha;
 static int draws, clamp_pass, depth_writes, stencil_writes;
 static struct { GLenum equation; int color, alpha, depth, stencil; } gl;
 static struct { GLenum blend_equation; int color_mask, depth_mask, stencil_write_mask; } gl_state;
-static struct { BOOL visibility_test_active; } device;
+struct surface { DWORD Data; };
+static struct { BOOL visibility_test_active; struct surface *render_target, back_buffer; } device;
 static BOOL target_unclamped;
 static DWORD D3D__RenderState[256];
 struct nv2a_pixel_shader_key { unsigned char source_blend, hdr_alpha_clamp; };
@@ -78,6 +79,34 @@ static void glDrawElementsBaseVertex(GLenum mode, GLsizei count, GLenum type, co
 }
 #include "clamp.inc"
 
+/* Record the two submissions before the local draw state goes away. */
+enum { VK_COLOR_COMPONENT_A_BIT = 8, VK_BLEND_OP_MIN = 3 };
+static struct { BOOL active; } hdr;
+struct vulkan_draw
+{
+	struct { unsigned colour, operation, write; } pipeline;
+	unsigned write_mask;
+};
+struct vulkan_state { struct { unsigned modes; } shader; };
+
+static void vulkan_submit(const struct vulkan_draw *item, const struct vulkan_state *state)
+{
+	if (!draws)
+	{
+		CHECK(item->pipeline.colour == 15 && !item->pipeline.operation && item->pipeline.write &&
+			item->write_mask == 127 && state->shader.modes == 1, "changed the original draw");
+	}
+	else
+	{
+		CHECK(item->pipeline.colour == VK_COLOR_COMPONENT_A_BIT && item->pipeline.operation == VK_BLEND_OP_MIN,
+			"expected minimum into alpha alone");
+		CHECK(!item->pipeline.write && !item->write_mask, "second draw wrote depth or stencil");
+		CHECK(state->shader.modes == (1u << 20 | 1), "lost the texture mode or the alpha pass");
+	}
+	draws++;
+}
+#include "submit.inc"
+
 /* prepare_draw's part: whether the draw is one drawn again */
 static BOOL prepare(unsigned char source_blend)
 {
@@ -111,7 +140,27 @@ int main(int argc, char **argv)
 	const char *case_name = argc > 1 ? argv[1] : "";
 	int index;
 
-	CASE("decals")
+	CASE("vulkan")
+	{
+		struct surface surface;
+
+		device.render_target = &surface;
+		device.back_buffer.Data = 1;
+		for (index = 0; index < 5; index++)
+		{
+			struct vulkan_draw item = { { 15, 0, 1 }, 127 };
+			struct vulkan_state shader = { { 1 } };
+
+			state(D3DBLEND_DESTCOLOR, index == 4 ? D3DBLEND_ZERO : D3DBLEND_SRCCOLOR);
+			hdr.active = index != 1;
+			surface.Data = index == 2 ? 2 : 1;
+			device.visibility_test_active = index == 3;
+			draws = 0;
+			vulkan_submit_geometry(&item, &shader);
+			CHECK(draws == (index ? 1 : 2), "%d Vulkan draws for case %d", draws, index);
+		}
+	}
+	else CASE("decals")
 	{
 		/* a vehicle's tread marks, one laid over another by each kind of draw */
 		state(D3DBLEND_DESTCOLOR, D3DBLEND_SRCCOLOR);

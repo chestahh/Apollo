@@ -101,7 +101,7 @@ void vulkan_prepare_end(void);
 void vulkan_finish_preparation(void);
 void vulkan_prepare_material(struct vulkan_draw *draw, const struct vulkan_state *state, int hdr, int deep, unsigned samples);
 unsigned vulkan_max_anisotropy(void);
-int vulkan_volume_border(void);
+int vulkan_custom_border(void);
 void vulkan_swap_interval(int interval);
 void vulkan_present(void);
 void vulkan_window_color(int bits);

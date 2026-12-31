@@ -588,7 +588,7 @@ only the referenced range. The fallback still expands unsupported or
 unaligned declarations and primitives that need new indices. Immediate
 draws pack only position and the registers written since Begin.
 
-Each fenced slot reserves 4 MiB of its mapped stream for reusable geometry
+Each fenced slot reserves 5 MiB of its mapped stream for reusable geometry
 and keeps a CPU copy of those bytes. The address and length select up to
 eight candidate ranges. After a range of at least 4 KiB repeats, the
 device asks the desktop memory watch to protect it. An unchanged generation
@@ -600,7 +600,13 @@ The first version tried one candidate. Two Linux runs streamed 16 and
 145 KiB per frame because unrelated ranges could evict one another.
 The device can replace a range from an earlier recording after its fence
 signals. A second write during recording must use different storage.
-When the cache fills, further misses stream until the next safe reset.
+When a new range cannot fit, it uses ordinary streaming. After the
+fence signals, keep the ranges used in that recording. Place each new
+range in the smallest span of free 4 KiB pages that fits. This leaves
+room for large meshes without uploading the entire cache on overflow.
+The earlier 4 MiB limit was smaller than the geometry used in one
+frame on the Standard route with MSAA. The extra MiB per slot costs
+6 MiB for three slots including their CPU copies.
 If the CPU copy cannot be allocated, draws use ordinary streaming.
 These entries hold bytes only. A changed map, buffer, declaration or
 index range cannot inherit the previous drawing state.
@@ -1411,6 +1417,19 @@ nearest half float with ties up. The Vulkan attachment truncated the
 same averages. Round before storing, including the range below the
 smallest normal half float.
 
+On NVIDIA, when the 16-bit normalised back buffer and window are the
+same size, the display shader can average two samples at the pixel
+it is drawing. This saves a full image write and read. Keep the
+resolved texture available on demand for a screenshot or a later draw.
+Use the ordinary path when scaling, letterboxing or reading other
+formats. Check the dithered window separately from the screenshot.
+Multiplication by the nearest float to 1/65535 rounds 512 of the
+65,536 channel values differently from a normalised texture read.
+For a channel value `n`, let `h = n / 65536`. This is exact. Adding
+`h / 65535` to `h` in one fused operation gave the expected rounding
+for every value. The moving PCSS replay caught three differences
+of one level in the 10-bit window before this correction.
+
 Check cutouts at partial coverage. The two-sample case can select one
 sample at quarter coverage and none one rounding step below it. On
 NVIDIA, OpenGL adds the half-pixel offset in the same operation as
@@ -1435,7 +1454,11 @@ noncentral tap in that order. In the east-facing replay, NVIDIA OpenGL
 attenuated the object radius in one fused operation. It rounded the
 Fast pattern and the scaled offset separately before adding the centre.
 A single float step in the radius changed the bilinear weights on the
-detail tile. The same filter runs on models and level surfaces.
+detail tile. Check the model shader separately. On the first-person
+weapon NVIDIA OpenGL adds the centre in the same operation as scaling
+the detail offset. It measures the fade from the centre before adding
+the half-tile translation. Compare the lit colour before multiplying
+by visibility, since regrouping those products can change a sample.
 
 On llvmpipe with four samples, a horizontal edge can pass through a
 sample without touching a pixel centre. Recording the primitive at each
@@ -1451,6 +1474,12 @@ gamma with a single-precision denominator. On the NVIDIA driver, match
 the fused operations in the GT7 curve before encoding luminance. On
 llvmpipe, keep the OpenGL expression order. Test both with and without
 Bloom to distinguish the composite from the curve.
+
+Check Neutral at exposure 4 with Stronger Bloom. Compare the largest
+channel, its compressed value and the fade to white before checking
+the final blend. On NVIDIA, both the subtraction and the addition in
+that blend use the same unrounded product. Comparing only the default
+exposure missed differences that reached the window at exposure 4.
 
 When checking a one-level difference at the window, keep dithering on
 and restart with 8-bit output. This keeps the 16-bit back buffer. In a
@@ -1474,6 +1503,15 @@ The display draw handles the window format, letterboxing, scaling and
 dithering. A key screenshot records the back buffer at draw resolution
 with opaque alpha. Compare the actual window separately. A floating-point
 window on an SDR desktop cannot establish physical HDR output.
+
+To check the calibration shader on an SDR desktop that accepts scRGB,
+substitute a display white of 2 and headroom of 5 in the capture build
+only. The peak square should read 10 (800 nits) and its ring 125
+(10,000 nits). Set the peak to 1,000 nits and check that the square
+changes to 12.5. With the original values, move down to Paper White.
+Check all eight greys, the white square at 2 and its ring at 10.
+Schedule the input by game tick so both renderers show the same row.
+Restore the real display query for the fallback and hardware tests.
 
 #### Comparing effects
 
@@ -1511,14 +1549,16 @@ light falloff near each face of the texture. The loading screen can
 leave a grey border on that stage. Even with the same coordinates,
 derivatives and mip level, adding the border after filtering transparent
 black changed the light reflected on the weapon. Use the sampler's
-custom colour for volumes when the device supports it without a format
-and the custom sampler limit covers the full sampler budget. Keep the
-shader calculation available on other devices.
+custom colour for 2D textures and volumes when the device supports it
+without a format and the custom sampler limit covers the full sampler
+budget. Keep the shader calculation available on other devices.
 
 The radar mask uses the same nonzero border alpha as the sweep. At the
 edge of the 64-pixel render target, the filter can reach beyond the sampled
 mip level even though it would stay inside the original texture. Weight the
 border at the dimensions of each sampled level before blending the levels.
+Check the blip's red channel after drawing the mask. A change in the
+mask's alpha affects the destination through the source alpha blend.
 The first-person weapon also exercises the vertex program's distant lights
 when neither point light tests for occlusion. Its colour accumulates in
 temporary registers before interpolation.
@@ -1593,10 +1633,12 @@ The following table describes what to observe. Record the results separately.
 | Settings under `display` | Where to check the result |
 | --- | --- |
 | `fullscreen`, `mode`, `resolution`, `window_size`, `window_scale`, `resolution_scaling` | Check the drawable and back buffer separately at window creation, resize and a mode change. Include letterboxing, the original resolution and the supersampling limit. |
-| `vsync`, `max_fps`, `frames_in_flight`, `nvidia_threading` | Check swap interval on focus changes, actual frame intervals, queue depth and the OpenGL profile at startup. Vulkan creates no OpenGL context. |
+| `vsync`, `max_fps`, `frames_in_flight`, `nvidia_threading`, `nvidia_present` | Check swap interval on focus changes, actual frame intervals, queue depth and the OpenGL profile at startup. Check NVIDIA Auto, DXGI and Driver presentation on Windows. Vulkan must leave the OpenGL profile alone. Verify the Vulkan swapchain directly in windowed and fullscreen modes. |
 | `show_fps`, `latency_meter`, `stats_log` | Compare the counter and input indicator in motion. Check that the periodic log names the selected device and map. |
 | `interpolation`, `direct_camera`, `fov`, `reticle_scale`, `viewmodel_fov`, `viewmodel_visible`, `passenger_third_person` | Check the moving camera, zoom, reticle, gun and passenger view. Compare against a stationary frame and the same view after dismounting. |
-| `anti_aliasing`, `color_depth`, `dithering`, `bloom`, `surface_bloom`, `hdr`, `hdr_exposure`, `hdr_tone_mapping`, `hdr_output`, `hdr_paper_white`, `hdr_peak_brightness` | Check the view passes above, the window selected at startup, calibration bars, display headroom and the SDR fallback. HDR settings are file controls. |
+| `anti_aliasing`, `color_depth`, `dithering`, `bloom`, `surface_bloom` | Check view boundaries, masks, sample counts, resolve precision, the display conversion and screenshots before dithering. |
+| `hdr`, `hdr_exposure`, `hdr_tone_mapping`, `hdr_output`, `hdr_paper_white`, `hdr_peak_brightness` | Check Video Setup → HDR, including Neutral by default, GT7, ACES and Reinhard. Check exposure from the configuration file. Verify alpha under overlapping decals, bright highlights with Bloom, window selection after restart, calibration patterns, display headroom and SDR fallback. |
+| `decal_projection` | Compare Classic level decals, Basic scenery and device collision surfaces and Advanced render meshes including moving vehicles and animated bipeds. Check the legacy setting, unchanged items, unloading and return to Classic. |
 | `high_res_hud`, `high_res_text`, `widescreen_loading` | Compare the HUD, scaled menu text, title pictures and loading frames. Check replacements with and without bitmap mods. |
 | `menus`, `menu_language`, `menu_cursor`, `map_selection_layout`, `map_thumbnail_style` | Check the PC and Xbox menus, cursor position, map list and vote pictures, including after returning from play. |
 | `hud_button_style` and its Xbox, PlayStation and Switch choices, `hud_bumper_style`, the Duke, Slim and 360 bumper and Start/Back choices, `keyboard_glyphs`, `menu_button_glyphs`, `menu_glyph_style` | Switch input devices. Check prompt text, glyphs and placement in the HUD and menus. |
@@ -1927,11 +1969,16 @@ before starting the next milestone.
 | 5 | Render targets, Classic shadows, transparency, decals, water, mirrors, particles, fog, flare queries and screen effects. | Matched intermediate images and query histories, no accidental feedback or foreground halos. Check each split and secondary view. |
 | 6 | Dynamic emitters, volume uploads, model slots, local Hard cubes, first-person exclusions and cached faces. | Check cold firing, sustained bursts, active camouflage, vehicles and cutouts. Compare forced redraw against reuse and measure the heavy minute. |
 | 7 | Environmental projection, fixtures, flashlight, sun tiles, distant coverage and both Soft filters. | Run the Radeon matrix, verify each light family in isolation and combined, check scope and moving transitions. Report unverified hardware explicitly. |
-| 8 | Match post-processing, AA, HDR, presentation, high-resolution imagery, mods and all map-family-specific rendering. | Full desktop feature matrix, no missing or degraded passes, equivalent capture and UI output. Test performance without validation instrumentation. |
-| 9 | Optimize measured bottlenecks individually and together. Complete startup selection and recovery. | Pass pacing, memory, latency and [performance gates](renderer_validation.md#decision-rule). Keep GL selectable before considering a default change. |
+| 8 | Match post-processing, AA, HDR and its calibration menu, all three decal projection modes, presentation, high-resolution imagery, mods and map-family rendering. | Run the [display checks](#display-checks-by-caller) and [visual comparisons before timing](renderer_validation.md#before-timing-a-windows-build). Require matching passes, captures, UI, FPS and frame pacing. |
+| 9 | Optimize measured bottlenecks individually and together. Complete startup selection and recovery. | Repeat M8 after each rendering change. Pass pacing, memory, latency and [performance gates](renderer_validation.md#decision-rule) on all twelve frozen cases. Keep OpenGL the default. |
 | 10 | Android host integration, surface lifecycle, uploads, full existing Android feature set and fallback. | Physical-device parity, thermal runs, emulator checks and no new import or ABI mismatches. |
 | 11 | Browser WGSL translation, worker integration, image comparisons, device loss and fallback. | WebGPU and WebGL 2 comparisons across supported browsers. Preserve playback on browsers without WebGPU. |
 | 12 | Consider retiring GL separately for each supported platform. | Verify all configurations, provide a rollback build and resolve coverage gaps first. A desktop result cannot authorize removal of a browser or mobile path. |
+
+For M10 and M11 repeat the decal and HDR checks against the platform's
+existing renderer. Include the half-float capability check, the fallback
+when it fails and the alpha mask used for reflections. Keep the desktop
+HDR display and calibration controls out of the mobile and web menus.
 
 ### Build and rollback checks
 

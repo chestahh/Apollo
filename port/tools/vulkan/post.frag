@@ -28,6 +28,11 @@ layout(location=0) out vec4 result;
 #define ring metrics
 #define scale sigma
 #define steps bloom_gain
+vec3 window_colour(vec2 position)
+{
+	return textureLod(color_texture, vec2(position.x, 1.0 - position.y), 0.0).rgb;
+}
+#include "present.glsl"
 #include "post.glsl"
 
 void main()

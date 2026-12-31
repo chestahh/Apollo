@@ -11,9 +11,17 @@ retiring the targets and check both colours after submission.
 #include <vulkan/vulkan_core.h>
 #include "vulkan_game.h"
 #include "../../linux/include/modern_shadows.h"
+#include "../../linux/game/map_loading.h"
 
 static SDL_Window *window;
 static unsigned mask, cube;
+
+/* The standalone device has no map or loading screen. */
+void map_loading_cached_programs(long index, long count)
+{
+	(void)index;
+	(void)count;
+}
 
 static void close_window(void)
 {

@@ -60,6 +60,8 @@ def shaders(n, platform, out):
     n.build(outputs=shared, rule=rule + "_filter", inputs=[SUN, SPOTS, Path("tools/vulkan_game.py")])
     post = out / "post.glsl"
     n.build(outputs=post, rule=rule + "_filter", inputs=[POST, SMAA, Path("tools/vulkan_game.py")])
+    present = out / "present.glsl"
+    n.build(outputs=present, rule=rule + "_filter", inputs=[POST, Path("tools/vulkan_game.py")])
     n.rule(rule, command=shell + f"glslc --target-env=vulkan1.3 -I{out.as_posix()} -DHALO_VULKAN $defines $in -o $out && "
                          "spirv-val --target-env vulkan1.3 $out")
     outputs = []
@@ -78,6 +80,8 @@ def shaders(n, platform, out):
         includes = []
         if name == "post.frag":
             includes.append(post)
+        if name in ("post.frag", "average.frag"):
+            includes.append(present)
         if name.startswith("projector."):
             includes.append(SOURCE / "projector.glsl")
         if name.startswith(("draw.", "projector.")):
@@ -108,8 +112,9 @@ def tone_shader():
     tone = tone.replace("1.0 / GAMMA", str(single(1 / single(2.2))))
     tone = tone.replace("color = add_bloom(color);", "if (bloom_gain > 0) color = add_bloom(color);")
 
-    # NVIDIA's GL compiler contracts the GT curve before PQ encoding
-    # amplifies rounding errors. Mesa keeps the original grouping.
+    # NVIDIA GL contracts the GT curve before PQ encoding. For Neutral
+    # it uses the scaled colour in both products of the blend without
+    # rounding it first. Mesa keeps the original grouping.
     for expression, replacement in (
         ("(1.0 - linear_weight) * MID_POINT * pow(x / MID_POINT, TOE_STRENGTH) + linear_weight * x",
          "fma(fma(-linear_weight, MID_POINT, MID_POINT), pow(x / MID_POINT, TOE_STRENGTH), linear_weight * x)"),
@@ -119,6 +124,13 @@ def tone_shader():
          f"fma(ucs.x, 1.0 / rgb_to_ictcp(vec3(target)).x, -0.98) * {single(1 / (single(1.16) - single(0.98)))})), ucs.yz)"),
         ("extended_reinhard(luminance, WHITE)",
          "(fma(luminance * luminance, 1.0 / (WHITE * WHITE), luminance) / (1.0 + luminance))"),
+        ("value * (1.0 + value / (white * white))",
+         "fma(value / (white * white), value, value)"),
+        ("FADE * (largest - rolled) / peak + 1.0",
+         "fma(FADE / peak, largest - rolled, 1.0)"),
+        ("mix(color * (rolled / largest), vec3(rolled), neutral_fade(largest, rolled, peak))",
+         "fma(color, vec3(rolled / largest), fma(-color, vec3(rolled / largest), vec3(rolled))"
+         " * neutral_fade(largest, rolled, peak))"),
     ):
         if tone.count(expression) != 1:
             raise ValueError(f"Check tone mapping against {POST}: {expression}")
@@ -126,13 +138,26 @@ def tone_shader():
     return tone
 
 
+def kernel(name, source):
+    source = re.sub(r"^(uniform |out vec4 result;).*?\n", "", source, flags=re.M)
+    return source.replace("void main()", f"void {name}()")
+
+
+def present_shader():
+    # Use the same conversion and noise for a filtered or multisampled source.
+    source = shader_string(POST, "present_source")
+    source = source.replace("textureLod(color_texture, vec2(position.x, 1.0 - position.y), 0.0).rgb",
+                            "window_colour(position)")
+    source = source.replace("float noise =", "precise float noise =")
+    source = source.replace("0.06711056 * x + 0.00583715 * y", "fma(0.06711056, x, 0.00583715 * y)")
+    source = source.replace("value * steps + 0.015625 + 0.96875 * noise",
+                            "fma(value, steps, fma(0.96875, noise, 0.015625))")
+    return kernel("present", source.replace("gl_FragCoord", "window_pixel"))
+
+
 def post_shader():
     # Share the GL kernels. The Vulkan module supplies the samplers and
     # draw constants, and specialises one entry point per pass.
-    def kernel(name, source):
-        source = re.sub(r"^(uniform |out vec4 result;).*?\n", "", source, flags=re.M)
-        return source.replace("void main()", f"void {name}()")
-
     result = shader_string(POST, "bloom_brightness")
     down, extract, blur, composite = shader_string(POST, "bloom_sources")
     # Round each highlighted channel before applying contrast. Reordering
@@ -147,6 +172,7 @@ def post_shader():
     combine = combine.replace("bloom_gain * room * glow",
                               "(nvidia ? fma(-bloom_gain, occupied, bloom_gain) : bloom_gain * (1.0 - occupied)) * glow")
     result += kernel("composite", combine)
+    result += shader_string(POST, "usable_light")
     result += "#define HDR_BLOOM\n" + shader_string(POST, "hdr_bloom_source_light")
     result += kernel("hdr_scene", down) + kernel("hdr_extract", extract)
     # GL rounds the light from sand before adding it to the glow.
@@ -164,15 +190,8 @@ def post_shader():
     result += kernel("fxaa", shader_string(POST, "fxaa_source"))
     # The window shaders measure rows from the bottom, including the
     # dither pattern. Vulkan's framebuffer coordinates start at the top.
-    for name in ("present", "fill"):
-        source = shader_string(POST, name + "_source")
-        # Contract x with the product of y, then apply noise before
-        # quantising the colour. The other order moves a dither step.
-        source = source.replace("float noise =", "precise float noise =")
-        source = source.replace("0.06711056 * x + 0.00583715 * y", "fma(0.06711056, x, 0.00583715 * y)")
-        source = source.replace("value * steps + 0.015625 + 0.96875 * noise",
-                                "fma(value, steps, fma(0.96875, noise, 0.015625))")
-        result += kernel(name, source.replace("gl_FragCoord", "window_pixel").replace("color.rgb", "tone.rgb"))
+    source = shader_string(POST, "fill_source")
+    result += kernel("fill", source.replace("gl_FragCoord", "window_pixel").replace("color.rgb", "tone.rgb"))
     result += "#define SMAA_GLSL_4 1\n#define SMAA_RT_METRICS metrics\n#define SMAA_PRESET_HIGH 1\n"
     result += re.sub(r"[^\x00-\x7f]", " ", SMAA.read_text(encoding="latin1")) + "\n"
     for name, source in zip(("edges", "weights", "blend"), shader_string(POST, "smaa_mains"), strict=True):
@@ -182,6 +201,8 @@ def post_shader():
 
 if __name__ == "__main__" and Path(sys.argv[1]).name == "post.glsl":
     Path(sys.argv[1]).write_text(post_shader())
+elif __name__ == "__main__" and Path(sys.argv[1]).name == "present.glsl":
+    Path(sys.argv[1]).write_text(present_shader())
 elif __name__ == "__main__":
     # The game fetches projected depths by texel, without a sampler.
     shader = shader_string(SUN, "shadow_filter").replace("sampler2D ", "texture2D ")

@@ -289,12 +289,18 @@ mat3 combine(uint inputs, uint outputs, bool alpha)
 	if (llvmpipe && (bits & 7) == 0 && (inputs >> 24) == weight)
 		result[2] = a * (b + d);
 	/* NVIDIA GL rounds the reflection before adding the diffuse
-	   product. The scope blur weights its third sample the same way. */
+	   product. The scope blur and particle tint also round cd first. */
 	bool sum = nvidia && !alpha && (bits & 7) == 0;
-	if (sum && (inputs == 0x08040b1du || inputs == 0xcc118b11u || inputs == 0x1c0b050du))
+	if (sum && (inputs == 0x08040b1du || inputs == 0xcc118b11u || inputs == 0x1c0b050du || inputs == 0x1c051da0u))
 	{
 		precise vec3 weighted = fma(a, b, cd);
 		result[2] = weighted;
+	}
+	/* GL subtracts the particle samples before applying the half bias. */
+	if (nvidia && (bits & 7) == 0 && inputs == (alpha ? 0x0820a920u : 0x1920b820u))
+	{
+		precise vec3 mask = (a - max(channel(inputs >> 8, alpha), 0)) + 0.5;
+		result[2] = mask;
 	}
 	/* The particle mask squares a signed value. GL multiplies by
 	   twice the unsigned alpha, then subtracts the signed value. */
@@ -329,11 +335,12 @@ mat3 combine(uint inputs, uint outputs, bool alpha)
 		result[2] = biased;
 	}
 	/* GL folds the inverted weight into the product on ground,
-	   reflections and particles. The scope uses a different ab. */
+	   reflections, particles and the HUD. The scope uses a different ab. */
 	bool ground = (!alpha && inputs == 0x311a1118u) || inputs == (alpha ? 0x381a1819u : 0x380a1809u);
 	bool reflection = inputs == (alpha ? 0x2c120c11u : 0x2c020c01u);
 	if (nvidia && (bits & 7) == 0 &&
-		(ground || reflection || (!alpha && (inputs == 0x2c0d0c0bu || inputs == 0x250c0508u || inputs == 0x3809180cu))))
+		(ground || reflection || (!alpha && (inputs == 0x2c0d0c0bu || inputs == 0x250c0508u ||
+			inputs == 0x3809180cu || inputs == 0x3c011c02u))))
 	{
 		precise vec3 first = inputs == 0x3809180cu ? ab : fma(-min(c, 1), b, b);
 		precise vec3 weighted = fma(c, d, first);
@@ -359,10 +366,11 @@ mat3 combine(uint inputs, uint outputs, bool alpha)
 	else if (nvidia && (bits & 4) == 0 && weight < 32 && (inputs >> 24) == (weight | 32))
 	{
 		/* GL subtracts the weight in the product when blending from
-		   white. A half-grey detail map rounds both products first. */
+		   white. A half-grey detail map or opacity mask rounds both
+		   products before subtracting them. */
 		bool white = inputs == 0x3c201c01u || inputs == 0x3a201a09u || inputs == 0x34201408u;
-		bool grey = inputs == 0x39a01909u || inputs == 0x2da00d09u;
-		if (alpha || (sum && (white || grey || inputs == 0x3a0a1a09u || inputs == 0x3c011c02u)))
+		bool grey = inputs == 0x39a01909u || inputs == 0x2da00d09u || inputs == 0x21a00119u;
+		if (alpha || (sum && (white || grey || inputs == 0x3a0a1a09u)))
 		{
 			precise vec3 delta = white ? fma(c, d, -c) : grey ? cd - c * b : c * (d - b);
 			/* Only the inverted operand saturates at an extrapolated edge. */
@@ -456,8 +464,10 @@ vec3 model_lighting()
 	   fixture visibility even when this model has no local shadow. */
 	if (nvidia && receiver == 3 && (spots || (lighting.w & 15) != 0))
 	{
-		precise vec3 x = first * c[24].xyz * distant.x;
-		precise vec3 y = second * c[26].xyz * distant.y;
+		/* Round the lit colour before multiplying by visibility. Folding
+		   visibility into the facing term can change a 16-bit sample. */
+		precise vec3 x = fma(vec3(first), c[24].xyz, vec3(0)) * distant.x;
+		precise vec3 y = fma(vec3(second), c[26].xyz, vec3(0)) * distant.y;
 		precise vec3 base = c[27].xyz + fma(x, vec3(-sunlight.a), x) + fma(y, vec3(-sunlight.a), y);
 		light = base;
 	}
@@ -660,5 +670,7 @@ void main()
 		if ((alpha_test.y & bit) == 0) discard;
 #endif
 	}
+	/* In the HDR alpha pass the blend takes min(destination alpha, 1). */
+	if ((modes & (1u << 20)) != 0) colour.a = 1;
 #endif
 }

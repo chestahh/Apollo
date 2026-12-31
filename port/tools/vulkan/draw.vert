@@ -161,9 +161,9 @@ void execute_instruction(uvec4 instruction)
 		if (s != 0 && (bits & (2u << 16)) != 0 && (m == 0 ? temp : 1) == fade_register)
 			fade_register = 16;
 	}
-	/* NVIDIA GL rounds the model's reflection scale and offset once. */
+	/* NVIDIA GL rounds the scale and offset of oD1 once. */
 	if (nvidia && (instruction.z & (1u << 18)) != 0)
-		product = fma(b, c[15], d);
+		product = fma(b, (instruction.w & 255) == 32 + 13 ? c[14] : c[15], d);
 	/* GL rounds each colour accumulation once, including temporary
 	   registers between the two point lights and the two distant lights.
 	   Keep position and normal transforms on the invariant path. */

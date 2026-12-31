@@ -22,7 +22,7 @@ holds the operands and vertex data the shaders will read after submission.
 #define DRAW_LIMIT 1024
 
 enum draw_resource { draw_vertices, draw_indices, draw_texture, draw_palette };
-enum draw_source { draw_arrays, draw_indexed, draw_immediate };
+enum draw_source { draw_nonindexed, draw_indexed, draw_immediate };
 enum draw_topology { draw_points, draw_lines, draw_triangles, draw_topology_count };
 
 /* ---------- structures */

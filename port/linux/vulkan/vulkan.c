@@ -28,7 +28,8 @@ Desktop Vulkan 1.3. Keep native driver structures out of the game's
 #define SET_CACHE_SIZE 1024
 #define GEOMETRY_SLOTS 1024
 #define GEOMETRY_PROBES 8
-#define GEOMETRY_BYTES (4 * 1024 * 1024)
+#define GEOMETRY_BYTES (5 * 1024 * 1024)
+#define GEOMETRY_PAGE 4096
 #define MAX_IMAGES 16384
 #define VISIBILITY_QUERIES 4096
 #define DECODED_TEXTURE_BYTES (32 * 1024 * 1024)
@@ -147,7 +148,9 @@ struct geometry_cache
 	struct geometry_range ranges[GEOMETRY_SLOTS];
 	unsigned char *copy, *mapped;
 	VkBuffer buffer;
-	unsigned used, recording;
+	/* At most one gap before each range and one after the last. */
+	struct { unsigned offset, size; } gaps[GEOMETRY_SLOTS + 1];
+	unsigned gap_count, recording;
 	int full;
 };
 
@@ -196,7 +199,7 @@ enum post_pass
 	post_downsample, post_extract, post_surface, post_blur, post_composite,
 	post_hdr_scene, post_hdr_extract, post_hdr_surface, post_tone_map, post_readback,
 	post_fxaa, post_edges, post_weights, post_blend, post_present, post_fill, post_readback_deep,
-	post_resolve_depth, post_average, post_count
+	post_resolve_depth, post_average, post_average_present, post_count
 };
 
 enum pipeline_kind
@@ -219,7 +222,7 @@ struct command
 	union
 	{
 		struct { VkImageView colour, depth, mask; VkRect2D area; int clear, stencil, clear_mask; } pass;
-		VkImageMemoryBarrier barrier;
+		struct { VkImageMemoryBarrier image; int volume; } barrier;
 		struct { VkClearAttachment values[2]; unsigned count; VkClearRect rect; } clear;
 		struct recorded_draw draw;
 		struct { VkImage source, destination; VkImageBlit region; } blit;
@@ -335,7 +338,7 @@ static struct sampler *samplers[64];
 static struct frame frames[MAX_FRAMES], *frame;
 static unsigned frame_count, max_anisotropy;
 static VkBool32 provoking_vertex_last;
-static int volume_border;
+static int custom_border;
 static VkDriverId driver_id;
 static char device_name[VK_MAX_PHYSICAL_DEVICE_NAME_SIZE];
 static VkPipeline bound_pipeline;
@@ -615,6 +618,51 @@ static void release_streams(struct stream **list)
 static unsigned char *reserve_stream(struct stream **list, unsigned bytes, VkBuffer *buffer, VkDeviceSize *offset,
 	unsigned local_block);
 
+static void begin_geometry(struct geometry_cache *cache)
+{
+	if (!cache->recording || cache->recording == ~0u)
+	{
+		SDL_memset(cache->ranges, 0, sizeof(cache->ranges));
+		cache->gap_count = 1;
+		cache->gaps[0].offset = 0;
+		cache->gaps[0].size = GEOMETRY_BYTES;
+		cache->recording = 0;
+	}
+	else if (cache->full)
+	{
+		unsigned char occupied[GEOMETRY_BYTES / GEOMETRY_PAGE] = { 0 };
+		unsigned i, start;
+
+		/* Keep the last recording's draws. Clearing them all on overflow
+		makes a scene just larger than the cache upload it every frame. */
+		for (i = 0; i < SDL_arraysize(cache->ranges); i++)
+		{
+			struct geometry_range *range = &cache->ranges[i];
+
+			if (range->recording != cache->recording)
+				range->size = 0;
+			else if (range->size)
+			{
+				unsigned first = range->offset / GEOMETRY_PAGE;
+				unsigned last = (range->offset + range->size - 1) / GEOMETRY_PAGE;
+
+				SDL_memset(occupied + first, 1, last - first + 1);
+			}
+		}
+		cache->gap_count = 0;
+		for (i = 0; i < SDL_arraysize(occupied); i++)
+		{
+			if (occupied[i]) continue;
+			start = i;
+			while (i < SDL_arraysize(occupied) && !occupied[i]) i++;
+			cache->gaps[cache->gap_count].offset = start * GEOMETRY_PAGE;
+			cache->gaps[cache->gap_count++].size = (i - start) * GEOMETRY_PAGE;
+		}
+	}
+	cache->recording++;
+	cache->full = 0;
+}
+
 static void begin_frame(void)
 {
 	VkCommandBufferBeginInfo begin = { VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO };
@@ -666,13 +714,7 @@ static void begin_frame(void)
 	}
 	for (stream = frame->streams; stream; stream = stream->next)
 		stream->used = stream->buffer == frame->geometry.buffer ? GEOMETRY_BYTES : 0;
-	if (!++frame->geometry.recording || frame->geometry.full)
-	{
-		SDL_memset(frame->geometry.ranges, 0, sizeof(frame->geometry.ranges));
-		frame->geometry.used = 0;
-		frame->geometry.recording = 1;
-		frame->geometry.full = 0;
-	}
+	begin_geometry(&frame->geometry);
 	if (!frame->geometry.buffer)
 	{
 		VkDeviceSize offset;
@@ -768,7 +810,7 @@ static void record_pass(VkCommandBuffer buffer, const struct command *command)
 
 static void record_draw(struct frame *slot, const struct recorded_draw *draw);
 
-static VkPipelineStageFlags image_stages(VkImageLayout layout)
+static VkPipelineStageFlags image_stages(VkImageLayout layout, int volume)
 {
 	switch (layout)
 	{
@@ -780,7 +822,9 @@ static VkPipelineStageFlags image_stages(VkImageLayout layout)
 	case VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL:
 		return VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT;
 	case VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL:
-		return VK_PIPELINE_STAGE_VERTEX_SHADER_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT;
+		/* Only the visibility volumes at binding 4 are sampled in the
+		   vertex shader. Let vertex work overlap other texture reads. */
+		return VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | (volume ? VK_PIPELINE_STAGE_VERTEX_SHADER_BIT : 0);
 	case VK_IMAGE_LAYOUT_UNDEFINED:
 		return VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT;
 	default:
@@ -798,13 +842,14 @@ static unsigned record_barriers(VkCommandBuffer buffer, const struct command *co
 
 	for (n = 0; n < count && n < SDL_arraysize(barriers) && commands[n].operation == image_barrier; n++)
 	{
-		const VkImageMemoryBarrier *barrier = &commands[n].data.barrier;
+		const VkImageMemoryBarrier *barrier = &commands[n].data.barrier.image;
+		int volume = commands[n].data.barrier.volume;
 
 		for (i = 0; i < n; i++)
 			if (barriers[i].image == barrier->image) break;
 		if (i < n) break;
-		source |= image_stages(barrier->oldLayout);
-		destination |= image_stages(barrier->newLayout);
+		source |= image_stages(barrier->oldLayout, volume);
+		destination |= image_stages(barrier->newLayout, volume);
 		barriers[n] = *barrier;
 	}
 	vkCmdPipelineBarrier(buffer, source, destination, 0, 0, NULL, 0, NULL, n, barriers);
@@ -932,9 +977,10 @@ static void end_rendering(void)
 	rendering = 0;
 }
 
-static void barrier(VkImage image, VkImageSubresourceRange range, VkImageLayout old, VkImageLayout next)
+static void barrier(const struct image *image, VkImageSubresourceRange range, VkImageLayout old, VkImageLayout next)
 {
 	VkImageMemoryBarrier b = { VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER };
+	struct command *command;
 
 	end_rendering();
 	b.srcAccessMask = old == VK_IMAGE_LAYOUT_UNDEFINED ? 0 : VK_ACCESS_MEMORY_WRITE_BIT;
@@ -942,9 +988,11 @@ static void barrier(VkImage image, VkImageSubresourceRange range, VkImageLayout 
 	b.srcQueueFamilyIndex = b.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
 	b.oldLayout = old;
 	b.newLayout = next;
-	b.image = image;
+	b.image = image->image;
 	b.subresourceRange = range;
-	enqueue(image_barrier)->data.barrier = b;
+	command = enqueue(image_barrier);
+	command->data.barrier.image = b;
+	command->data.barrier.volume = image->kind == 1;
 }
 
 static void resolve_colour(struct image *image);
@@ -954,7 +1002,7 @@ static void transition(struct image *image, VkImageLayout next)
 {
 	if (image->unresolved) resolve_colour(image);
 	if (image->layout == next && next == VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL) return;
-	barrier(image->image, image->range, image->layout, next);
+	barrier(image, image->range, image->layout, next);
 	image->layout = next;
 }
 
@@ -1558,11 +1606,11 @@ static void generate_mips(struct image *image, unsigned first)
 		range.baseMipLevel = b.srcSubresource.mipLevel = level - 1;
 		range.levelCount = 1;
 		b.dstSubresource.mipLevel = level;
-		barrier(image->image, range, image->layout, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+		barrier(image, range, image->layout, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
 		record_commands(frame);
 		vkCmdBlitImage(commands, image->image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
 			image->image, image->layout, 1, &b, VK_FILTER_LINEAR);
-		barrier(image->image, range, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, image->layout);
+		barrier(image, range, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, image->layout);
 		w = b.dstOffsets[1].x;
 		h = b.dstOffsets[1].y;
 	}
@@ -1868,7 +1916,8 @@ static VkResult create_pipeline(struct pipeline *entry, unsigned size, unsigned 
 		stages[0].module = post_vertex;
 		stages[0].pSpecializationInfo = NULL;
 		stages[1].module = entry->program[0] == post_resolve_depth ? resolve_fragment :
-			entry->program[0] == post_average ? average_fragment : post_fragment;
+			(entry->program[0] == post_average || entry->program[0] == post_average_present) ?
+				average_fragment : post_fragment;
 		input.vertexBindingDescriptionCount = input.vertexAttributeDescriptionCount = 0;
 	}
 	else if (kind == game_pipeline && key->surface)
@@ -2138,9 +2187,9 @@ static VkPipeline get_pipeline(const struct vulkan_pipeline *key, const struct v
 	return entry->handle;
 }
 
-int vulkan_volume_border(void)
+int vulkan_custom_border(void)
 {
-	return volume_border;
+	return custom_border;
 }
 
 static VkSampler get_sampler(const struct vulkan_sampler *key)
@@ -2451,8 +2500,10 @@ unsigned vulkan_stream(unsigned slot, const void *source, unsigned bytes, unsign
 
 			if (!entry->size)
 			{
-				range = entry;
-				break;
+				/* A reclaimed entry can precede a hit in this probe chain. */
+				if (!range || range->size != bytes) range = entry;
+				if (!entry->recording) break;
+				continue;
 			}
 			if (entry->size == bytes &&
 				((generation && entry->generation == generation && entry->address == (uintptr_t)source) ||
@@ -2471,14 +2522,25 @@ unsigned vulkan_stream(unsigned slot, const void *source, unsigned bytes, unsign
 		if (!range) goto stream;
 		if (range->size != bytes)
 		{
-			if (bytes > GEOMETRY_BYTES - cache->used)
+			unsigned best = cache->gap_count;
+			unsigned size = (bytes + 3) & ~3u;
+
+			/* Leave the larger gaps for meshes that cannot fit elsewhere. */
+			for (i = 0; i < cache->gap_count; i++)
+				if (cache->gaps[i].size >= size &&
+					(best == cache->gap_count || cache->gaps[i].size < cache->gaps[best].size))
+					best = i;
+			if (best == cache->gap_count)
 			{
 				cache->full = 1;
 				goto stream;
 			}
-			range->offset = cache->used;
+			range->offset = cache->gaps[best].offset;
 			range->size = bytes;
-			cache->used += (bytes + 3) & ~3u;
+			cache->gaps[best].offset += size;
+			cache->gaps[best].size -= size;
+			if (!cache->gaps[best].size)
+				cache->gaps[best] = cache->gaps[--cache->gap_count];
 		}
 		range->address = (uintptr_t)source;
 		range->generation = generation;
@@ -3259,7 +3321,9 @@ void vulkan_present(void)
 		record_commands(frame);
 		copy_to_host(commands, capture->image, capture->layout, buffer, &copy);
 	}
-	if (frame->window_count) transition(src, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+	/* The native two-sample window draw reads the samples directly.
+	   Keep the single-sample image pending for a later reader. */
+	if (frame->window_count && !src->unresolved) transition(src, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
 	CHECK(vkResetFences(device, 1, &frame->done));
 	if (present_thread && !vsync && !pixels && frame->back_buffer)
 	{
@@ -3551,7 +3615,7 @@ static int choose_gpu(VkPhysicalDevice candidate)
 	SDL_memcpy(pipeline_cache.header.pipelineCacheUUID, properties.properties.pipelineCacheUUID, VK_UUID_SIZE);
 	/* Keep the shader fallback if the device has a separate, lower
 	   limit on the number of samplers with a custom colour. */
-	volume_border = border.customBorderColors && border.customBorderColorWithoutFormat &&
+	custom_border = border.customBorderColors && border.customBorderColorWithoutFormat &&
 		borders.maxCustomBorderColorSamplers >= limits->maxSamplerAllocationCount;
 	provoking_vertex_last = driver_id == VK_DRIVER_ID_MESA_LLVMPIPE && provoking.provokingVertexLast;
 	max_anisotropy = features.features.samplerAnisotropy ? (unsigned)limits->maxSamplerAnisotropy : 1;
@@ -3680,7 +3744,7 @@ int vulkan_initialize(struct SDL_Window *owner, int frames_in_flight, int log_st
 		provoking.provokingVertexLast = VK_TRUE;
 		cube.pNext = &provoking;
 	}
-	if (volume_border)
+	if (custom_border)
 	{
 		extensions[info.enabledExtensionCount++] = VK_EXT_CUSTOM_BORDER_COLOR_EXTENSION_NAME;
 		border.customBorderColors = border.customBorderColorWithoutFormat = VK_TRUE;

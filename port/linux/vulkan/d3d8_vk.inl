@@ -280,9 +280,9 @@ static void vulkan_stage(struct vulkan_draw *draw, struct vulkan_state *state, u
 		for (j = 0; j < (mode == 2 ? 3 : 2); j++)
 			if (sampler->address[j] == VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER)
 			{
-				/* Filtering all three axes with a black border and
-				   adding the border afterwards rounds differently. */
-				if (mode == 2 && vulkan_volume_border())
+				/* Adding the border after filtering rounds differently
+				   on both the radar mask and the light volumes. */
+				if (vulkan_custom_border())
 				{
 					sampler->custom = ts[D3DTSS_BORDERCOLOR];
 					break;
@@ -315,10 +315,11 @@ static void vulkan_model_instructions(struct draw_state *state, const struct ver
 	const unsigned xyzw = 27u << 9;
 	unsigned i;
 
-	if (!nv2a_vertex_shader_lighting(program->instructions, state->length, &lighting)) return;
-	/* The model scales its reflection by c[-81] then adds c[-80]
-	   into oD1. Keep the original factor in ADD's unused B operand
-	   when the preceding MUL left that register intact. */
+	int model = nv2a_vertex_shader_lighting(program->instructions, state->length, &lighting);
+
+	/* Models scale and offset their reflection in oD1. Particles
+	   do the same for their secondary colour. Keep the original
+	   factor in ADD's unused B operand if MUL left it intact. */
 	for (i = 1; i < state->length; i++)
 	{
 		const uint32_t *mul = state->program[i - 1];
@@ -328,15 +329,17 @@ static void vulkan_model_instructions(struct draw_state *state, const struct ver
 
 		/* The distant lights accumulate in a temporary even when
 		   neither point light needs a plasma visibility test. */
-		if ((add[0] & 15) == 4 && (source == 32 + 24 || source == 32 + 26))
+		if (model && (add[0] & 15) == 4 && (source == 32 + 24 || source == 32 + 26))
 			add[2] |= 1u << 19;
 
 		if (temp < 12 && mul[0] == ((15u << 24) | (temp << 20) | 2) &&
 			mul[1] >= xyzw && mul[1] < xyzw + 12 && mul[1] != xyzw + temp &&
-			mul[2] == xyzw + 32 + 15 && (add[0] & ~(15u << 20)) == ((15u << 12) | (4u << 7) | 3) &&
-			add[1] == xyzw + temp && add[3] == xyzw + 32 + 16)
+			(add[0] & ~(15u << 20)) == ((15u << 12) | (4u << 7) | 3) && add[1] == xyzw + temp &&
+			((model && mul[2] == xyzw + 32 + 15 && add[3] == xyzw + 32 + 16) ||
+			 (mul[2] == xyzw + 32 + 14 && add[3] == xyzw + 32 + 13)))
 			add[2] = mul[1] | (1u << 18);
 	}
+	if (!model) return;
 	state->program[lighting.normal_instruction][1] |= (1 + lighting.normal_register) << 24;
 	if (lighting.position_instruction == ~0UL) return;
 	state->program[lighting.position_instruction][3] |= (1 + lighting.position_register) << 24;
@@ -434,7 +437,8 @@ static void vulkan_model_lighting(struct vulkan_draw *draw, struct vulkan_state 
 	   pipeline and let the mask select the active shadows per draw. */
 	if (!state->lighting[2] && stage != 4 && state->lighting[0] && program->shadow_model && modern_shadows_enabled())
 		state->lighting[2] = 3;
-	if (state->lighting[2]) draw->shadow_filter = modern_shadows_filter();
+	/* The flashlight's world pass has a spot map but no model receiver. */
+	if (state->lighting[2] || draw->spots) draw->shadow_filter = modern_shadows_filter();
 	state->lighting[1] = mask;
 	for (i = 0; mask && i < 2; i++)
 		if (mask & (1u << i))
@@ -460,7 +464,9 @@ static int vulkan_program(struct vulkan_draw *draw, struct vulkan_state *state)
 		if (!material_preparing) vulkan_model_lighting(draw, state, program);
 	}
 	raw->reversed = xgpu_reversed_depth;
-	raw->modes = rs[D3DRS_PSTEXTUREMODES];
+	/* Four five-bit texture modes. The next bit selects the HDR alpha
+	pass in draw.frag, after the game's alpha test. */
+	raw->modes = rs[D3DRS_PSTEXTUREMODES] & 0xfffff;
 	raw->stages = rs[D3DRS_PSCOMBINERCOUNT];
 	if ((raw->stages & 255) > 8) return FALSE;
 	raw->abcd = rs[D3DRS_PSFINALCOMBINERINPUTSABCD];
@@ -691,8 +697,30 @@ static void vulkan_material_draw(void)
 		state.lighting[0] = program->plasma_lighting.lights;
 		state.lighting[2] = 3;
 		draw.shadow_filter = modern_shadows_filter();
-		draw.spots = config_boolean("display.environment_fixtures") || config_boolean("display.flashlight_shadows");
+		/* A view can lose its last fixture or flashlight during play.
+		   Prepare the same material without the spot map as well. */
 		vulkan_prepare_material(&draw, &state, hdr.active, deep, anti_aliasing_samples);
+		if (config_boolean("display.environment_fixtures") || config_boolean("display.flashlight_shadows"))
+		{
+			draw.spots = 1;
+			vulkan_prepare_material(&draw, &state, hdr.active, deep, anti_aliasing_samples);
+		}
+	}
+}
+
+static void vulkan_submit_geometry(struct vulkan_draw *draw, struct vulkan_state *state)
+{
+	vulkan_submit(draw, state);
+	if (hdr.active && device.render_target->Data == device.back_buffer.Data && hdr_alpha_clamp_required())
+	{
+		/* Keep the same geometry, depth and stencil tests and discards.
+		Only the back buffer's alpha can change in the second pass. */
+		draw->pipeline.colour = VK_COLOR_COMPONENT_A_BIT;
+		draw->pipeline.operation = VK_BLEND_OP_MIN;
+		draw->pipeline.write = 0;
+		draw->write_mask = 0;
+		state->shader.modes |= 1u << 20;
+		vulkan_submit(draw, state);
 	}
 }
 
@@ -780,7 +808,7 @@ static void vulkan_draw_vertices(D3DPRIMITIVETYPE type, unsigned first, unsigned
 		}
 		stats.streamed_bytes += elements * sizeof(*indices);
 	}
-	vulkan_submit(&draw, &state);
+	vulkan_submit_geometry(&draw, &state);
 	if (immediate) stats.immediate_draws++;
 	else stats.draws++;
 }

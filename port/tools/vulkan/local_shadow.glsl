@@ -1,6 +1,13 @@
 #include "projection.glsl"
 const int local_filter = int((features >> 27) & 3u);
+/* All three maps use the level's filter. As in OpenGL's hard model
+   shader, let the compiler remove the soft blocker searches. The
+   separate ground projector still reads the filter from its block. */
+#define spot_soft local_filter
+#define sun_soft local_filter
 #include "shadow_filter.glsl"
+#undef sun_soft
+#undef spot_soft
 
 /* The two distant lights project the model and its attachments into
 their own bounds. Keep the Hard filter's weighted visibility sum. */

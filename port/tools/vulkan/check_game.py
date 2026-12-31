@@ -57,7 +57,7 @@ def capture(exe, maps, output, vulkan, level, pacing=False, long_pacing=False, t
                    HALO_NET_BROADCAST="127.0.0.2", HALO_UPDATE_AUTO="false", HALO_DISCORD_APPLICATION="",
                    HALO_HIDDEN_WINDOW="1", HALO_DISPLAY_MODE="windowed", HALO_WINDOW_SIZE="640x480",
                    HALO_FIXED_STEP="1", HALO_NO_VSYNC="1", HALO_MAX_FPS="30", HALO_EXIT_AFTER="45",
-                   HALO_GPU_STATS="1",
+                   HALO_GPU_STATS="1", HALO_NVIDIA_THREADING="on",
                    HALO_SCREENSHOT_DIR=str(output), HALO_SCREENSHOT_EVERY="20", SDL_AUDIO_DRIVER="dummy")
         if scene:
             env.update(HALO_SHADOW_RESOLUTION="1024", HALO_SHADOW_MAP_REUSE="true", HALO_MODERN_SHADOWS="off")
@@ -131,7 +131,8 @@ def capture(exe, maps, output, vulkan, level, pacing=False, long_pacing=False, t
         if (b"Vulkan:" if vulkan else b"OpenGL 4.") not in log:
             raise RuntimeError(f"Unexpected renderer. See {output / 'run.log'}")
         if (os.name == "nt" and not vulkan and re.search(rb"OpenGL 4\.[^\n]*NVIDIA", log)
-                and b"On at driver startup" not in log):
+                and (b"NVIDIA profile: read back before OpenGL initialisation" not in log or
+                     b"NVIDIA threading: requested Forced On, On at driver startup" not in log)):
             raise RuntimeError(f"NVIDIA driver threading was not enabled. See {output / 'run.log'}")
         if cycle:
             shutil.copy2(config, output / "saved.toml")
@@ -607,16 +608,21 @@ def check_post(args, output):
             raise RuntimeError(f"Unexpected image response to {setting}")
 
     if args.post == "menus":
-        def menu(name, **options):
+        def menu(name, page="screen_effects", **options):
             display = dict(window_size="1280x960", resolution_scaling="native", menus="pc",
                            bloom="strong", surface_bloom="false", high_res_text="true")
             display.update(options)
             if display["menus"] == "pc":
                 display["menu_open"] = ("main_menu/settings_select/player_setup/player_profile_edit/"
-                                        "video_settings/screen_effects/screen_effects_settings_screen")
+                                        f"video_settings/{page}/{page}_settings_screen")
             return pair(None, label=name, **display)
 
         base = menu("video")
+        menu("hdr", "hdr", hdr="true")
+        projections = [menu(f"decals-{mode}", "graphics", decal_projection=mode)
+                       for mode in ("classic", "basic", "advanced")]
+        if len({row["frame 100"] for row in projections}) != len(projections):
+            raise RuntimeError("The Graphics menu did not show three distinct decal projection choices")
         compare_settings(base, menu("text", high_res_text="false"), "High resolution text")
         menu("classic", menus="xbox")
         menu("original", resolution_scaling="original")
@@ -690,17 +696,32 @@ def check_post(args, output):
                     seen.add(run["frame 100"])
             if any(len(seen) != 4 for seen in strengths):
                 raise RuntimeError(f"Indistinguishable Bloom strengths with HDR {hdr}")
-        off, on = [pair("beavercreek", bloom="default", surface_bloom=s) for s in ("false", "true")]
-        compare_settings(off, on, "Surface Bloom on an ineligible surface", False)
+        # No sand is drawn here. Both settings must skip the mask and
+        # leave every intermediate pass, screenshot and window unchanged.
+        off, on = [pair("beavercreek", bloom="default", surface_bloom=s, effective=dict(bloom="default"))
+                   for s in ("false", "true")]
+        if off != on:
+            raise RuntimeError("Surface Bloom changed an ineligible view")
     elif args.post == "colour":
         pair("b30", color_depth="10")
         pair("b30", dithering="true", bloom="default", surface_bloom="true")
+        default = pair("b30", hdr="true", bloom="strong", surface_bloom="true")
+        curves = set()
         for curve in ("neutral", "reinhard", "aces", "gt7"):
-            pair("b30", hdr="true", hdr_tone_mapping=curve, bloom="strong", surface_bloom="true")
-        for exposure in ("0.25", "4.0"):
-            pair("b30", hdr="true", hdr_exposure=exposure, bloom="stronger")
+            selected = pair("b30", hdr="true", hdr_tone_mapping=curve, bloom="strong", surface_bloom="true")
+            if curve == "neutral" and selected != default:
+                raise RuntimeError("The default HDR curve differs from Neutral")
+            curves.add(selected["frame 100"])
+        if len(curves) != 4:
+            raise RuntimeError("Two HDR curves produced the same image")
+        low, high = [pair("b30", hdr="true", hdr_exposure=value, bloom="stronger") for value in ("0.25", "4.0")]
+        compare_settings(low, high, "HDR exposure")
         pair("b30", hdr="true", hdr_output="true")
     else:
+        for depth in ("true", "false"):
+            off, on = [pair("bloodgulch", high_res_hud=hud, reversed_depth=depth, window_size="1280x960",
+                            resolution_scaling="native", anti_aliasing="msaa2x") for hud in ("false", "true")]
+            compare_settings(off, on, "High resolution HUD")
         base = pair("b30", anti_aliasing="off", bloom="default", surface_bloom="true")
         for aa in ("fxaa", "smaa", "ssaa2x", "msaa2x", "msaa4x", "msaa8x"):
             run = pair("b30", anti_aliasing=aa, bloom="default", surface_bloom="true")

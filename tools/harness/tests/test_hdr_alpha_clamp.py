@@ -7,7 +7,7 @@ import pytest
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 from harness import CHECK_FAILED, build, enum_with, function, mutated, read, run
 
-CASES = ["decals", "state", "which"]
+CASES = ["decals", "state", "which", "vulkan"]
 CONTROLS = {
     "never": (("if (alpha_clamp_uniform < 0)", "if (TRUE)"), "decals"),
     "color-too": (("glColorMask(GL_FALSE, GL_FALSE, GL_FALSE, GL_TRUE)", "glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE)"),
@@ -24,6 +24,10 @@ CONTROLS = {
     "any-buffer": (("target_unclamped && ", "(target_unclamped || TRUE) && "), "which"),
     "any-program": (("!key.source_blend && ", ""), "which"),
     "counted": ((" && !device.visibility_test_active", ""), "which"),
+    "vulkan-sdr": (("hdr.active && ", ""), "vulkan"),
+    "vulkan-depth": (("draw->pipeline.write = 0;", ""), "vulkan"),
+    "vulkan-stencil": (("draw->write_mask = 0;", ""), "vulkan"),
+    "vulkan-fragment": (("state->shader.modes |= 1u << 20;", ""), "vulkan"),
 }
 
 
@@ -37,13 +41,14 @@ def generated(control=None):
             [enum_with(states, name) for name in ("D3DBLEND_ZERO", "D3DBLENDOP_ADD", "D3DRS_SRCBLEND")] +
             ["#define D3DCOLORWRITEENABLE_ALPHA (1L << 24)", "#define D3DCOLORWRITEENABLE_ALL 0x01010101L"]),
         "clamp.inc": "\n".join(["static GLint alpha_clamp_uniform = -1;"] + [function(device, name) for name in (
-            "blend_factor_alpha", "blend_alpha_past_one", "alpha_clamp_begin", "alpha_clamp_end",
+            "blend_factor_alpha", "blend_alpha_past_one", "hdr_alpha_clamp_required", "alpha_clamp_begin", "alpha_clamp_end",
             "draw_arrays", "draw_elements", "draw_elements_base_vertex")]),
         "key.inc": device[start:device.index(end, start) + len(end)],
+        "submit.inc": function(read("port/linux/vulkan/d3d8_vk.inl"), "vulkan_submit_geometry"),
     }
     if control:
         before, after = CONTROLS[control][0]
-        name = "key.inc" if before in code["key.inc"] else "clamp.inc"
+        name, = [name for name, source in code.items() if before in source]
         code[name] = mutated(code[name], before, after)
     return tuple(code.items())
 
