@@ -355,24 +355,26 @@ static void check_view_depth_updates(void) {
    frames so that the ordinary per-face test alone must redraw it. */
 static int enclosure_frame(float radius,float offset,float distance,int views,int mask) {
  float origin[3]={0},nearby[3]={offset,0,0},farther[3]={distance,0,0};
- int before=submitted[1];
+ int mesh=views==MODERN_SHADOW_VIEW?3:2, before=submitted[mesh-1];
  CHECK(modern_shadow_begin(0,origin,radius,0),"begin enclosed light");
  pose_caster(1,nearby,MODERN_SHADOW_BOTH,0);
- pose_caster(2,farther,views,mask);
+ pose_caster(mesh,farther,views,mask);
  CHECK(modern_shadow_end(1) && map->valid && depth_mask==GL_TRUE,"publish the complete cube and restore depth writes");
- return submitted[1]-before;
+ return submitted[mesh-1]-before;
 }
 
 static void check_light_enclosure(void) {
  struct modern_shadow_vertex box[2]={0};
  int before=reads;
  release_maps();
- framebuffer=9;opaque_program=77;mesh_count=2;allocated=0;
+ framebuffer=9;opaque_program=77;mesh_count=3;allocated=0;
  for(int i=0;i<2;i++) {
   box[i].weight=1;
   for(int axis=0;axis<3;axis++) box[i].position[axis]=i?.03125f:-.03125f;
  }
- for(int i=0;i<2;i++) {
+ for(int i=0;i<mesh_count;i++) {
+  /* pose_caster moves the second node of the first-person model. */
+  box[0].nodes[0]=box[1].nodes[0]=i==2;
   mesh_bounds(&meshes[i],box,2);
   meshes[i].array=meshes[i].indices=10+i;meshes[i].count=3;meshes[i].model=1;
  }
@@ -401,9 +403,18 @@ static void check_light_enclosure(void) {
  for(int i=0;i<2;i++) {
   CHECK(enclosure_frame(5,0,2,MODERN_SHADOW_BOTH,0) && enclosure_frame(5,0,3,MODERN_SHADOW_BOTH,0),"test a stable shared cube");
   CHECK(!enclosure_frame(5,0,2,MODERN_SHADOW_BOTH,0),"reuse the shared cube");
-  CHECK(enclosure_frame(5,0,3,i+1,0),"private geometry bypasses reuse");
-  CHECK(!map->enclosure.count,"private depth must not survive as a shared proof");
+  CHECK(!enclosure_frame(5,0,3,i+1,0) && !map->view_map,
+        "the sealed world cube hides a distant body or weapon in both views");
+  CHECK(enclosure_frame(5,0,.51f,i+1,0) && !map->enclosure.count,
+        "nearby private depth must not survive as a shared proof");
+  CHECK(map->view_map==(i+1==MODERN_SHADOW_VIEW),"restore separate depth for a nearby weapon");
  }
+ tested_faces=0;
+ CHECK(enclosure_frame(5,0,2,MODERN_SHADOW_WORLD,0) &&
+       enclosure_frame(5,0,3,MODERN_SHADOW_VIEW,0) && tested_faces==63,
+       "distant private geometry does not prevent testing the shared enclosure");
+ CHECK(!enclosure_frame(5,0,2,MODERN_SHADOW_VIEW,1) && !map->view_map,
+       "a distant private cutout cannot change the sealed depth");
  meshes[1].bounded=0;
  CHECK(enclosure_frame(5,0,2,MODERN_SHADOW_BOTH,0) && !map->enclosure.count,"unknown bounds disable the test");
  meshes[1].bounded=1;

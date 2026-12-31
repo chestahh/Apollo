@@ -430,8 +430,8 @@ static int same_light_surroundings(int eligible, unsigned long serial)
 	{
 		if (draws[draw].distant < 0) goto invalidate;
 		if (draws[draw].distant) continue;
-		if (draws[draw].nodes != 1 || draws[draw].opacity_serial != serial ||
-			count == SHADOW_NEARBY) goto invalidate;
+		if (draws[draw].views != MODERN_SHADOW_BOTH || draws[draw].nodes != 1 ||
+			draws[draw].opacity_serial != serial || count == SHADOW_NEARBY) goto invalidate;
 		if (count >= nearby->count || nearby->parts[count].mesh != draws[draw].mesh ||
 			nearby->parts[count].faces != draws[draw].faces ||
 			memcmp(nearby->parts[count].pose, draws[draw].matrices, sizeof(nearby->parts[count].pose)))
@@ -959,6 +959,18 @@ int modern_shadow_end(int view_receiver)
 	   first-person receiver cannot use this light) */
 	shared = unique_faces[1] != 0;
 	map->view_map = shared && view_receiver;
+	if (!failed && same_light_surroundings(solid_faces == 63, serial))
+	{
+		if (shadow_query_hidden(map->enclosure.query, &map->enclosure.state))
+		{
+			/* Only shared solids can seal the light. The body and weapon
+			   are both beyond that depth, so both views can use this cube. */
+			map->view_map = 0;
+			map->tracked_faces = 0;
+			map->valid = 1;
+		}
+		else test_enclosure = map->enclosure.state == SHADOW_QUERY_UNKNOWN;
+	}
 #ifdef HALO_VULKAN
 	if (!failed && map->view_map && !map->depth_cube[1]) reuse_view_cube();
 #endif
@@ -966,15 +978,6 @@ int modern_shadow_end(int view_receiver)
 	{
 		failed = resource_failed = 1;
 		platform_log("GPU: viewmodel shadow map unavailable; retaining existing lighting until reset");
-	}
-	if (!failed && same_light_surroundings(!unique_faces[0] && !unique_faces[1] && solid_faces == 63, serial))
-	{
-		if (shadow_query_hidden(map->enclosure.query, &map->enclosure.state))
-		{
-			map->tracked_faces = 0;
-			map->valid = 1;
-		}
-		else test_enclosure = map->enclosure.state == SHADOW_QUERY_UNKNOWN;
 	}
 	if (!failed && !map->valid)
 	{

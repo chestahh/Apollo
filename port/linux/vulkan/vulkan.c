@@ -1129,7 +1129,8 @@ static VkResult try_create_image(unsigned id, VkFormat format, unsigned kind, un
 		result = allocate_texture(image, needs.memoryRequirements);
 	else
 		result = allocate(&needs.memoryRequirements, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT,
-			dedicated.requiresDedicatedAllocation ? image->image : VK_NULL_HANDLE, &image->memory);
+			dedicated.requiresDedicatedAllocation || dedicated.prefersDedicatedAllocation ?
+				image->image : VK_NULL_HANDLE, &image->memory);
 	if (result != VK_SUCCESS)
 	{
 		image->memory = VK_NULL_HANDLE;

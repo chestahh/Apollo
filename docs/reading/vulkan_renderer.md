@@ -1448,6 +1448,15 @@ For the sun, the receiver depth is clamped to the depth range after
 projection to the pixel centre. Both backends use the same half-pixel
 tolerance when testing a multisampled level surface against itself.
 
+A light inside a closed model can redraw several 2048² faces whenever
+the player's body or weapon enters its radius. Check the bounds of
+both against the light before discarding a previous visibility result.
+Only unchanged, opaque geometry shared by the two views may seal the
+light. If the six-face depth test proves it does, both views can use
+the world cube while the private casters remain outside the guard
+distance. Check moving a weapon back inside, a single uncovered pixel
+and a pending query. All three must restore the ordinary draw path.
+
 For Soft shadows, check the overlap between near and distant tiles.
 Compare the weights, the blocker counts, the radius and the first
 noncentral tap in that order. In the east-facing replay, NVIDIA OpenGL
