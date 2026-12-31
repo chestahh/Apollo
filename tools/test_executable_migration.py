@@ -39,8 +39,10 @@ def test_desktop_package(config):
     assert manifest.read_bytes() == (ROOT / manifest.name).read_bytes()
     data = json.loads(manifest.read_text(encoding="utf-8"))
     game = "OpenCE.exe" if WINDOWS else "opence"
-    assert set(data["prepare"]["program"]) & files == {game}
-    assert set(data["start"]["program"]) & files == {game}
+    assert "saves" not in data
+    for action in (data["prepare"], data["start"]):
+        assert set(action["program"]) & files == {game}
+        assert "HALO_NET_BROKERS_FILE" not in {name.upper() for name in action.get("env", {})}
     assert ("halo.exe" if WINDOWS else "halo") in files
     if not WINDOWS:
         for name in (game, "halo", "halo-server"):
