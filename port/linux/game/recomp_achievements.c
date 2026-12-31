@@ -11,6 +11,7 @@ game state that a checkpoint restores.
 #include "cseries/cseries_windows.h"
 #include "cseries/errors.h"
 #include "cache/cache_files.h"
+#include "game/cheats.h"
 #include "game/game.h"
 #include "game/game_engine.h"
 #include "game/players.h"
@@ -23,6 +24,7 @@ game state that a checkpoint restores.
 #include "mcc_cache.h"
 #include "mods.h"
 #include "recomp_achievements.h"
+#include "vehicle_riding.h"
 #include "../src/port_config.h"
 #include "../src/recomp_events.h"
 #include "../src/recomplauncher.h"
@@ -265,6 +267,21 @@ static boolean local_campaign(void)
 		!mcc_cache_tags_loaded() && !custom_edition_cache_tags_loaded();
 }
 
+/* local rules can outlive a map or an Android launch. Check before the
+campaign scripts can grant temporary invulnerability during a cinematic. */
+static boolean rules_changed(void)
+{
+	/* (bipeds.c and player_control.c) */
+	extern boolean rider_ejection;
+	extern boolean player_autoaim_flag;
+	extern boolean player_magnetism_flag;
+
+	return !rider_ejection || !player_autoaim_flag || !player_magnetism_flag ||
+		cheat.deathless_player || cheat.jetpack || cheat.infinite_ammo ||
+		cheat.bump_possession || cheat.super_jump || cheat.reflexive_damage_effects ||
+		cheat.medusa || cheat.omnipotent || cheat.bottomless_clip;
+}
+
 void recomp_begin(void)
 {
 	short i, controller = NONE;
@@ -294,7 +311,8 @@ void recomp_begin(void)
 	if (local_player_get_next(controller) != NONE)
 		return;
 	attempt.active = TRUE;
-	if (!campaign.verified || port_mods_played() || config_boolean("game.unlock_all_levels"))
+	if (!campaign.verified || port_mods_played() || config_boolean("game.unlock_all_levels") ||
+		vehicle_riding_enabled() || rules_changed())
 		recomp_intervention();
 }
 
@@ -321,7 +339,7 @@ void recomp_tick(void)
 		return;
 	}
 	if (!casual && (game_difficulty_level_get() != attempt.difficulty ||
-		game_time_get_speed() != 1.0f || port_mods_played()))
+		game_time_get_speed() != 1.0f || port_mods_played() || vehicle_riding_enabled()))
 		recomp_intervention();
 	if (attempt.ticks < ~0ULL)
 		attempt.ticks++;

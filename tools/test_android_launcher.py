@@ -67,7 +67,14 @@ class LaunchTest {
     static class Receiver {
 """ + installed + replaced + """
     }
-    static class Log { static void i(String tag, String text) {} }
+    static class Log {
+        static int warnings;
+        static void i(String tag, String text) {}
+        static void w(String tag, String text) {
+            assert text.equals("RecompLauncher sent an invalid achievement session");
+            warnings++;
+        }
+    }
     static class Intent {
         static final String ACTION_MAIN = "main", ACTION_VIEW = "view", ACTION_MY_PACKAGE_REPLACED = "upgraded";
         static final int FLAG_GRANT_READ_URI_PERMISSION = 1, FLAG_ACTIVITY_NEW_TASK = 2;
@@ -157,12 +164,14 @@ class LaunchTest {
         HaloActivity playing = new HaloActivity();
         for (String value : new String[] {"tcp:0:key", "tcp:65536:key", "tcp:1:", "tcp:1:key\\n", "file:123:key",
                                           "tcp:80:bad:key", "tcp:999:" + "A".repeat(256), session}) {
+            int before = Log.warnings;
             launch.putExtra("RL_SESSION", value);
             LauncherActivity open = new LauncherActivity();
             open.data = true;
             open.setIntent(launch);
             open.onCreate(null);
             assert launch.getStringExtra("RL_SESSION") == null;
+            assert Log.warnings == before + (session.equals(value) ? 0 : 1);
             playing.changeSession(open.started);
             assert open.started.getStringExtra("RL_SESSION") == null;
             assert session.equals(value) ? session.equals(HaloActivity.current) : HaloActivity.current == null;

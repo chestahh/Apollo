@@ -275,8 +275,9 @@ toasts, account sync and ranking. Availability depends on the game listing.
 Only local Xbox campaign play qualifies. OpenCE checks the loaded map
 against the US 01.10.12.2276 campaign. Other versions can still play.
 Unidentified missions earn nothing. Recognised missions with changed
-resources, mods, Forge placements, all levels unlocked by the setting or
-console commands can earn only Casual story credit for that session.
+resources, mods, Forge placements, vehicle riding, cheats, all levels
+unlocked by the setting or console commands can earn only Casual story
+credit for that session.
 
 Finish a mission again to earn credit for it. A profile resume can earn
 story and difficulty awards. Challenges and split-screen bonuses require

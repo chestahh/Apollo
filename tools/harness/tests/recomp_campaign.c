@@ -6,6 +6,7 @@ notifications. The fake launcher records award numbers and board times.
 */
 
 #include "harness.h"
+#include "cheats.h"
 #include "recomp_events.h"
 #include "recomp_achievements.h"
 #include "sha256.h"
@@ -23,6 +24,10 @@ static int level, difficulty, count, player_spawn_count, profile[2] = { 11, 12 }
 static int connection, mcc, ce, engine, clock_tick, mods, script, read_failed;
 static int enabled = 1, managed = 1, session = 1, server, frames, diagnostics, starts, unlock;
 static real speed = 1;
+struct cheat_globals cheat;
+boolean rider_ejection = TRUE, player_autoaim_flag = TRUE, player_magnetism_flag = TRUE;
+static int riding;
+static boolean vehicle_riding_enabled(void) { return riding; }
 static const char *diagnostic = "";
 static unsigned char cache[1024];
 static int awards[32], messages, time_ms, board;
@@ -378,6 +383,50 @@ int main(int argc, char **argv)
 		CHECK(board, "return to campaign");
 		begin(1, 3);
 		speed = 2;
+		win();
+		EXPECT(-2, 1);
+	}
+	CASE("riding")
+	{
+		riding = 1;
+		begin(1, 3);
+		riding = 0;
+		win();
+		EXPECT(-2, 1);
+		CHECK(!board, "vehicle riding at the start");
+		recomp_stop();
+		recomp_start();
+		begin(1, 3);
+		recomp_loaded(TRUE);
+		riding = 1;
+		win();
+		EXPECT(-1, -2, 1);
+	}
+	CASE("cheats")
+	{
+		recomp_intervention();
+		cheat.deathless_player = TRUE;
+		session = _recomp_new_session;
+		recomp_frame();
+		begin(1, 3);
+		win();
+		EXPECT(-2, 1);
+		CHECK(!board, "cheat carried over to a new session");
+		cheat.deathless_player = FALSE;
+		cheat.controller_enabled = TRUE;
+		recomp_stop();
+		recomp_start();
+		begin(1, 3);
+		win();
+		CHECK(board, "merely binding a button");
+		begin(1, 3);
+		cheat.deathless_player = TRUE;
+		recomp_tick();
+		cheat.deathless_player = FALSE;
+		win();
+		CHECK(board, "temporary invulnerability from a campaign script");
+		rider_ejection = FALSE;
+		begin(1, 3);
 		win();
 		EXPECT(-2, 1);
 	}

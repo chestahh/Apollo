@@ -10,7 +10,7 @@ from harness import CHECK_FAILED, build, function, mutated, read, run  # noqa: E
 
 
 @pytest.mark.parametrize("case", ["gates", "story", "difficulty", "pair", "throws", "restore", "skip",
-                                  "death", "identity", "timing", "ineligible", "session"])
+                                  "death", "identity", "timing", "ineligible", "riding", "cheats", "session"])
 def test_campaign(case):
     check_case(case)
 
@@ -23,7 +23,8 @@ def check_case(case, change=None):
         source = source.replace(original, mutated(original, before, after))
     body = source[source.index("/* ---------- campaign maps */"):source.rindex("#endif")]
     headers = [(name, read("port/linux/src/" + name)) for name in ("recomp_events.h", "sha256.h", "sha256.c")]
-    code = (("observer.inc", body), ("recomp_achievements.h", read("port/linux/game/recomp_achievements.h")))
+    code = (("observer.inc", body), ("recomp_achievements.h", read("port/linux/game/recomp_achievements.h")),
+            ("cheats.h", read("source/game/cheats.h")))
     status, output = run(build("recomp_campaign", code + tuple(headers), ("sha256.c",)), case)
     if change:
         assert status == CHECK_FAILED and "check failed" in output, output

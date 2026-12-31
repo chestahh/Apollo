@@ -10,6 +10,7 @@ import android.os.Handler;
 import android.os.Looper;
 import android.os.ParcelFileDescriptor;
 import android.provider.Settings;
+import android.util.Log;
 import android.util.TypedValue;
 import android.view.Gravity;
 import android.view.View;
@@ -159,11 +160,15 @@ public class LauncherActivity extends Activity {
     private String takeSession(Intent intent) {
         String value = intent.getStringExtra("RL_SESSION");
         intent.removeExtra("RL_SESSION");
-        if (!managed || !Intent.ACTION_MAIN.equals(intent.getAction()) || value == null || value.length() >= 256
-                || !value.matches("tcp:[0-9]{1,5}:[a-zA-Z0-9_-]+"))
+        if (!managed || !Intent.ACTION_MAIN.equals(intent.getAction()) || value == null)
             return null;
-        int port = Integer.parseInt(value.substring(4, value.indexOf(':', 4)));
-        return port > 0 && port <= 65535 ? value : null;
+        if (value.length() < 256 && value.matches("tcp:[0-9]{1,5}:[a-zA-Z0-9_-]+")) {
+            int port = Integer.parseInt(value.substring(4, value.indexOf(':', 4)));
+            if (port > 0 && port <= 65535)
+                return value;
+        }
+        Log.w("Halo", "RecompLauncher sent an invalid achievement session");
+        return null;
     }
 
     private void startGame() {
