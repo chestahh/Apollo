@@ -4,6 +4,7 @@ import android.app.Activity;
 import android.app.AlertDialog;
 import android.content.Intent;
 import android.net.Uri;
+import android.util.Log;
 import android.util.TypedValue;
 import android.widget.LinearLayout;
 import android.widget.ProgressBar;
@@ -213,7 +214,7 @@ final class Updater {
                 connection.disconnect();
             }
         } catch (Exception e) {
-            android.util.Log.i("halo", "update: could not check for a new version: " + e);
+            Log.i("halo", "update: could not check for a new version: " + e);
             return null;
         }
     }
@@ -281,11 +282,10 @@ final class Updater {
         new Thread(() -> {
             if (stopped)
                 return;
-            File zip = null;
+            File zip = null, pending = null;
             try {
                 directory.mkdirs();
                 zip = File.createTempFile("update-", ".zip", directory);
-                File apk = new File(directory, UpdateProvider.APK);
 
                 download("https://github.com/" + REPOSITORY + "/releases/download/build-" + latest.build + "/" + asset, zip,
                     (received, total) -> activity.runOnUiThread(() -> {
@@ -297,15 +297,18 @@ final class Updater {
                     }));
                 if (stopped)
                     return;
+                File apk = File.createTempFile("update-", ".apk", directory);
+                pending = apk;
                 extractApk(zip, apk);
                 activity.runOnUiThread(() -> {
                     progress.dismiss();
-                    install(activity);
+                    install(activity, apk);
                 });
+                pending = null;
             } catch (Exception e) {
                 if (stopped)
                     return;
-                android.util.Log.i("halo", "update: failed: " + e);
+                Log.i("halo", "update: failed: " + e);
                 activity.runOnUiThread(() -> {
                     progress.dismiss();
                     if (stopped)
@@ -317,6 +320,8 @@ final class Updater {
                         .show();
                 });
             } finally {
+                if (pending != null)
+                    pending.delete();
                 if (zip != null)
                     zip.delete();
             }
@@ -363,7 +368,7 @@ final class Updater {
     }
 
     /** the zip's app (its one .apk) to apk */
-    private static void extractApk(File zip, File apk) throws IOException {
+    private void extractApk(File zip, File apk) throws IOException {
         try (ZipInputStream in = new ZipInputStream(new FileInputStream(zip))) {
             ZipEntry entry;
 
@@ -376,6 +381,8 @@ final class Updater {
                     int count;
 
                     while ((count = in.read(buffer)) > 0) {
+                        if (stopped)
+                            return;
                         written += count;
                         if (written > MAXIMUM_UPDATE_SIZE)
                             throw new IOException("the app in the download is larger than expected");
@@ -393,9 +400,16 @@ final class Updater {
      * allow this app to install apps the first time, replaces the game
      * (closing it) and offers to open the new version.
      */
-    private void install(Activity activity) {
-        if (stopped || activity.isFinishing())
+    private void install(Activity activity, File apk) {
+        if (stopped || activity.isFinishing()) {
+            apk.delete();
             return;
+        }
+        if (!apk.renameTo(new File(apk.getParentFile(), UpdateProvider.APK))) {
+            apk.delete();
+            Log.i("halo", "update: could not stage the downloaded app");
+            return;
+        }
         Intent intent = new Intent(Intent.ACTION_VIEW);
 
         intent.setDataAndType(Uri.parse("content://" + UpdateProvider.AUTHORITY + "/" + UpdateProvider.APK),

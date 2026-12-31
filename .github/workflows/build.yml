@@ -287,7 +287,8 @@ jobs:
           test "$code" = "$GITHUB_RUN_NUMBER"
           # The runner's temporary debug key cannot update a player's installation.
           if [[ -z "${HALO_ANDROID_KEYSTORE:-}" ]]; then
-            exit 0
+            echo "::error::a release requires the Android signing key"
+            exit 1
           fi
           previous=$(gh release list --exclude-drafts --exclude-pre-releases --limit 1 --json tagName --jq '.[0].tagName // empty')
           if [[ -n "$previous" ]]; then

@@ -20,15 +20,52 @@ def method(owner, declaration):
 @skipUnless(which("javac") and which("java"), "needs JDK 17+")
 def test_launch():
     launcher = method("LauncherActivity", "private void startGame(")
-    new_launch = method("LauncherActivity", "protected void onNewIntent(")
+    lifecycle = "".join(method("LauncherActivity", signature) for signature in (
+        "protected void onCreate(", "protected void onNewIntent(", "protected void onSaveInstanceState(",
+        "private void showImport(", "protected void onDestroy(", "private static void finishImport("))
+    installed = method("UpdateReceiver", "private boolean installedByLauncher(")
+    replaced = method("UpdateReceiver", "public void onReceive(")
     running = method("HaloActivity", "protected void onNewIntent(")
     updates = method("HaloActivity", "private void startUpdates(")
     stop = method("Updater", "void stop(")
     install = method("Updater", "private void install(")
     code = """
+import java.io.File;
 class LaunchTest {
+    static class Bundle {
+        boolean value;
+        void putBoolean(String name, boolean saved) { value = saved; }
+        boolean getBoolean(String name) { return value; }
+    }
+    static class View {
+        static final int VISIBLE = 1, GONE = 0;
+        boolean enabled = true;
+        void setEnabled(boolean value) { enabled = value; }
+        void setVisibility(int value) {}
+        void setText(String value) {}
+        void requestFocus() {}
+    }
+    static class Handler { void post(Runnable work) { work.run(); } }
+    static class Build { static class VERSION { static int SDK_INT; } }
+    static class PackageManager {
+        static class NameNotFoundException extends Exception {}
+        String issuer;
+        PackageManager getInstallSourceInfo(String name) throws NameNotFoundException { return this; }
+        String getInitiatingPackageName() { return issuer; }
+        String getInstallerPackageName(String name) { return issuer; }
+    }
+    static class Context extends Activity {
+        PackageManager packages = new PackageManager();
+        File getCacheDir() { return new File(System.getProperty("java.io.tmpdir")); }
+        String getPackageName() { return "com.halo.decomp"; }
+        PackageManager getPackageManager() { return packages; }
+    }
+    static class Receiver {
+""" + installed + replaced + """
+    }
+    static class Log { static void i(String tag, String text) {} }
     static class Intent {
-        static final String ACTION_VIEW = "view";
+        static final String ACTION_VIEW = "view", ACTION_MY_PACKAGE_REPLACED = "upgraded";
         static final int FLAG_GRANT_READ_URI_PERMISSION = 1, FLAG_ACTIVITY_NEW_TASK = 2;
         java.util.Map<String, String> extras = new java.util.HashMap<>();
         String action;
@@ -41,7 +78,7 @@ class LaunchTest {
         void addFlags(int flags) {}
     }
     static class Uri { static String parse(String s) { return s; } }
-    static class UpdateProvider { static final String AUTHORITY = "app", APK = "game.apk"; }
+    static class UpdateProvider { static final String AUTHORITY = "app", DIRECTORY = "update", APK = "game.apk"; }
     static class Activity {
         Intent intent, started;
         boolean finished;
@@ -52,11 +89,24 @@ class LaunchTest {
         boolean isFinishing() { return finished; }
         boolean isDestroyed() { return false; }
         protected void onNewIntent(Intent value) {}
+        protected void onCreate(Bundle state) {}
+        protected void onSaveInstanceState(Bundle state) {}
+        protected void onDestroy() {}
+        File getExternalFilesDir(Object name) { return null; }
     }
     static class LauncherActivity extends Activity {
+        static LauncherActivity importScreen;
+        static Handler handler = new Handler();
+        static boolean importing;
+        File dataRoot;
+        View pick = new View(), progress = new View(), status = new View();
         int invites;
+        boolean managed, data;
+        boolean haveData() { return data; }
+        void passOnHardwareId() {}
+        void buildInterface() {}
         void passOnInvite(Intent value) { if (Intent.ACTION_VIEW.equals(value.getAction())) invites++; }
-""" + launcher + new_launch + """
+""" + launcher + lifecycle + """
     }
     static class Dialog { boolean dismissed; void dismiss() { dismissed = true; } }
     static class Updater {
@@ -70,23 +120,47 @@ class LaunchTest {
         boolean managed;
 """ + running + updates + """
     }
-    public static void main(String[] args) {
+    public static void main(String[] args) throws Exception {
+        for (int api : new int[] {28, 30, 35}) {
+            Build.VERSION.SDK_INT = api;
+            Intent upgrade = new Intent(Intent.ACTION_MY_PACKAGE_REPLACED);
+            Context device = new Context();
+            Receiver receiver = new Receiver();
+            device.packages.issuer = "com.recomplauncher.app";
+            receiver.onReceive(device, upgrade);
+            assert device.started == null;
+            device.packages.issuer = "com.halo.decomp";
+            receiver.onReceive(device, upgrade);
+            assert device.started != null;
+        }
         Intent ordinary = new Intent("main"), launch = new Intent("main"), invite = new Intent("view");
         launch.putExtra("RECOMPLAUNCHER", "1");
         launch.putExtra("unrelated", "ignored");
         LauncherActivity direct = new LauncherActivity();
         direct.setIntent(launch);
-        direct.startGame();
+        direct.data = true;
+        direct.onCreate(null);
         assert direct.started.extras.equals(java.util.Map.of("RECOMPLAUNCHER", "1"));
         LauncherActivity picker = new LauncherActivity();
         picker.setIntent(ordinary);
+        picker.onCreate(null);
         picker.onNewIntent(launch);
         picker.onNewIntent(invite);
-        picker.startGame();
-        assert picker.finished && picker.invites == 1;
-        assert picker.started.extras.equals(java.util.Map.of("RECOMPLAUNCHER", "1"));
+        LauncherActivity.importing = true;
+        picker.showImport();
+        Bundle saved = new Bundle();
+        picker.onSaveInstanceState(saved);
+        picker.onDestroy();
+        LauncherActivity resumed = new LauncherActivity();
+        resumed.setIntent(ordinary);
+        resumed.onCreate(saved);
+        assert !resumed.pick.enabled;
+        resumed.data = true;
+        LauncherActivity.finishImport(null);
+        assert !picker.finished && picker.invites == 1 && resumed.finished;
+        assert resumed.started.extras.equals(java.util.Map.of("RECOMPLAUNCHER", "1"));
         HaloActivity game = new HaloActivity();
-        game.setIntent(picker.started);
+        game.setIntent(resumed.started);
         game.startUpdates(false);
         assert game.managed && !game.updater.started;
         HaloActivity recreated = new HaloActivity();
@@ -95,8 +169,13 @@ class LaunchTest {
         assert !recreated.updater.started;
         LauncherActivity fresh = new LauncherActivity();
         fresh.setIntent(launch);
+        fresh.onCreate(null);
         fresh.onNewIntent(ordinary);
-        fresh.startGame();
+        fresh.onSaveInstanceState(saved);
+        fresh = new LauncherActivity();
+        fresh.setIntent(launch);
+        fresh.data = true;
+        fresh.onCreate(saved);
         assert fresh.started.extras.isEmpty();
         HaloActivity active = new HaloActivity();
         active.setIntent(fresh.started);
@@ -109,13 +188,17 @@ class LaunchTest {
         active.updater.dialog = prompt;
         active.onNewIntent(launch);
         active.onNewIntent(ordinary);
-        active.updater.install(active);
+        File apk = File.createTempFile("open", ".apk");
+        active.updater.install(active, apk);
+        assert !apk.exists();
         assert prompt.dismissed && active.updater.stopped && active.managed && active.started == null;
         HaloActivity next = new HaloActivity();
         ordinary.putExtra("RECOMPLAUNCHER", "true");
         next.setIntent(ordinary);
         next.startUpdates(false);
-        next.updater.install(next);
+        apk = File.createTempFile("open", ".apk");
+        next.updater.install(next, apk);
+        assert new File(apk.getParentFile(), UpdateProvider.APK).isFile();
         assert next.updater.started && next.started != null;
     }
 }
@@ -124,7 +207,7 @@ class LaunchTest {
         source = Path(out) / "LaunchTest.java"
         source.write_text(code, encoding="utf-8")
         subprocess.run(["javac", "--release", "17", "-d", out, source], check=True)
-        subprocess.run(["java", "-ea", "-cp", out, "LaunchTest"], check=True, timeout=30)
+        subprocess.run(["java", "-ea", f"-Djava.io.tmpdir={out}", "-cp", out, "LaunchTest"], check=True, timeout=30)
 
 
 def check_apk(folder):
@@ -132,6 +215,8 @@ def check_apk(folder):
         for notice in folder.glob("*.txt"):
             if app.read("assets/" + notice.name) != notice.read_bytes():
                 raise ValueError(f"{notice.name} differs from the archive")
+        if app.read("assets/text-filter-NOTICE.txt") != (ROOT / "port/assets/text_filter/README.md").read_bytes():
+            raise ValueError("Missing text filter notice")
         if not app.read("assets/LICENSE.txt") or "lib/arm64-v8a/libopence.so" not in app.namelist():
             raise ValueError("Missing licence or ARM64 library")
 

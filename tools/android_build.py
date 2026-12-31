@@ -693,6 +693,7 @@ def generate_android_build(n: Writer, sln: Any, required: bool = False) -> None:
         "Overpass-OFL.txt": Path("port/assets/fonts/Overpass-OFL.txt"),
         "OpenCE-OFL.txt": Path("port/assets/fonts/OpenCE-OFL.txt"),
         "Newtown-LICENSE.txt": Path("port/assets/fonts/Newtown-LICENSE.txt"),
+        "text-filter-NOTICE.txt": Path("port/assets/text_filter/README.md"),
         "lucide-LICENSE.txt": Path("port/assets/icons/lucide/LICENSE"),
         "talking-timer-voice-LICENSE.txt": talking_timer_pack.NOTICE,
         "expat-COPYING.txt": EXPAT_DIR / "COPYING",
