@@ -59,7 +59,16 @@ void platform_log(const char *format, ...)
 
 static int record(void *context, const char *name, int descriptor, const void *data, int size)
 {
-	return strcmp(name, "loading.tga") != 0;
+	if (!strcmp(name, "loading.tga"))
+	{
+		/* (the journal succeeded, but writing the picture itself will fail) */
+		int input = open("disc image.iso", O_RDONLY);
+
+		if (input < 0 || dup2(input, descriptor) < 0)
+			exit(4);
+		close(input);
+	}
+	return 1;
 }
 
 static void progress(void *context, const char *file, unsigned long long done, unsigned long long total)

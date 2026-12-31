@@ -51,6 +51,16 @@ def image(files, folder=b"maps"):
     return disc
 
 
+def with_picture():
+    disc = image([(b"ui.map", header())])
+    picture = struct.pack("<II", 320, 240) + b"\xff" * (320 * 240 // 15)
+    root = 33 * SECTOR
+    struct.pack_into("<H", disc, root + 2, 16)
+    struct.pack_into("<HHIIBB11s", disc, root + 64, 0, 0, len(disc) // SECTOR, len(picture),
+                     0, 11, b"default.xbe")
+    return disc + picture
+
+
 class DesktopImport(unittest.TestCase):
     def setUp(self):
         directory = tempfile.TemporaryDirectory()
@@ -91,14 +101,8 @@ class DesktopImport(unittest.TestCase):
         self.assertEqual((self.stage / "next.map").read_bytes(), b"mine")
         self.assertFalse((self.root / "maps").exists())
 
-    def test_loading_picture_record_failure(self):
-        disc = image([(b"ui.map", header())])
-        picture = struct.pack("<II", 320, 240) + b"\xff" * (320 * 240 // 15)
-        root = 33 * SECTOR
-        struct.pack_into("<H", disc, root + 2, 16)
-        struct.pack_into("<HHIIBB11s", disc, root + 64, 0, 0, len(disc) // SECTOR, len(picture),
-                         0, 11, b"default.xbe")
-        self.source.write_bytes(disc + picture)
+    def test_loading_picture_write_failure(self):
+        self.source.write_bytes(with_picture())
         status, reason = run(executable(), "picture", self.root)
         self.assertEqual(status, 3, reason)
         self.assertIn("loading picture", reason)
@@ -179,6 +183,13 @@ class LauncherPreparation(unittest.TestCase):
         self.assertTrue(all(0 <= fraction <= 1 for fraction in progress))
         self.assertEqual(1 in progress, success)
         return output
+
+    def test_generated_loading_picture(self):
+        self.source.write_bytes(with_picture())
+        self.prepare(self.game)
+        picture = (self.maps / "loading.tga").read_bytes()
+        self.assertEqual(picture[18:], b"\xf0" * (320 * 240 * 3))
+        self.assertIn("Already built", self.prepare())
 
     def test_conflicting_commands(self):
         for args in (("--version",), ("--server",), ("--game=",), (self.game, self.game), ("--prepare",)):
@@ -330,13 +341,17 @@ class LauncherPreparation(unittest.TestCase):
 
     def test_conflicting_first_install(self):
         self.prepare(self.game)
-        stage = self.data / ".opence-staging"
-        self.maps.rename(stage)
+        copy = self.data / ".opence-staging"
+        self.maps.rename(copy)
         self.maps.mkdir()
         (self.maps / "ui.map").write_bytes(b"mine")
-        self.prepare(success=False)
-        self.assertTrue((stage / ".opence-prepared").is_file())
-        self.assertEqual((self.maps / "ui.map").read_bytes(), b"mine")
+        for name in (".opence-staging", ".opence-previous"):
+            with self.subTest(folder=name):
+                if copy.name != name:
+                    copy = copy.rename(self.data / name)
+                self.prepare(success=False)
+                self.assertTrue((copy / ".opence-prepared").is_file())
+                self.assertEqual((self.maps / "ui.map").read_bytes(), b"mine")
 
     def test_long_conflict_before_prepare(self):
         result = subprocess.run([str(GAME), "x" * 4096, "--prepare"], cwd=self.root, env=self.env,
@@ -350,18 +365,33 @@ class LauncherPreparation(unittest.TestCase):
         self.assertEqual(result.returncode, 0)
         self.assertNotIn(b"solo.map", result.stderr + result.stdout)
 
+    def edit_during_prepare(self, message, path):
+        with subprocess.Popen([str(GAME), "--prepare", self.game], cwd=self.root, env=self.env,
+                              stdout=subprocess.PIPE, stderr=subprocess.PIPE) as process:
+            try:
+                for line in process.stdout:
+                    if message in line:
+                        path.write_bytes(b"changed")
+                        break
+                else:
+                    self.fail("setup did not reach " + message.decode())
+                self.assertNotEqual(process.wait(timeout=30), 0)
+            finally:
+                if process.poll() is None:
+                    process.kill()
+
     def test_changed_stage_during_replacement(self):
         large = self.large_image()
         self.prepare(self.game)
         self.source.write_bytes(image([(b"ui.map", header())]))
-        with subprocess.Popen([str(GAME), "--prepare", self.game], cwd=self.root, env=self.env,
-                              stdout=subprocess.PIPE, stderr=subprocess.PIPE) as process:
-            for line in process.stdout:
-                if b"Installing Xbox maps" in line:
-                    (self.data / ".opence-staging" / "ui.map").write_bytes(b"changed")
-                    break
-            self.assertNotEqual(process.wait(timeout=30), 0)
+        self.edit_during_prepare(b"Installing Xbox maps", self.data / ".opence-staging" / "ui.map")
         self.assertEqual((self.maps / "ui.map").stat().st_size, large)
+
+    def test_changed_maps_during_reuse(self):
+        self.large_image()
+        self.prepare(self.game)
+        self.edit_during_prepare(b"Checking the disc image", self.maps / "ui.map")
+        self.assertEqual((self.maps / "ui.map").read_bytes(), b"changed")
 
     def test_interrupted_publish(self):
         self.prepare(self.game)

@@ -364,26 +364,6 @@ done:
 	return posix_remove_download(STAGE "/" COPYING, record_stamp);
 }
 
-static int remove_copy(const char *folder, struct imported_maps *maps)
-{
-	char path[320];
-	int index;
-
-	for (index = 0; index < maps->count; index++)
-	{
-		snprintf(path, sizeof(path), "%s/%s", folder, maps->files[index].name);
-		if (!posix_remove_download(path, maps->files[index].stamp))
-			return 0;
-	}
-	snprintf(path, sizeof(path), "%s/" RECEIPT, folder);
-	return posix_remove_download(path, maps->receipt_stamp) && !rmdir(folder);
-}
-
-static int installed(const char *folder, struct imported_maps *maps)
-{
-	return inventory(folder, maps, _installed_maps) && receipt(folder, maps, NULL);
-}
-
 /* Check the identities and write times again across the directory rename.
 Hashing the previous installation can take long enough for files to change. */
 static int unchanged(const char *folder, struct imported_maps *maps)
@@ -419,28 +399,48 @@ static int unchanged(const char *folder, struct imported_maps *maps)
 	return count == maps->count + 1;
 }
 
-static int recover(struct imported_maps *maps)
+static int remove_copy(const char *folder, struct imported_maps *maps)
 {
-	if (posix_plain_entry(PREVIOUS, 1))
-	{
-		int current = posix_plain_entry(MAPS, 1);
+	char path[320];
+	int index;
 
-		if ((current && !installed(MAPS, maps)) || !installed(PREVIOUS, maps))
-			return 0;
-		if (current ? !remove_copy(PREVIOUS, maps) : !recomplauncher_move_maps(PREVIOUS, MAPS))
+	if (!unchanged(folder, maps))
+		return 0;
+	for (index = 0; index < maps->count; index++)
+	{
+		snprintf(path, sizeof(path), "%s/%s", folder, maps->files[index].name);
+		if (!posix_remove_download(path, maps->files[index].stamp))
 			return 0;
 	}
-	if (!posix_plain_entry(STAGE, 1))
-		return 1;
-	if (posix_plain_entry(MAPS, 1) && !installed(MAPS, maps))
-		return 0;
-	if (posix_plain_entry(STAGE "/" COPYING, 0))
-		return recorded_files(maps, 1) && !rmdir(STAGE);
-	if (!installed(STAGE, maps))
+	snprintf(path, sizeof(path), "%s/" RECEIPT, folder);
+	return posix_remove_download(path, maps->receipt_stamp) && !rmdir(folder);
+}
+
+static int installed(const char *folder, struct imported_maps *maps)
+{
+	return inventory(folder, maps, _installed_maps) && receipt(folder, maps, NULL) && unchanged(folder, maps);
+}
+
+/* Check the current installation last. It must still be complete before
+we discard either a previous installation or an unpublished copy. */
+static int recover_copy(const char *folder, struct imported_maps *maps, struct imported_maps *fallback)
+{
+	if (!installed(folder, fallback))
 		return 0;
 	if (!posix_plain_entry(MAPS, 1))
-		return recomplauncher_move_maps(STAGE, MAPS);
-	return remove_copy(STAGE, maps);
+		return recomplauncher_move_maps(folder, MAPS);
+	return installed(MAPS, maps) && remove_copy(folder, fallback);
+}
+
+static int recover(struct imported_maps *maps, struct imported_maps *fallback)
+{
+	if (posix_plain_entry(PREVIOUS, 1) && !recover_copy(PREVIOUS, maps, fallback))
+		return 0;
+	if (!posix_plain_entry(STAGE, 1))
+		return 1;
+	if (posix_plain_entry(STAGE "/" COPYING, 0))
+		return recorded_files(maps, 1) && !rmdir(STAGE);
+	return recover_copy(STAGE, maps, fallback);
 }
 
 /* ---------- preparation */
@@ -454,7 +454,7 @@ static int prepare_maps(int image, struct imported_maps *maps, struct imported_m
 	int replacing, result, recorded;
 
 	progress(0, "Checking the maps folder");
-	if (!recover(maps))
+	if (!recover(maps, previous))
 	{
 		fprintf(stderr, "Move the interrupted OpenCE staging or previous folder aside and retry setup.\n");
 		return 0;
@@ -472,6 +472,11 @@ static int prepare_maps(int image, struct imported_maps *maps, struct imported_m
 	}
 	if (replacing && (image < 0 || !strcmp(maps->image, digest)))
 	{
+		if (!unchanged(MAPS, maps))
+		{
+			fprintf(stderr, "The maps folder changed during setup. Check it before trying again.\n");
+			return 0;
+		}
 		puts("progress 1 Already built");
 		return 1;
 	}
