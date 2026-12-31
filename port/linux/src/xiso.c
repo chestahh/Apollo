@@ -106,7 +106,7 @@ struct xiso_image
 	int descriptor;
 	int read_error;
 	int output_flags;
-	xiso_created_proc created;
+	xiso_record_proc record;
 	void *context;
 	unsigned long long partition;
 	/* the image's size in bytes, or ~0 when it could not be found */
@@ -400,7 +400,7 @@ static int xiso_copy_file(struct xiso_image *image, const struct xiso_entry *ent
 		xiso_error(error, error_size, "Could not write %s.", path);
 		return 0;
 	}
-	if (image->created && !image->created(image->context, entry->name, output))
+	if (image->record && !image->record(image->context, entry->name, output, NULL, 0))
 	{
 		close(output);
 		xiso_error(error, error_size, "Could not record the new map.");
@@ -415,6 +415,12 @@ static int xiso_copy_file(struct xiso_image *image, const struct xiso_entry *ent
 		{
 			close(output);
 			xiso_error(error, error_size, "Could not read %s from the disc image (is it complete?).", entry->name);
+			return 0;
+		}
+		if (image->record && !image->record(image->context, entry->name, -1, buffer, (int)count))
+		{
+			close(output);
+			xiso_error(error, error_size, "Could not record the copy. Check free space.");
 			return 0;
 		}
 		while (written < count)
@@ -545,29 +551,30 @@ static int xiso_write_all(int output, const unsigned char *bytes, unsigned long 
 	return 1;
 }
 
-/* writes default.xbe's picture to folder/loading.tga, if it has one; a
-picture that cannot be written whole is removed (the loading screen would
-read past one cut short). Nothing is written when it is not found: the
-light then sweeps over black, as the game's own does */
-static void xiso_write_loading_picture(struct xiso_image *image, const struct xiso_entry *xbe, const char *folder,
+/* the picker removes a short picture (the loading screen would read
+past it). During setup the journal owns cleanup. When there is no
+picture the light sweeps over black, as the game's own does */
+static int xiso_write_loading_picture(struct xiso_image *image, const struct xiso_entry *xbe, const char *folder,
 	char *path, size_t path_size)
 {
 	unsigned char *data = NULL, *greys = NULL, *tga = NULL;
-	int output, x, y, whole;
+	int output, x, y, whole = 1;
 
 	if (!xbe->size || xbe->size > XISO_MAXIMUM_XBE_SIZE ||
 		xiso_sector_offset(image, xbe->sector) + xbe->size > image->size)
 	{
-		return;
+		return 1;
 	}
 	data = malloc(xbe->size);
 	greys = malloc(XISO_LOADING_PIXELS);
 	tga = malloc(XISO_LOADING_TGA_SIZE);
-	if (!data || !greys || !tga || !xiso_read(image, xiso_sector_offset(image, xbe->sector), data, xbe->size) ||
-		!xiso_loading_greys(data, xbe->size, greys))
+	if (!data || !greys || !tga || !xiso_read(image, xiso_sector_offset(image, xbe->sector), data, xbe->size))
 	{
+		whole = 0;
 		goto done;
 	}
+	if (!xiso_loading_greys(data, xbe->size, greys))
+		goto done;
 	memset(tga, 0, XISO_TGA_HEADER_SIZE);
 	tga[2] = 2;
 	tga[12] = XISO_LOADING_WIDTH & 0xFF;
@@ -585,24 +592,29 @@ static void xiso_write_loading_picture(struct xiso_image *image, const struct xi
 			out[0] = out[1] = out[2] = greys[(unsigned long)(XISO_LOADING_HEIGHT - 1 - y) * XISO_LOADING_WIDTH + x];
 		}
 	}
+	whole = 0;
 	if (snprintf(path, path_size, "%s/loading.tga", folder) >= (int)path_size)
 		goto done;
 	output = open(path, image->output_flags, 0644);
 	if (output < 0)
 		goto done;
-	whole = (!image->created || image->created(image->context, "loading.tga", output)) &&
+	whole = (!image->record || image->record(image->context, "loading.tga", output, tga, XISO_LOADING_TGA_SIZE)) &&
 		xiso_write_all(output, tga, XISO_LOADING_TGA_SIZE);
 	if (close(output) != 0)
 		whole = 0;
-	if (whole)
-		platform_log("extracting maps/loading.tga (the loading screen's picture, from default.xbe)");
-	else
-		remove(path);
+	if (!(image->output_flags & O_EXCL))
+	{
+		if (whole)
+			platform_log("extracting maps/loading.tga (the loading screen's picture, from default.xbe)");
+		else
+			remove(path);
+	}
 
 done:
 	free(tga);
 	free(greys);
 	free(data);
+	return whole;
 }
 
 /* ---------- extraction */
@@ -662,7 +674,7 @@ static int xiso_check_staged_file(const char *path, const char *name, char *erro
 	return _xiso_success;
 }
 
-static int xiso_extract(int descriptor, const char *destination, int stage, xiso_created_proc created,
+static int xiso_extract(int descriptor, const char *destination, int stage, xiso_record_proc record,
 	xiso_progress_proc progress, void *context, char *error, int error_size)
 {
 	struct xiso_image image;
@@ -682,7 +694,7 @@ static int xiso_extract(int descriptor, const char *destination, int stage, xiso
 	image.output_flags = O_WRONLY | O_CREAT | O_CLOEXEC | O_NOFOLLOW | (stage ? O_EXCL : O_TRUNC);
 	memset(&xbe, 0, sizeof(xbe));
 	image.descriptor = descriptor;
-	image.created = created;
+	image.record = record;
 	image.context = context;
 	image.size = ~0ULL;
 	if (posix_seek(image.descriptor, 0, 0, SEEK_END, &size_low, &size_high) == 0)
@@ -738,7 +750,7 @@ static int xiso_extract(int descriptor, const char *destination, int stage, xiso
 	{
 		maps_sector = entries[index].sector;
 		maps_size = entries[index].size;
-		if (!xiso_name_is(entries[index].name, (int)strlen(entries[index].name), "maps"))
+		if (!stage && !xiso_name_is(entries[index].name, (int)strlen(entries[index].name), "maps"))
 			platform_log("the disc image has no maps folder but one per language: extracting %s", entries[index].name);
 	}
 	else
@@ -832,7 +844,8 @@ static int xiso_extract(int descriptor, const char *destination, int stage, xiso
 	}
 	for (index = 0; index < count; index++)
 	{
-		platform_log("extracting maps/%s (%lu bytes)", entries[index].name, entries[index].size);
+		if (!stage)
+			platform_log("extracting maps/%s (%lu bytes)", entries[index].name, entries[index].size);
 		if (snprintf(file_path, XISO_MAXIMUM_PATH, "%s/%s", partial_path, entries[index].name) >= XISO_MAXIMUM_PATH)
 		{
 			xiso_error(error, error_size, "Could not write %s/%s.", partial_path, entries[index].name);
@@ -854,8 +867,11 @@ static int xiso_extract(int descriptor, const char *destination, int stage, xiso
 			}
 		}
 	}
-	if (!has_loading)
-		xiso_write_loading_picture(&image, &xbe, partial_path, file_path, XISO_MAXIMUM_PATH);
+	if (!has_loading && !xiso_write_loading_picture(&image, &xbe, partial_path, file_path, XISO_MAXIMUM_PATH) && stage)
+	{
+		xiso_error(error, error_size, "Could not write the loading picture. Check free space and permissions.");
+		goto done;
+	}
 	if (!stage && rename(partial_path, maps_path) != 0)
 	{
 		xiso_error(error, error_size, "Could not create %s.", maps_path);
@@ -896,10 +912,10 @@ int xiso_extract_maps(const char *image_path, const char *destination, xiso_prog
 	return result == _xiso_success;
 }
 
-int xiso_stage_maps(int descriptor, const char *folder, xiso_created_proc created, xiso_progress_proc progress,
+int xiso_stage_maps(int descriptor, const char *folder, xiso_record_proc record, xiso_progress_proc progress,
 	void *context, char *error, int error_size)
 {
-	return xiso_extract(descriptor, folder, 1, created, progress, context, error, error_size);
+	return xiso_extract(descriptor, folder, 1, record, progress, context, error, error_size);
 }
 
 #endif

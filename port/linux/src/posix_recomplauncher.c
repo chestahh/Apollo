@@ -11,7 +11,6 @@ work with relative ASCII names in the launcher's existing data directory.
 #include "recomplauncher.h"
 #include "posix.h"
 
-#include <errno.h>
 #include <fcntl.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -22,7 +21,6 @@ work with relative ASCII names in the launcher's existing data directory.
 #ifdef _WIN32
 #include <windows.h>
 #include <shellapi.h>
-#include <direct.h>
 #include <wchar.h>
 #else
 #include <sys/syscall.h>

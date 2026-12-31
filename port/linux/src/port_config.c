@@ -16,6 +16,7 @@ changes saved in the menus rewrite an existing file.
 /* (the command line: --config, --server, --probe...) */
 #include "posix.h"
 #include "posix_server.h"
+#include "recomplauncher.h"
 #endif
 #include "tomlc17.h"
 
@@ -2826,7 +2827,7 @@ static void config_load(void)
 
 #if !defined(HALO_ANDROID) && !defined(HALO_WEB)
 	/* (the memory constructors ask for settings before command dispatch) */
-	if (config_argument("--prepare", NULL, 0))
+	if (recomplauncher_preparing())
 	{
 		config_answer_only = 1;
 		return;

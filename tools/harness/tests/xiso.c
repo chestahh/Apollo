@@ -57,6 +57,11 @@ void platform_log(const char *format, ...)
 {
 }
 
+static int record(void *context, const char *name, int descriptor, const void *data, int size)
+{
+	return strcmp(name, "loading.tga") != 0;
+}
+
 static void progress(void *context, const char *file, unsigned long long done, unsigned long long total)
 {
 	printf("%llu/%llu\n", done, total);
@@ -83,7 +88,7 @@ int main(int argc, char **argv)
 	descriptor = open("disc image.iso", O_RDONLY);
 	if (descriptor < 0)
 		return 3;
-	result = xiso_stage_maps(descriptor, "stage", NULL, progress,
+	result = xiso_stage_maps(descriptor, "stage", !strcmp(argv[1], "picture") ? record : NULL, progress,
 		!strcmp(argv[1], "conflict") ? argv : NULL, error, sizeof(error));
 	close(descriptor);
 	if (result == _xiso_success)

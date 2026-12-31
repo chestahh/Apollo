@@ -31,10 +31,12 @@ enum
 	_xiso_success,
 };
 
+/* called on creation and before each write so recovery can recognise partial files */
+typedef int (*xiso_record_proc)(void *context, const char *name, int descriptor, const void *bytes, int size);
+
 /* for launcher preparation, stage the Xbox maps in a new folder under
 the caller's private directory. A failed copy can leave partial files. */
-typedef int (*xiso_created_proc)(void *context, const char *name, int descriptor);
-int xiso_stage_maps(int descriptor, const char *folder, xiso_created_proc created, xiso_progress_proc progress,
+int xiso_stage_maps(int descriptor, const char *folder, xiso_record_proc record, xiso_progress_proc progress,
 	void *context, char *error, int error_size);
 
 #endif
