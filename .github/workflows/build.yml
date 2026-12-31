@@ -272,17 +272,22 @@ jobs:
           apk=dist/halo-android-release/OpenCE.apk
           tools=$(dirname "$(find "$ANDROID_HOME/build-tools" -name apksigner | sort -V | tail -1)")
           signer() {
-            # APK Signature Scheme v3 labels the signer by SDK range instead of number.
-            "$tools/apksigner" verify --print-certs "$1" |
-              sed -n 's/^Signer .* certificate SHA-256 digest: \([[:xdigit:]]\{64\}\)$/\1/p' | sort -u
+            "$tools/apksigner" verify --print-certs-pem "$1" |
+              sed -n '/^-----BEGIN CERTIFICATE-----/,/^-----END CERTIFICATE-----/p'
           }
           version() {
-            "$tools/aapt" dump badging "$1" | sed -n "s/^package: name='com\.halo\.decomp' versionCode='\([0-9]*\)'.*/\1/p"
+            "$ANDROID_HOME/cmdline-tools/latest/bin/apkanalyzer" apk summary "$1" |
+              awk '$1 == "com.halo.decomp" {print $2}'
           }
           current=$(signer "$apk")
+          if [[ $(grep -c '^-----BEGIN CERTIFICATE-----' <<< "$current") != 1 ]]; then
+            echo "::error::expected one Android signing certificate"
+            exit 1
+          fi
+          echo "Verified the APK signature"
           code=$(version "$apk")
-          if [[ ${#current} != 64 || -z "$code" ]]; then
-            echo "::error::expected one Android signing certificate and the com.halo.decomp version code"
+          if [[ ! "$code" =~ ^[0-9]+$ ]]; then
+            echo "::error::missing com.halo.decomp version code"
             exit 1
           fi
           echo "Verified com.halo.decomp version code $code"
