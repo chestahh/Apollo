@@ -249,7 +249,8 @@ static int game_folders(void)
 		else if (!strcasecmp(name, "maps") || !strcasecmp(name, "mcc_maps") || !strcasecmp(name, "mcc_staging"))
 			ok = posix_plain_entry(name, 1);
 		else if (!strcasecmp(name, "config.toml") || !strcasecmp(name, "player.key") ||
-			!strcasecmp(name, "publisher.key") || !strcasecmp(name, "gamestate.txt") || !strncasecmp(name, "pass-", 5))
+			!strcasecmp(name, "publisher.key") || !strncasecmp(name, "pass-", 5) ||
+			!strcasecmp(name, "state.data") || !strcasecmp(name, "camera.txt") || !strcasecmp(name, "hs_doc.txt"))
 			ok = posix_download_identity(-1, name, identity);
 	}
 	posix_directory_close(folder);

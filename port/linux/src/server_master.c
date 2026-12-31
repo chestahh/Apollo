@@ -173,9 +173,9 @@ int server_master_keygen(void)
 				path);
 			return 0;
 		}
-		if (recomplauncher_managed() && (strncmp(path, "./", 2) || strpbrk(path + 2, "/\\:")))
+		if (recomplauncher_managed() && strcmp(path, "./publisher.key"))
 		{
-			fprintf(stderr, "Choose a publisher key file beside the managed config.toml.\n");
+			fprintf(stderr, "Use publisher.key beside the managed config.toml to create a key.\n");
 			return 0;
 		}
 		posix_random_bytes(seed, sizeof(seed));

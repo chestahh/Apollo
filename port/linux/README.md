@@ -237,7 +237,7 @@ there is no `maps` folder.
 | `maps`, `custom_maps`, `mcc_maps`, `mods` | Xbox maps, Custom Edition maps, local MCC maps and mods |
 | `saves` | Profiles, checkpoints, playlists and the other Xbox drive files |
 | `cache` | Map copies, shaders and Community Maps caches |
-| `logs` | `debug.txt`, the Windows release build's `halo.log` when there is no console, and server logs |
+| `logs` | `debug.txt`, `debug.old.txt`, the Windows release build's `halo.log` when there is no console, and server logs |
 
 The library takes precedence over `--config`, `HALO_CONFIG_FILE` and the
 settings and environment variables for these writable folders for this
@@ -247,8 +247,9 @@ give a full path. If `brokers.txt` is missing, the game uses the one beside
 the executable. Use invites in the game. Managed copies skip desktop link
 registration and invite forwarding between running copies. RecompLauncher
 handles updates, including for a dedicated server. Windows crash uploads
-are off in a managed session. If enabled, diagnostic screenshots, texture
-dumps and shader dumps go to `logs`.
+are off in a managed session. A dedicated server can create its publisher
+key only as `publisher.key` beside `config.toml`. If enabled, diagnostic
+screenshots, texture dumps and shader dumps go to `logs`.
 
 **Back up before removing a library.** Close OpenCE and copy the entire
 `saves` folder outside the library. To restore it, close the game, keep a

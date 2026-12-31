@@ -244,6 +244,17 @@ class LauncherPreparation(unittest.TestCase):
                 self.assertFalse((self.data / "config.toml").exists())
                 self.assertEqual(backup.read_bytes(), b"previous game")
 
+    def test_managed_server_creates_only_the_library_publisher_key(self):
+        self.env.pop("HALO_SERVER_PUBLISHER_KEY", None)
+        for name in ("../outside.key", "other.key", "publisher.key"):
+            self.env["HALO_SERVER_PUBLISHER_KEY_FILE"] = name
+            result = subprocess.run([str(GAME), "--server", "--keygen"], cwd=self.root, env=self.env,
+                                    capture_output=True, timeout=30)
+            self.assertEqual(result.returncode == 0, name == "publisher.key", result.stderr)
+            self.assertFalse((self.root / "outside.key").exists())
+            self.assertFalse((self.data / "other.key").exists())
+        self.assertTrue((self.data / "publisher.key").is_file())
+
     def test_non_launcher_marker_leaves_paths_alone(self):
         self.env.update(RECOMPLAUNCHER="0", HALO_DATA_ROOT=str(self.root), HALO_SAVE_ROOT=str(self.root / "direct"))
         result = subprocess.run([str(GAME), "--server"], cwd=self.root, env=self.env,

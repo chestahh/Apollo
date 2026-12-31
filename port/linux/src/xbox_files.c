@@ -136,7 +136,8 @@ const char *platform_data_root(void)
 #if !defined(HALO_ANDROID) && !defined(HALO_WEB)
 		posix_mcc_share_set_maps(mcc_local_maps_override());
 #endif
-		platform_log("data root: %s (the game's log: debug.txt there)", root);
+		platform_log("data root: %s (the game's log: %s)", root,
+			recomplauncher_managed() ? "logs/debug.txt" : "debug.txt there");
 	}
 	return root;
 }
@@ -409,30 +410,53 @@ static int translate_workshop(const char *cursor, char *resolved, unsigned long 
 	return 1;
 }
 
+static BOOL log_file(const char *name)
+{
+	static const char *const logs[] = { "debug.txt", "bans.txt", "cheaters.txt", "ops.txt" };
+	/* errors.c renames debug.txt to debug.old.txt when the file fills up.
+	Keep the original locations for standalone launches. */
+	static const char *const managed[] =
+	{
+		"debug.old.txt", "gamestate.txt", "profile.txt", "framedump.txt", "r-prof.txt",
+		"heap_dump.txt", "object_memory.txt", "debug_bsp.txt", "stabbed.txt"
+	};
+	unsigned long index;
+
+	for (index = 0; index < sizeof(logs) / sizeof(logs[0]); index++)
+	{
+		if (names_match(name, logs[index], strlen(logs[index]) + 1))
+			return TRUE;
+	}
+	if (recomplauncher_managed())
+	{
+		for (index = 0; index < sizeof(managed) / sizeof(managed[0]); index++)
+		{
+			if (names_match(name, managed[index], strlen(managed[index]) + 1))
+				return TRUE;
+		}
+	}
+	return FALSE;
+}
+
 /* the data root's files and folders kept elsewhere when the settings say
 (paths.logs, paths.custom_maps): a read-only data root, a dedicated
 server's maps mounted so. The rest of the path after them in rest */
 static int translate_elsewhere(const char *cursor, char *resolved, unsigned long size, const char **rest)
 {
-	static const char *const logs[] = { "debug.txt", "bans.txt", "cheaters.txt", "ops.txt" };
 	const char *logs_folder = config_string("paths.logs");
 	const char *custom_maps = config_string("paths.custom_maps");
-	unsigned long index;
 
 	while (*cursor == '\\' || *cursor == '/')
 		cursor++;
 	if (translate_workshop(cursor, resolved, size, rest))
 		return 1;
-	for (index = 0; logs_folder[0] && index < sizeof(logs) / sizeof(logs[0]); index++)
+	if (logs_folder[0] && log_file(cursor))
 	{
-		if (names_match(cursor, logs[index], strlen(logs[index]) + 1))
-		{
-			make_directories(logs_folder);
-			snprintf(resolved, size, "%s", logs_folder);
-			trim_separators(resolved);
-			*rest = cursor;
-			return 1;
-		}
+		make_directories(logs_folder);
+		snprintf(resolved, size, "%s", logs_folder);
+		trim_separators(resolved);
+		*rest = cursor;
+		return 1;
 	}
 	if (custom_maps[0] && names_match(cursor, "custom_maps", 11) && (!cursor[11] || cursor[11] == '\\' ||
 		cursor[11] == '/'))
