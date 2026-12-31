@@ -371,7 +371,8 @@ class LauncherPreparation(unittest.TestCase):
             try:
                 for line in process.stdout:
                     if message in line:
-                        path.write_bytes(b"changed")
+                        with path.open("r+b") as output:
+                            output.write(b"changed")
                         break
                 else:
                     self.fail("setup did not reach " + message.decode())
@@ -391,7 +392,13 @@ class LauncherPreparation(unittest.TestCase):
         self.large_image()
         self.prepare(self.game)
         self.edit_during_prepare(b"Checking the disc image", self.maps / "ui.map")
-        self.assertEqual((self.maps / "ui.map").read_bytes(), b"changed")
+        self.assertEqual((self.maps / "ui.map").read_bytes()[:7], b"changed")
+
+    def test_changed_source_during_reuse(self):
+        self.large_image()
+        self.prepare(self.game)
+        self.edit_during_prepare(b"Checking the disc image", self.source)
+        self.assertTrue(self.receipt.is_file())
 
     def test_interrupted_publish(self):
         self.prepare(self.game)

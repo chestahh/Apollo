@@ -445,12 +445,21 @@ static int recover(struct imported_maps *maps, struct imported_maps *fallback)
 
 /* ---------- preparation */
 
+static int image_unchanged(int image, const struct posix_file_information *before)
+{
+	struct posix_file_information after;
+
+	return !posix_fstat(image, &after) && before->size_low == after.size_low && before->size_high == after.size_high &&
+		before->modification_seconds == after.modification_seconds &&
+		before->modification_nanoseconds == after.modification_nanoseconds;
+}
+
 static int prepare_maps(int image, struct imported_maps *maps, struct imported_maps *previous)
 {
 	struct import_progress copy = { 0 };
 	char digest[DIGEST_SIZE], error[512];
 	unsigned long long size;
-	struct posix_file_information before, after;
+	struct posix_file_information before;
 	int replacing, result, recorded;
 
 	progress(0, "Checking the maps folder");
@@ -465,9 +474,10 @@ static int prepare_maps(int image, struct imported_maps *maps, struct imported_m
 		fprintf(stderr, "The maps folder is incomplete or has other files. Move it aside before setting up again.\n");
 		return 0;
 	}
-	if (image >= 0 && (posix_fstat(image, &before) || !file_digest(image, digest, &size, 1)))
+	if (image >= 0 && (posix_fstat(image, &before) || !file_digest(image, digest, &size, 1) ||
+		!image_unchanged(image, &before)))
 	{
-		fprintf(stderr, "Could not read the Xbox disc image.\n");
+		fprintf(stderr, "Could not read the Xbox disc image or it changed during setup.\n");
 		return 0;
 	}
 	if (replacing && (image < 0 || !strcmp(maps->image, digest)))
@@ -492,10 +502,8 @@ static int prepare_maps(int image, struct imported_maps *maps, struct imported_m
 	{
 		progress(80, "Checking the extracted maps");
 		strcpy(maps->image, digest);
-		if (posix_fstat(image, &after) || before.size_low != after.size_low || before.size_high != after.size_high ||
-			before.modification_seconds != after.modification_seconds ||
-			before.modification_nanoseconds != after.modification_nanoseconds ||
-			!inventory(STAGE, maps, _staged_maps) || !receipt(STAGE, maps, &copy))
+		if (!image_unchanged(image, &before) || !inventory(STAGE, maps, _staged_maps) ||
+			!receipt(STAGE, maps, &copy))
 		{
 			result = _xiso_error;
 			strcpy(error, "Could not verify the copy. Check the image and free space before trying again.");
