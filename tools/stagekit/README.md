@@ -11,7 +11,8 @@ its build (and `build/linux/map_validate`); playing needs the game (`dist/halo-l
 executable `HALO_GAME` names).
 
 The walk test also plays the same map in a separate RecompLauncher data folder. It compares the two games' logs
-for every second of play and checks where settings, saves and logs go. It sets the launch environment itself.
+for every second of play and checks where settings, saves and logs go. Only the standalone game should remove
+its updater's previous executable. StageKit sets the launch environment itself.
 Testing the launcher's setup screen and library updates needs a local install.
 
 ## The stage
