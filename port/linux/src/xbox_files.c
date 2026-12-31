@@ -19,6 +19,7 @@ matched case-insensitively, like the Xbox's FATX volumes.
 #include "platform.h"
 #include "posix.h"
 #include "port_config.h"
+#include "recomplauncher.h"
 #include "server_mode.h"
 #include "steam_workshop.h"
 #include "mcc_local_package.h"
@@ -66,6 +67,10 @@ const char *platform_data_root(void)
 		if (*environment)
 		{
 			snprintf(root, sizeof(root), "%s", environment);
+#if !defined(HALO_ANDROID) && !defined(HALO_WEB)
+			if (recomplauncher_managed() && !has_maps(root) && !halo_server_mode())
+				platform_offer_game_data(root);
+#endif
 		}
 		else if (has_maps("."))
 		{
@@ -186,6 +191,11 @@ const char *platform_save_root(void)
 		platform_log("save root: %s", root);
 	}
 	return root;
+}
+
+const char *platform_cache_root(void)
+{
+	return recomplauncher_managed() ? "./cache" : platform_save_root();
 }
 
 /* append a component with its on-disk spelling (Wine preserves case) */
@@ -435,6 +445,16 @@ static int translate_elsewhere(const char *cursor, char *resolved, unsigned long
 	return 0;
 }
 
+/* only the map copies named by cache_files_windows.c, never the
+working checkpoint or profile index on the same drive */
+static int map_cache_file(const char *name)
+{
+	while (*name == '\\' || *name == '/')
+		name++;
+	return names_match(name, "cache", 5) && isdigit((unsigned char)name[5]) &&
+		isdigit((unsigned char)name[6]) && isdigit((unsigned char)name[7]) && names_match(name + 8, ".map", 5);
+}
+
 void platform_translate_path(const char *xbox_path, char *host_path, unsigned long host_path_size)
 {
 	char resolved[1024];
@@ -453,6 +473,10 @@ void platform_translate_path(const char *xbox_path, char *host_path, unsigned lo
 		else if (drive == 'd' && translate_elsewhere(cursor + 2, resolved, sizeof(resolved), &cursor))
 		{
 			cursor -= 2;
+		}
+		else if (drive == 'z' && recomplauncher_managed() && map_cache_file(cursor + 2))
+		{
+			snprintf(resolved, sizeof(resolved), "%s", platform_cache_root());
 		}
 		else if (drive != 'd')
 		{
