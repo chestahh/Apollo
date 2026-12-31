@@ -115,7 +115,18 @@ public class LauncherActivity extends Activity {
         return dataRoot != null && new File(dataRoot, "maps/ui.map").isFile();
     }
 
+    @Override
+    protected void onNewIntent(Intent intent) {
+        super.onNewIntent(intent);
+        passOnInvite(intent);
+        // An invite during the import belongs to the game already being opened.
+        if (!Intent.ACTION_VIEW.equals(intent.getAction()))
+            setIntent(intent);
+    }
+
     private void startGame() {
+        if (isFinishing() || isDestroyed())
+            return;
         Intent game = new Intent(this, HaloActivity.class);
 
         if ("1".equals(getIntent().getStringExtra("RECOMPLAUNCHER")))

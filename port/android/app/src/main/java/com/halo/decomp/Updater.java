@@ -53,18 +53,25 @@ final class Updater {
     /** the most a download (a release's zip, about 35 MB) or the app in it may be */
     private static final long MAXIMUM_UPDATE_SIZE = 256L * 1024 * 1024;
 
-    private Updater() {
+    private volatile boolean stopped;
+    private AlertDialog dialog;
+
+    void stop() {
+        stopped = true;
+        if (dialog != null)
+            dialog.dismiss();
+        dialog = null;
     }
 
     /** At the game's start: looks for a new version, in the background. */
-    static void start(Activity activity) {
-        if ("1".equals(activity.getIntent().getStringExtra("RECOMPLAUNCHER")))
-            return;
+    void start(Activity activity) {
         File config = configFile(activity);
 
         if (BuildConfig.HALO_BUILD_NUMBER <= 0 || config == null || !autoUpdate(config))
             return;
         new Thread(() -> {
+            if (stopped)
+                return;
             Release latest = latestRelease();
 
             if (latest != null && latest.build > BuildConfig.HALO_BUILD_NUMBER)
@@ -213,10 +220,10 @@ final class Updater {
 
     /* ---------- the player's answer */
 
-    private static void ask(Activity activity, Release latest) {
-        if (activity.isFinishing())
+    private void ask(Activity activity, Release latest) {
+        if (stopped || activity.isFinishing())
             return;
-        new AlertDialog.Builder(activity)
+        dialog = new AlertDialog.Builder(activity)
             .setTitle("OpenCE Update Available")
             .setMessage(latest.name + " is available.\nYou are running OpenCE " + BuildConfig.VERSION_NAME
                 + ".\n\nDo you want to update? Android will ask you to install the new version.")
@@ -227,8 +234,10 @@ final class Updater {
             .show();
     }
 
-    private static void confirmNever(Activity activity) {
-        new AlertDialog.Builder(activity)
+    private void confirmNever(Activity activity) {
+        if (stopped)
+            return;
+        dialog = new AlertDialog.Builder(activity)
             .setTitle("OpenCE Updates")
             .setMessage("Stop asking about new versions?\n\nTo ask again, set auto = true in the [update] section "
                 + "of config.toml.")
@@ -236,7 +245,7 @@ final class Updater {
             .setPositiveButton("Yes", (dialog, which) -> {
                 File config = configFile(activity);
 
-                if (config != null)
+                if (!stopped && config != null)
                     writeAutoUpdateOff(config);
             })
             .setNegativeButton("No", null)
@@ -245,7 +254,9 @@ final class Updater {
 
     /* ---------- updating */
 
-    private static void update(Activity activity, Release latest) {
+    private void update(Activity activity, Release latest) {
+        if (stopped)
+            return;
         String asset = "halo-android-" + (BuildConfig.DEBUG ? "debug" : "release") + ".zip";
         File directory = new File(activity.getCacheDir(), UpdateProvider.DIRECTORY);
         LinearLayout layout = new LinearLayout(activity);
@@ -266,34 +277,48 @@ final class Updater {
             .setCancelable(false)
             .show();
 
+        dialog = progress;
         new Thread(() -> {
+            if (stopped)
+                return;
+            File zip = null;
             try {
                 directory.mkdirs();
-                File zip = new File(directory, "update.zip");
+                zip = File.createTempFile("update-", ".zip", directory);
                 File apk = new File(directory, UpdateProvider.APK);
 
                 download("https://github.com/" + REPOSITORY + "/releases/download/build-" + latest.build + "/" + asset, zip,
                     (received, total) -> activity.runOnUiThread(() -> {
+                        if (stopped)
+                            return;
                         bar.setProgress(total > 0 ? (int) (received * 1000 / total) : 0);
                         status.setText("Downloading " + latest.name + "... (" + (received >> 20) + " of "
                             + (total >> 20) + " MB)");
                     }));
+                if (stopped)
+                    return;
                 extractApk(zip, apk);
-                zip.delete();
                 activity.runOnUiThread(() -> {
                     progress.dismiss();
                     install(activity);
                 });
             } catch (Exception e) {
+                if (stopped)
+                    return;
                 android.util.Log.i("halo", "update: failed: " + e);
                 activity.runOnUiThread(() -> {
                     progress.dismiss();
-                    new AlertDialog.Builder(activity)
+                    if (stopped)
+                        return;
+                    dialog = new AlertDialog.Builder(activity)
                         .setTitle("OpenCE Update")
                         .setMessage("The update failed:\n\n" + e.getMessage())
                         .setPositiveButton("OK", null)
                         .show();
                 });
+            } finally {
+                if (zip != null)
+                    zip.delete();
             }
         }, "update download").start();
     }
@@ -302,7 +327,7 @@ final class Updater {
         void report(long received, long total);
     }
 
-    private static void download(String address, File file, Progress progress) throws IOException {
+    private void download(String address, File file, Progress progress) throws IOException {
         HttpURLConnection connection = open(address);
 
         try {
@@ -318,6 +343,8 @@ final class Updater {
                 int count;
 
                 while ((count = in.read(buffer)) > 0) {
+                    if (stopped)
+                        return;
                     received += count;
                     if (received > MAXIMUM_UPDATE_SIZE)
                         throw new IOException("the download is larger than expected");
@@ -366,7 +393,9 @@ final class Updater {
      * allow this app to install apps the first time, replaces the game
      * (closing it) and offers to open the new version.
      */
-    private static void install(Activity activity) {
+    private void install(Activity activity) {
+        if (stopped || activity.isFinishing())
+            return;
         Intent intent = new Intent(Intent.ACTION_VIEW);
 
         intent.setDataAndType(Uri.parse("content://" + UpdateProvider.AUTHORITY + "/" + UpdateProvider.APK),

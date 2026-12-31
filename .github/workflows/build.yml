@@ -170,6 +170,8 @@ jobs:
     if: ${{ !cancelled() && !failure() }}
     env:
       HALO_BUILD_VERSION: ${{ needs.version.outputs.version }}
+    outputs:
+      direct_apk: ${{ steps.apk.outputs.direct }}
     # The runner image has the Android SDK and NDK, a JDK and CMake.
     runs-on: ubuntu-24.04
     timeout-minutes: 40
@@ -259,6 +261,45 @@ jobs:
         env:
           HALO_ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
         run: python3 tools/ci_build.py android release
+
+      - name: Check the Android app and update path
+        id: apk
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          python3 tools/test_android_launcher.py
+          apk=dist/halo-android-release/OpenCE.apk
+          tools=$(dirname "$(find "$ANDROID_HOME/build-tools" -name apksigner | sort -V | tail -1)")
+          signer() {
+            "$tools/apksigner" verify --print-certs "$1" | sed -n 's/^Signer #1 certificate SHA-256 digest: //p'
+          }
+          version() {
+            "$tools/aapt" dump badging "$1" | sed -n "s/^package: name='com\.halo\.decomp' versionCode='\([0-9]*\)'.*/\1/p"
+          }
+          current=$(signer "$apk")
+          code=$(version "$apk")
+          test -n "$current"
+          if [[ "$GITHUB_REF" != refs/heads/main ]]; then
+            test "$code" = 1
+            exit 0
+          fi
+          test "$code" = "$GITHUB_RUN_NUMBER"
+          # The runner's temporary debug key cannot update a player's installation.
+          if [[ -z "${HALO_ANDROID_KEYSTORE:-}" ]]; then
+            exit 0
+          fi
+          previous=$(gh release list --exclude-drafts --exclude-pre-releases --limit 1 --json tagName --jq '.[0].tagName // empty')
+          if [[ -n "$previous" ]]; then
+            gh release download "$previous" -p halo-android-release.zip -D "$RUNNER_TEMP"
+            old="$RUNNER_TEMP/previous.apk"
+            unzip -p "$RUNNER_TEMP/halo-android-release.zip" OpenCE.apk > "$old"
+            prior_signer=$(signer "$old")
+            prior_code=$(version "$old")
+            test "$prior_signer" = "$current"
+            test "$prior_code" -lt "$code"
+          fi
+          echo "direct=true" >> "$GITHUB_OUTPUT"
 
       # the touch controls' layout and gyroscope maths (the runner's JDK)
       - name: Test the touch layout and MCC importer
@@ -497,6 +538,7 @@ jobs:
 
       - name: Package
         run: |
+          set -o pipefail
           mkdir release
           for build in artifacts/*/; do
             name="$(basename "$build")"
@@ -506,6 +548,11 @@ jobs:
             fi
             (cd "$build" && zip -qr "$GITHUB_WORKSPACE/release/$name.zip" .)
           done
+          if [[ "${{ needs.android.outputs.direct_apk }}" == true ]]; then
+            apk=release/OpenCE-android-arm64.apk
+            cp artifacts/halo-android-release/OpenCE.apk "$apk"
+            unzip -p release/halo-android-release.zip OpenCE.apk | cmp - "$apk"
+          fi
           python3 tools/ci_build.py sums release
           ls -l release
 
