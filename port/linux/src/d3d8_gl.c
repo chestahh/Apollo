@@ -1136,11 +1136,11 @@ static void program_cache_initialize(void)
 	driver = 14695981039346656037ULL;
 	for (index = 0; index < 3; index++)
 		driver = (driver ^ source_hash(strings[index] ? strings[index] : "")) * 1099511628211ULL;
-	snprintf(path, sizeof(path), "%s/shader_cache", platform_save_root());
+	snprintf(path, sizeof(path), "%s/shader_cache", platform_cache_root());
 	posix_make_directory(path);
 	snprintf(program_cache.directory, sizeof(program_cache.directory), "%s", path);
 	snprintf(program_cache.driver_name, sizeof(program_cache.driver_name), "%016llx", driver);
-	snprintf(path, sizeof(path), "%s/shader_cache/%016llx.bin", platform_save_root(), driver);
+	snprintf(path, sizeof(path), "%s/shader_cache/%016llx.bin", platform_cache_root(), driver);
 	program_cache.file = fopen(path, "r+b");
 	if (program_cache.file)
 	{
@@ -1891,7 +1891,7 @@ void render_prepare_map(char const *name)
 	if (vulkan_ready)
 	{
 		vulkan_reset_targets();
-		vulkan_prepare_map(platform_save_root(), config_boolean("display.shader_prepare") ? name : NULL);
+		vulkan_prepare_map(platform_cache_root(), config_boolean("display.shader_prepare") ? name : NULL);
 	}
 #endif
 #ifndef HALO_GLES
@@ -4004,7 +4004,7 @@ HRESULT WINAPI Direct3D_CreateDevice(UINT adapter, D3DDEVTYPE device_type, void 
 			if (vulkan_ready)
 			{
 				stats_log_set_renderer("Vulkan", vulkan_device_name());
-				if (config_boolean("display.shader_cache")) vulkan_open_cache(platform_save_root());
+				if (config_boolean("display.shader_cache")) vulkan_open_cache(platform_cache_root());
 				maximum_target_size = vulkan_limit(0);
 				vulkan_depth_mode(xgpu_reversed_depth);
 				if (anti_aliasing_value < 0) anti_aliasing_read();
