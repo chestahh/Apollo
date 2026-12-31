@@ -58,6 +58,11 @@ public class LauncherActivity extends Activity {
             new File(dataRoot, "maps").mkdirs();
         passOnHardwareId();
         passOnInvite(getIntent());
+        // Another task can deliver the link to a new activity during an import.
+        if (importing && savedInstanceState == null && Intent.ACTION_VIEW.equals(getIntent().getAction())) {
+            finish();
+            return;
+        }
         managed = savedInstanceState != null ? savedInstanceState.getBoolean("launcher-updates")
             : "1".equals(getIntent().getStringExtra("RECOMPLAUNCHER"));
         if (!importing && haveData()) {
@@ -223,10 +228,18 @@ public class LauncherActivity extends Activity {
     protected void onResume() {
         super.onResume();
         // data pushed with adb while this screen was open
-        if (importing && importScreen != this)
-            showImport();
-        else if (!importing && pick != null && haveData())
+        if (pick == null || isFinishing())
+            return;
+        if (importing) {
+            if (importScreen != this)
+                showImport();
+        } else if (haveData()) {
             startGame();
+        } else if (!pick.isEnabled()) {
+            progress.setVisibility(View.GONE);
+            status.setText("");
+            pick.setEnabled(true);
+        }
     }
 
     @Override

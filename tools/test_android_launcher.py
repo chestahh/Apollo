@@ -22,7 +22,7 @@ def test_launch():
     launcher = method("LauncherActivity", "private void startGame(")
     lifecycle = "".join(method("LauncherActivity", signature) for signature in (
         "protected void onCreate(", "protected void onNewIntent(", "protected void onSaveInstanceState(",
-        "private void showImport(", "protected void onDestroy(", "private static void finishImport("))
+        "protected void onResume(", "private void showImport(", "protected void onDestroy(", "private static void finishImport("))
     installed = method("UpdateReceiver", "private boolean installedByLauncher(")
     replaced = method("UpdateReceiver", "public void onReceive(")
     running = method("HaloActivity", "protected void onNewIntent(")
@@ -41,6 +41,7 @@ class LaunchTest {
         static final int VISIBLE = 1, GONE = 0;
         boolean enabled = true;
         void setEnabled(boolean value) { enabled = value; }
+        boolean isEnabled() { return enabled; }
         void setVisibility(int value) {}
         void setText(String value) {}
         void requestFocus() {}
@@ -91,6 +92,7 @@ class LaunchTest {
         protected void onNewIntent(Intent value) {}
         protected void onCreate(Bundle state) {}
         protected void onSaveInstanceState(Bundle state) {}
+        protected void onResume() {}
         protected void onDestroy() {}
         File getExternalFilesDir(Object name) { return null; }
     }
@@ -148,6 +150,25 @@ class LaunchTest {
         picker.onNewIntent(invite);
         LauncherActivity.importing = true;
         picker.showImport();
+        LauncherActivity link = new LauncherActivity();
+        link.setIntent(invite);
+        link.onCreate(null);
+        link.onResume();
+        assert link.finished && link.invites == 1 && LauncherActivity.importScreen == picker;
+        LauncherActivity.finishImport("cancelled");
+        picker.onResume();
+        assert picker.pick.enabled && !picker.finished && picker.managed;
+        LauncherActivity.importing = true;
+        picker.showImport();
+        LauncherActivity other = new LauncherActivity();
+        other.setIntent(ordinary);
+        other.onCreate(null);
+        LauncherActivity.finishImport("bad image");
+        assert other.pick.enabled && !picker.pick.enabled;
+        picker.onResume();
+        assert picker.pick.enabled;
+        LauncherActivity.importing = true;
+        picker.showImport();
         Bundle saved = new Bundle();
         picker.onSaveInstanceState(saved);
         picker.onDestroy();
@@ -155,6 +176,10 @@ class LaunchTest {
         resumed.setIntent(ordinary);
         resumed.onCreate(saved);
         assert !resumed.pick.enabled;
+        link = new LauncherActivity();
+        link.setIntent(invite);
+        link.onCreate(null);
+        assert link.finished && LauncherActivity.importScreen == resumed;
         resumed.data = true;
         LauncherActivity.finishImport(null);
         assert !picker.finished && picker.invites == 1 && resumed.finished;
