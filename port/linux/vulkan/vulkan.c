@@ -32,6 +32,7 @@ Desktop Vulkan 1.3. Keep native driver structures out of the game's
 #define GEOMETRY_PAGE 4096
 #define MAX_IMAGES 16384
 #define VISIBILITY_QUERIES 4096
+#define SHADOW_MARKERS (MODERN_SHADOW_LIGHTS * 6 * 3)
 #define DECODED_TEXTURE_BYTES (32 * 1024 * 1024)
 #define SET_COUNT 2048
 #define STREAM_SIZE (8 * 1024 * 1024)
@@ -221,7 +222,7 @@ struct command
 	enum operation operation;
 	union
 	{
-		struct { VkImageView colour, depth, mask; VkRect2D area; int clear, stencil, clear_mask; } pass;
+		struct { VkImageView colour, depth, mask; VkRect2D area; int clear, stencil, clear_mask, shadow; } pass;
 		struct { VkImageMemoryBarrier image; int volume; } barrier;
 		struct { VkClearAttachment values[2]; unsigned count; VkClearRect rect; } clear;
 		struct recorded_draw draw;
@@ -246,12 +247,13 @@ struct frame
 	VkDeviceSize vertex_offset;
 	VkCommandPool pool;
 	VkCommandBuffer commands;
+	VkQueryPool shadow_markers;
+	unsigned marker_count;
 	VkFence done;
 	VkSemaphore acquired;
 	struct image *back_buffer;
 	/* The window, followed by up to eight grey steps, a square and a ring.
 	   The presentation thread acquires the destination after these are set. */
-	/* Presentation, eight greys and a calibration square with a ring. */
 	struct recorded_draw window_draw[1 + 8 + 2];
 	unsigned window_count;
 	VkResult result;
@@ -332,6 +334,7 @@ static VkPipeline shadow_pipelines[shadow_pipeline_count];
 static VkShaderModule projector_vertex, projector_fragment;
 static VkPipeline projector[4 * SDL_arraysize(screen_formats)], sun_projector[4 * SDL_arraysize(screen_formats)][2];
 static VkBool32 depth_clamp;
+static int mark_shadow_faces;
 static struct pipeline *pipelines[256];
 static struct pipeline *pipeline_jobs[2];
 static struct sampler *samplers[64];
@@ -401,6 +404,7 @@ static unsigned shadow_query;
 	X(vkCmdEndRendering) \
 	X(vkCmdPipelineBarrier) \
 	X(vkCmdResetQueryPool) \
+	X(vkCmdWriteTimestamp) \
 	X(vkCmdSetBlendConstants) \
 	X(vkCmdSetDepthBias) \
 	X(vkCmdSetScissor) \
@@ -728,6 +732,7 @@ static void begin_frame(void)
 	commands = frame->commands;
 	begin.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
 	CHECK(vkBeginCommandBuffer(commands, &begin));
+	frame->marker_count = 0;
 }
 
 static unsigned char *reserve_stream(struct stream **list, unsigned bytes, VkBuffer *buffer, VkDeviceSize *offset,
@@ -771,8 +776,10 @@ static unsigned char *reserve(unsigned bytes, VkBuffer *buffer, VkDeviceSize *of
 	return reserve_stream(&frame->streams, bytes, buffer, offset, 0);
 }
 
-static void record_pass(VkCommandBuffer buffer, const struct command *command)
+static void record_pass(struct frame *slot, const struct command *command)
 {
+	VkCommandBuffer buffer = slot->commands;
+	int mark = command->data.pass.shadow && slot->shadow_markers;
 	VkRenderingAttachmentInfo c = { VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO };
 	VkRenderingAttachmentInfo attachments[2];
 	VkRenderingAttachmentInfo z = { VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO };
@@ -805,7 +812,17 @@ static void record_pass(VkCommandBuffer buffer, const struct command *command)
 		render.pDepthAttachment = &z;
 		if (command->data.pass.stencil) render.pStencilAttachment = &z;
 	}
+	/* On Windows the NVIDIA driver can spend over 100 us per shadow
+	   face for several frames. A timestamp inside the pass avoids the
+	   stall. Reset outside rendering and never wait for the results. */
+	if (mark && !slot->marker_count)
+		vkCmdResetQueryPool(buffer, slot->shadow_markers, 0, SHADOW_MARKERS);
 	vkCmdBeginRendering(buffer, &render);
+	if (mark)
+	{
+		vkCmdWriteTimestamp(buffer, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, slot->shadow_markers, slot->marker_count++);
+		if (slot->marker_count == SHADOW_MARKERS) slot->marker_count = 0;
+	}
 }
 
 static void record_draw(struct frame *slot, const struct recorded_draw *draw);
@@ -868,7 +885,7 @@ static void record_range(struct frame *slot, unsigned end)
 		switch (command->operation)
 		{
 		case start_pass:
-			record_pass(buffer, command);
+			record_pass(slot, command);
 			break;
 		case finish_pass:
 			vkCmdEndRendering(buffer);
@@ -1073,6 +1090,7 @@ static void begin_rendering(void)
 	command->data.pass.area = (VkRect2D){{0, 0}, {colour->size.width, colour->size.height}};
 	command->data.pass.stencil = depth != NULL;
 	command->data.pass.clear = 0;
+	command->data.pass.shadow = 0;
 	rendering = 1;
 }
 
@@ -3472,6 +3490,8 @@ static void shutdown_device(void)
 		struct frame *slot = &frames[i];
 
 		vkDestroyCommandPool(device, slot->pool, NULL);
+		vkDestroyQueryPool(device, slot->shadow_markers, NULL);
+		slot->shadow_markers = VK_NULL_HANDLE;
 		vkDestroySemaphore(device, slot->acquired, NULL);
 		vkDestroyFence(device, slot->done, NULL);
 		while (slot->sets)
@@ -3608,6 +3628,9 @@ static int choose_gpu(VkPhysicalDevice candidate)
 	max_lod_bias = limits->maxSamplerLodBias;
 	gpu = candidate;
 	driver_id = driver.driverID;
+#ifdef _WIN32
+	mark_shadow_faces = driver_id == VK_DRIVER_ID_NVIDIA_PROPRIETARY && limits->timestampComputeAndGraphics;
+#endif
 	pipeline_cache.driver_version = properties.properties.driverVersion;
 	pipeline_cache.header.headerSize = sizeof(pipeline_cache.header);
 	pipeline_cache.header.headerVersion = VK_PIPELINE_CACHE_HEADER_VERSION_ONE;
@@ -3817,6 +3840,15 @@ int vulkan_initialize(struct SDL_Window *owner, int frames_in_flight, int log_st
 		CHECK(vkAllocateCommandBuffers(device, &alloc, &frames[i].commands));
 		CHECK(vkCreateSemaphore(device, &semaphore, NULL, &frames[i].acquired));
 		CHECK(vkCreateFence(device, &fence, NULL, &frames[i].done));
+		if (mark_shadow_faces)
+		{
+			VkQueryPoolCreateInfo markers = { VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO };
+
+			markers.queryType = VK_QUERY_TYPE_TIMESTAMP;
+			markers.queryCount = SHADOW_MARKERS;
+			if (vkCreateQueryPool(device, &markers, NULL, &frames[i].shadow_markers) != VK_SUCCESS)
+				frames[i].shadow_markers = VK_NULL_HANDLE;
+		}
 	}
 	for (i = 0; i < SDL_arraysize(visibility); i++)
 	{

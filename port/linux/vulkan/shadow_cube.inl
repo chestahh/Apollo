@@ -262,6 +262,7 @@ static void begin_shadow_face(int clear, int whole)
 	command->data.pass.area = caster_tile;
 	if (whole)
 		command->data.pass.area = (VkRect2D){{0, 0}, {caster_target->size.width, caster_target->size.height}};
+	command->data.pass.shadow = 1;
 	command->data.pass.clear = clear;
 	rendering = 1;
 }
@@ -401,8 +402,6 @@ void vulkan_shadow_end(void)
 	caster_target = caster_visibility = NULL;
 }
 
-/* All projected objects in a view use the depth from before the first
-   projection. Sample only depth, keeping stencil on the game target. */
 /* A model and a wall can share a pixel. Sample both aspects so only
    world samples contribute to the projected shadow. */
 static int resolve_world_depth(unsigned *scene, int copied, int reversed)

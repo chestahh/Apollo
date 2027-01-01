@@ -1600,6 +1600,101 @@ Bloom is off and the new level supplies its own mask. Compare the
 intermediate images, window output and gameplay pictures across both
 renderers.
 
+#### Checking presentation and Bloom
+
+The pictures below use the same synthetic 512 × 288 SDR target.
+The grid shows where the light spreads beyond the original bright
+edges. Compare with Bloom disabled and at its default strength.
+
+| Bloom off | Bloom on |
+| --- | --- |
+| ![Unfiltered rings](../images/vulkan-bloom-before.png) | ![Bloom around the rings](../images/vulkan-bloom-after.png) |
+
+The Windows comparisons covered the menus, high resolution HUD,
+colour and filter choices, split views, both depth directions, AA,
+Bloom, Surface Bloom, settings and level transitions. The calibration
+test simulated an HDR display and read the floating-point output.
+Physical HDR output still needs a display check. The shader cache
+checks included cold, warm, disabled, damaged and incomplete data.
+
+On the RTX 5070 Ti the hidden presentation test ran with one through
+four frames in flight, resizing and switching present modes. A separate
+test cleared 500 shadow faces before the local visibility checks to
+exercise query reuse. The Linux i386 presentation check used Xvfb
+and llvmpipe with three frames in flight. Both ran with synchronisation
+validation. The software device cannot measure Linux GPU pacing.
+
+#### Windows firefights and Tropical routes
+
+On the Core i7-14700K and RTX 5070 Ti, the twelve offline comparisons
+matched the OpenGL replay and the saved reference on all 348 outputs.
+Each case compared five screenshots, 19 intermediate images, four Bloom
+images and the 10-bit window. The two random streams and the sampled
+camera and combat state also matched. [Check these before timing](renderer_validation.md#before-timing-a-windows-build).
+
+Use the [M0 settings and clock](opengl_m0.md) with three frames in
+flight for timing. These runs used 2560 × 1440, 2× MSAA, reversed depth,
+dynamic lighting, 2048 shadows, both Bloom options and 10-bit SDR with
+dithering. Each renderer ran as OpenCE.exe. OpenGL reported NVIDIA
+threading on at startup. Alternate the first renderer in each pair.
+Reject interference and unequal workloads. In one discarded pair an
+OpenGL stall preceded a sample with five projectiles against four.
+Repeat both runs when a workload differs.
+
+Each row averages three 180-second runs per renderer. The paired gain
+is the median of the three Vulkan minus OpenGL differences in FPS.
+The lows, frame times in milliseconds and time below 240 FPS are for
+Vulkan. The [individual runs](vulkan_m8_windows.csv) include both
+renderers, the first minute, slowest rolling minute, its start time in
+seconds and the longest stretch below 240 FPS.
+
+| Route | Shadows | M0 FPS | GL FPS | Vulkan FPS | Paired gain | 1% low | 0.1% low | p99 | p99.9 | Below 240 |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Tropical Standard | Hard | 334.78 | 324.74 | 353.45 | 28.75 | 239.64 | 217.73 | 4.00 | 4.39 | 0.58% |
+| Tropical Standard | Soft Fast | 309.80 | 305.79 | 337.15 | 30.66 | 228.82 | 208.34 | 4.19 | 4.58 | 1.67% |
+| Tropical Standard | Soft PCSS | 278.96 | 273.80 | 308.20 | 35.29 | 208.46 | 189.91 | 4.61 | 5.03 | 8.63% |
+| Tropical East | Hard | 282.25 | 284.75 | 298.38 | 12.81 | 229.58 | 211.73 | 4.20 | 4.56 | 1.57% |
+| Tropical East | Soft Fast | 263.61 | 264.60 | 283.24 | 18.15 | 222.59 | 204.68 | 4.35 | 4.66 | 4.11% |
+| Tropical East | Soft PCSS | 228.79 | 232.62 | 254.92 | 22.34 | 202.44 | 185.99 | 4.78 | 5.13 | 23.21% |
+| Two Betrayals fixed | Hard | 256.29 | 242.60 | 339.16 | 97.17 | 207.42 | 178.23 | 4.46 | 5.29 | 3.18% |
+| Two Betrayals fixed | Soft Fast | 241.71 | 222.48 | 301.04 | 76.80 | 186.45 | 161.98 | 5.01 | 5.80 | 9.88% |
+| Two Betrayals fixed | Soft PCSS | 204.04 | 191.32 | 251.24 | 60.12 | 165.43 | 146.40 | 5.71 | 6.46 | 40.65% |
+| Two Betrayals moving | Hard | 271.45 | 246.41 | 348.22 | 102.03 | 211.56 | 175.77 | 4.33 | 5.21 | 2.46% |
+| Two Betrayals moving | Soft Fast | 239.62 | 229.26 | 321.21 | 91.47 | 192.81 | 164.15 | 4.78 | 5.72 | 6.21% |
+| Two Betrayals moving | Soft PCSS | 225.74 | 201.34 | 267.89 | 69.50 | 164.83 | 144.66 | 5.70 | 6.53 | 29.54% |
+
+Standard Hard's p99 was 3.98–4.02 ms against 4.02–4.04 ms in the
+paired OpenGL runs. M0 ranged from 3.87 to 4.14 ms. In each of the 18
+firefight pairs, both the longest frame and the slowest nine consecutive
+frames took less time on Vulkan. OpenGL had 70 frames over 8 ms during
+the firefights and Vulkan had 14. These intervals measure the game's
+throughput. Check physical presentation, HDR output and input latency
+separately.
+
+#### Checking intermittent shadow stalls
+
+In the Windows NVIDIA firefight, consecutive frames could spend over
+3 ms drawing local shadow faces. The same work normally took less than
+1 ms. Profiling can hide this fault. In a diagnostic build, alternate
+timestamp writes inside and outside the passes during a burst, leaving
+the draws and clears unchanged. Writing inside the pass brought the
+cost back below 1 ms even at the top of the pipeline.
+
+The renderer uses a timestamp inside each shadow pass on this driver.
+Each frame slot owns its queries. Reset before rendering, including
+when the slot runs out of queries. No results are read. Test without
+additional GPU instrumentation. Check the first 40 seconds of the
+firefight and several laps of Tropical East for repeated slow frames
+at the same camera positions. Short runs can reject a change. They
+cannot replace the complete comparisons.
+
+The original burst did not recur in the timed firefights. Shorter
+slowdowns occurred at other points. In a separate trace the game
+thread took 5–7 ms while local shadows took about 0.6 ms. Restricting
+the game, recording and presentation threads to performance cores in a
+test build still produced a slowdown. Keep the normal scheduling
+request and compare CPU work, waits and GPU pass times separately.
+
 #### Preparing shaders
 
 With `display.shader_cache` enabled, Vulkan saves the driver's pipeline
@@ -1955,6 +2050,84 @@ fallback visible in diagnostics. Never silently lower the quality preset.
    cannot choose the browser's underlying native driver. Report this as
    WebGPU coverage even when the browser uses Vulkan internally.
 
+### Renderer selection after M8
+
+Keep OpenGL as the default through M8. Roll out Auto separately on
+each platform once its comparisons and recovery tests pass. Keep both
+renderers available in the same installation.
+
+| Milestone | Platform | Auto tries first | Fallback |
+| --- | --- | --- | --- |
+| M9 | Windows and Linux | Vulkan | OpenGL |
+| M10 | Android | Vulkan | OpenGL ES |
+| M11 | Browser | WebGPU | WebGL 2 |
+
+In M9 add a **Renderer** selector to **Video Setup** in both desktop
+menu styles. Offer **Auto**, **Vulkan** and **OpenGL**. Show the active
+renderer separately so a player can see what Auto selected. Use the
+same setting for the menu and `config.toml`. Cancel restores the previous
+choice. When a saved change requires a restart, offer **Restart now**
+and **Later**. Warn before leaving a game. Choosing Later must leave
+the running device and session intact. Check that the next launch
+honours the saved setting and that a temporary override does not
+overwrite it. Adapt the choices to the platform in M10 and M11.
+
+Use this desktop help hint. Check the line breaks in both menu styles
+at original and native resolution.
+
+> What renderer the game uses. Auto is Vulkan in most cases. If your device doesn't support Vulkan, Auto will fall back to OpenGL.
+
+Check device features and limits, window or canvas creation and the
+first present. If startup fails in Auto, release the partial device and
+try the fallback once. Tell the player which renderer started and log
+the failed step. A failed allocation or a missing shader can occur on
+a supported device. Report unsupported hardware only when the capability
+check establishes it. Preserve the player's quality settings.
+
+Show the unsupported-device notice once, using the renderer names
+for the platform. On Windows and Linux use this wording.
+
+> Your device doesn't support Vulkan. OpenCE will use OpenGL.
+
+For an explicit choice, offer to use the fallback once, save it for
+future launches, or quit. Only the second choice changes the saved
+renderer. Test all three outcomes, including a read-only configuration.
+If both renderers fail, report both causes and stop retrying. Check
+recovery from device loss separately from startup. Automated comparisons
+must request a specific renderer and fail if it cannot start.
+
+### M11 main menu version and renderer
+
+On every platform, replace the main menu's Xbox build number with
+two lines. Centre the second line beneath the first using the same
+horizontal midpoint, even when the release name changes length.
+
+| Build | First line | Second line on desktop and Android |
+| --- | --- | --- |
+| Release | OpenCE 1.1.2 | Vulkan or OpenGL |
+| Hotfix | OpenCE 1.1.2a | Vulkan or OpenGL |
+| Testing or local | OpenCE dev build | Vulkan or OpenGL |
+
+The release numbers above are examples. Use the version supplied by
+the [release workflow](../../.github/workflows/build.yml) through
+`HALO_BUILD_VERSION`. The [release tool](../../tools/release.py) reads
+the version from the release or hotfix PR merged into `main`. Use
+`OpenCE dev build` when the release version is empty, even if the
+build has a CI run number.
+
+Use **OpenGL** for the Android OpenGL ES renderer. In a browser use
+**WebGPU** or **WebGL 2** on the second line for every build.
+Show the active renderer after startup or recovery. Never display
+Auto or a saved choice that did not start. Keep the change local to
+the menu. Preserve the build strings used for maps and saves, the
+network version and the updater's numeric build identifier.
+
+Compare both menu styles with each renderer and after fallback.
+Check font widths, line spacing, clipping and centring with high
+resolution text on and off, at original and native resolution, on
+both narrow and wide screens. Include development, release and
+hotfix strings in the comparisons.
+
 ## Delivery order
 
 Each row is a milestone to divide into reviewable changes. Each change
@@ -1979,15 +2152,45 @@ before starting the next milestone.
 | 6 | Dynamic emitters, volume uploads, model slots, local Hard cubes, first-person exclusions and cached faces. | Check cold firing, sustained bursts, active camouflage, vehicles and cutouts. Compare forced redraw against reuse and measure the heavy minute. |
 | 7 | Environmental projection, fixtures, flashlight, sun tiles, distant coverage and both Soft filters. | Run the Radeon matrix, verify each light family in isolation and combined, check scope and moving transitions. Report unverified hardware explicitly. |
 | 8 | Match post-processing, AA, HDR and its calibration menu, all three decal projection modes, presentation, high-resolution imagery, mods and map-family rendering. | Run the [display checks](#display-checks-by-caller) and [visual comparisons before timing](renderer_validation.md#before-timing-a-windows-build). Require matching passes, captures, UI, FPS and frame pacing. |
-| 9 | Optimize measured bottlenecks individually and together. Complete startup selection and recovery. | Repeat M8 after each rendering change. Pass pacing, memory, latency and [performance gates](renderer_validation.md#decision-rule) on all twelve frozen cases. Keep OpenGL the default. |
+| 9 | Optimize measured bottlenecks individually and together. Complete desktop [renderer selection](#renderer-selection-after-m8) and recovery. | Repeat M8 after each rendering change. Pass pacing, memory, latency and [performance gates](renderer_validation.md#decision-rule) on all twelve frozen cases. Verify Auto and explicit choices before changing the desktop default. |
 | 10 | Android host integration, surface lifecycle, uploads, full existing Android feature set and fallback. | Physical-device parity, thermal runs, emulator checks and no new import or ABI mismatches. |
-| 11 | Browser WGSL translation, worker integration, image comparisons, device loss and fallback. | WebGPU and WebGL 2 comparisons across supported browsers. Preserve playback on browsers without WebGPU. |
-| 12 | Consider retiring GL separately for each supported platform. | Verify all configurations, provide a rollback build and resolve coverage gaps first. A desktop result cannot authorize removal of a browser or mobile path. |
+| 11 | Browser WGSL translation, worker integration, image comparisons, device loss and fallback. Show the [version and active renderer](#m11-main-menu-version-and-renderer) on every platform. | Compare WebGPU and WebGL 2 across supported browsers. Preserve playback on browsers without WebGPU. Check the two-line label on all four platforms. |
+| 12 | Assemble [one Vulkan branch for OpenCE](#m12-integrate-the-vulkan-milestones-for-opence) from the latest OpenCE `testing`. | Verify the combined changes and hand the branch to the maintainer for a single OpenCE PR. Keep all fallback renderers. |
 
 For M10 and M11 repeat the decal and HDR checks against the platform's
 existing renderer. Include the half-float capability check, the fallback
 when it fails and the alpha mask used for reflections. Keep the desktop
 HDR display and calibration controls out of the mobile and web menus.
+
+### M12 Integrate the Vulkan milestones for OpenCE
+
+After M11, fetch OpenCommunityEdition/OpenCE `testing` and record its
+commit. Create a fresh integration branch at that commit. Keep the
+individual Apollo milestone PRs as the review history. The final branch
+must contain the work from M0 through M11, including fixes made during
+review, tests, build changes, documentation and the frozen reference.
+
+1. Inventory the merged Vulkan changes in order. Apollo PRs
+   [#1](https://github.com/chestahh/Apollo/pull/1) through
+   [#4](https://github.com/chestahh/Apollo/pull/4) cover the initial
+   work through M7. Continue with the separate M8–M11 PRs. Account
+   for follow-up commits and changes already present in OpenCE.
+2. Bring across the Vulkan changes with their attribution. Inspect
+   merge resolutions individually. Apollo's history also contains
+   independent launcher changes. Exclude unrelated work and preserve
+   OpenCE changes made since each milestone.
+3. Review the complete diff against OpenCE `testing` using the current
+   project guidance. Recheck every platform's renderer selection,
+   fallback, menu and recovery paths. Repeat the visual comparisons
+   before timing and check all twelve M0 targets, paired OpenGL pacing,
+   Android and browser results. Resolve any regression on the combined
+   branch. Verify desktop Vulkan directly as well as all four CI builds.
+4. Fetch the base again before handoff. If it moved, integrate the new
+   changes and repeat review and verification on the final revision.
+   Publish the branch to Apollo and keep it available for review. Give
+   the maintainer the base and head commits, comparison link, test
+   evidence, before-and-after images, PR description and reviewer's
+   guide. The maintainer opens the single OpenCE PR.
 
 ### Build and rollback checks
 
