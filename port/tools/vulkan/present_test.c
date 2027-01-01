@@ -243,6 +243,9 @@ static int local_shadows(void)
 
 	if (!world || !view || !mesh) return 1;
 	vulkan_upload(alpha, 0, 0, 1, 0, 2, 1, 1, 0, 0, 0, texels);
+	/* On Windows with NVIDIA, exhaust the frame's timestamp pool
+	several times before checking the visibility queries and pixels. */
+	for (i = 0; i < 500; i++) vulkan_shadow_face(world, i % 6, 1);
 	for (i = 0; i < 3; i++)
 	{
 		vulkan_shadow_face(i ? view : world, 4, 1);
