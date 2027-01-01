@@ -458,6 +458,24 @@ def window_pixels(path):
     return width, height, bits, sha256(b"".join(channels)).digest()
 
 
+def post_images(directory, images, passes):
+    paths = sorted([*directory.glob("b*.post"), *directory.glob("b*-window-*")])
+    if [p.stem.split("-")[:2] for p in paths] != [[f"b{i:03}", name] for i, name in enumerate(passes)]:
+        raise ValueError(f"Missing or unexpected Bloom or window capture in {directory}")
+    colour_stride = 8 if any(k.endswith(".half") for k in images) else 4
+    windows = []
+    for path in paths:
+        if "-window-" in path.name:
+            windows.append(window_pixels(path))
+            continue
+        width, height = map(int, path.stem.split("-")[-1].split("x"))
+        stride = 1 if "-mask-" in path.name else colour_stride
+        if width <= 0 or height <= 0 or path.stat().st_size != width * height * stride:
+            raise ValueError(f"Incomplete pass in {path}")
+        images[path.name] = sha256(path.read_bytes()).digest()
+    return windows
+
+
 def post_capture(directory, players, display):
     frames = samples(directory)
     images = stages(directory, players, post=True)
@@ -471,19 +489,7 @@ def post_capture(directory, players, display):
         if display.get("surface_bloom") == "true":
             passes.append("mask")
         passes.extend(("scene", "extract", "near", "wide"))
-    paths = sorted(directory.glob("b*.post"))
-    if [p.stem.split("-")[1] for p in paths] != passes * players:
-        raise ValueError(f"Missing or unexpected Bloom passes in {directory}")
-    for path in paths:
-        width, height = map(int, path.stem.split("-")[-1].split("x"))
-        stride = 1 if "-mask-" in path.name else 8 if any(k.endswith(".half") for k in images) else 4
-        if path.stat().st_size != width * height * stride:
-            raise ValueError(f"Incomplete pass in {path}")
-        images[path.name] = sha256(path.read_bytes()).digest()
-    windows = list(directory.glob("b*-window-*"))
-    if len(windows) != 1:
-        raise ValueError(f"Expected one window capture in {directory}")
-    images["window"] = window_pixels(windows[0])
+    images["window"], = post_images(directory, images, passes * players + ["window"])
     screenshot = (directory / "screenshot.png").read_bytes()
     if not screenshot.startswith(b"\x89PNG\r\n\x1a\n") or struct.unpack_from(">II", screenshot, 16) != size:
         raise ValueError(f"Invalid screenshot in {directory}")
@@ -642,9 +648,11 @@ def check_post(args, output):
             if states != [(b"0", b"default", b"1", b"1"), (b"1", b"off", b"1", b"0"),
                           (b"4", b"default", b"1", b"1")]:
                 raise RuntimeError(f"Unexpected Bloom state {states} in {directory}")
-            images = {p.name: sha256(p.read_bytes()).digest() for p in directory.iterdir()
-                      if p.suffix in (".post", ".half", ".rgba")}
-            for step, frame, *_ in visits:
+            images = stages(directory, 1, frames=len(visits), post=True)
+            enabled = ["mask", "scene", "extract", "near", "wide", "window"]
+            windows = post_images(directory, images, enabled + ["window"] + enabled)
+            for (step, frame, *_), window in zip(visits, windows, strict=True):
+                images[f"window {int(step)}"] = window
                 images[f"visit {int(step)}"] = sha256(b"".join(rgb(directory / f"frame{int(frame):05}.bmp"))).digest()
             masks = sorted(directory.glob("*-mask-*.post"))
             if len(masks) != 2 or not any(masks[0].read_bytes()) or masks[0].read_bytes() == masks[1].read_bytes():
