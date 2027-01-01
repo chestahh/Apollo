@@ -70,6 +70,14 @@ Version 46 players still get the new lobby features with the default
 listing. The server's `--version`, status and update checks use the build's
 network version, 46.
 
+In a slayer, CTF, king of the hill or oddball game on a Custom Edition map,
+the server places the map's vehicles as Custom Edition does when every
+player's build can, and by the older rules for the whole round when one
+cannot. `debug.txt` says which as each round starts. While a round with
+Custom Edition's rules is under way, a player whose build cannot place by
+them is refused; they can join in the lobby, and the next round is decided
+again.
+
 The release has a `halo-server` script beside `opence`, which runs
 `opence --server` with its arguments.
 
@@ -413,8 +421,12 @@ day at most), answers them to the OP alone, and says them to nobody:
 | `!next` | `sv_map_next` |
 | `!map <map> [<gametype>]`, `!map <entry>` | `sv_map` |
 
-A player who is no OP is told so, and those words are not said. An OP's
-other lines are their own, with `[OP] ` before the text (`Guven: [OP]
+A player who is no OP is told so, and those words are not said. Sending
+`!help` on its own lists the votes and team switching commands enabled
+on this server. The list includes OP commands if the sender is an OP.
+The reply goes only to the sender's machine. Split screen players share
+the reply. The admin gives each OP their code privately, so the list
+omits `!op`. An OP's other lines are their own, with `[OP] ` before the text (`Guven: [OP]
 hello`): heard on their channel (everyone, team or vehicle) and hidden by a
 player's scoreboard mute as anyone's. Nobody else can look the same: the
 host refuses the line of a player who is no OP and whose name has `[OP]` in

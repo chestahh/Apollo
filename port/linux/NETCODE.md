@@ -305,8 +305,12 @@ clients skip that byte. It has no effect on joining or loading the map.
 | Bit 3 clear | Advertised version with no feature bits |
 | Bit 3 (capabilities) alone, listing 43 to 45 | 45 with bit 14 for UTF-8 chat and bit 15 for enemy vehicle entry |
 | Bit 3 and either bit 4 (preview) or an explicit 46 | 46 with the same features and bit 13 for lobby status |
+| The above and bit 5 (Custom Edition vehicle rules) | The same and bit 12 for Custom Edition's vehicle rules |
 
-A 45 client ignores bit 4 and still joins with its 45 features. The host
+A 45 client ignores bit 4 and still joins with its 45 features. A 46
+client built before bit 5 ignores it and joins with its 46 features. A
+host built before it never sets bit 5 and refuses a join word with bit 12,
+so a client sends bit 12 only to a host that advertises bit 5. The host
 checks the version before recording each connection's features. A plain
 join offers none. The pre-join preview is separate. A 46 client asks for
 the roster of an in-progress game only when the host advertises both
@@ -317,6 +321,18 @@ at least 45 and refuses machines without the bit. Each round starts by applying
 the dedicated server override and removing incompatible machines before
 sending settings. Late joiners are checked against those same settings.
 Disabling the rule restores the configured advertisement for the next game.
+
+Custom Edition's vehicle rules (below) are negotiated instead, and keep
+version 46. As each round starts, after the machines without enemy vehicle
+entry are removed, the host sets bit 5 of the round's `cooperative_flags`
+only if the round can use the rules and every machine joined to it, those
+still downloading the map included, joined with bit 12. One machine
+without it, or an older host, means every machine places the vehicles by
+the older rules, and no machine is removed. The decision holds until the
+round ends, whoever joins or leaves. While a round with bit 5 loads or
+plays, a machine joining without bit 12 is refused with the reason that
+its version is too old; the lobby takes it, and the next round is decided
+again. The advertised version does not change.
 
 A version raised for a change compatible with the previous version
 (the messages exchanged with it stay the same and neither side changes
@@ -602,6 +618,20 @@ A version 46 client can vote on all seven or eight choices from an older
 server. It sends back the original choice index. These ballots carry
 only short scenario names.
 
+A Custom Edition map's multiplayer vehicles can be placed by Custom
+Edition's rules (`port/linux/game/custom_edition_objects.c`): by each
+placement's team, its allowed and default spawn flags for the game type,
+and its vehicle's place among the globals' first six multiplayer vehicles.
+The older rules, which builds before them use, place those whose default
+flag names the game type, whatever their vehicle, and the vehicle sets
+choose them by type and by the team whose spawn points are nearest. Every machine places the map's
+objects itself, at the same indices, so the machines of a round must place
+alike. A round can use Custom Edition's rules when it is a slayer, CTF,
+king of the hill or oddball game on a Custom Edition map. A client places
+by them in a network game only when the host set bit 5 of the round's
+`cooperative_flags` ("Versions"), and always in a local game. Xbox and MCC
+maps, race and co-op never use them.
+
 Shield Look uses an optional reliable host policy (distributed message 113).
 The host sends it on ready and on change. Its value is 0 for Classic only
 or 1 to allow each player's choice. A client starts with 0 and keeps it
@@ -814,8 +844,11 @@ sends it on by the same rules as a round's, with the list's teams (a
 vehicle's line reaches the sender's machine alone). The checks of a round's
 line apply (stream, rate, text, OP, mute, settings, word filter); a
 dedicated server's `!switch` gets a notice instead (teams change in a
-round). The host sends its settings to every client in the lobby every 3
-seconds and to a machine as it comes; until they arrive a client refuses
+round). In a round or the lobby the host answers a line of just `!help`
+with ordinary notices to the sender's machine. Split screen players
+share these notices. An older host relays the line as chat. The network
+version is unchanged. The host sends its settings to every client in the
+lobby every 3 seconds and to a machine as it comes; until they arrive a client refuses
 its own line with "Waiting for host chat settings", so a client never sends
 a line up to a host without the lobby's chat. Builds without the three kinds
 drop them as unknown (they come after every other kind, above
