@@ -11,25 +11,27 @@ import unittest
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
-from harness import ROOT, build, function, read, run  # noqa: E402
+from harness import ROOT, build, constant, function, read, run  # noqa: E402
 
 SECTOR = 2048
+TAG_CACHE_SIZE = constant(read("source/cache/physical_memory_map.h"), "TAG_CACHE_SIZE")
 
 
 def executable():
     files = read("port/windows/src/win32_files.c" if os.name == "nt" else "port/linux/src/posix_files.c")
     helpers = [function(files, name) for name in ("split64", "posix_seek")]
-    helpers.append(function(read("port/linux/src/server_rotation.c"), "server_map_header"))
-    sources = [(name, read("port/linux/src/" + name)) for name in ("xiso.c", "xiso.h", "posix.h", "server_rotation.h")]
+    sources = [(name, read("port/linux/src/" + name)) for name in ("xiso.c", "xiso.h", "posix.h")]
     sources.extend([("platform.h", "#ifdef _WIN32\n#define O_CLOEXEC _O_NOINHERIT\n#endif\n"
                       "void platform_log(const char *format, ...);\n"),
                     ("under_test.inc", "\n".join(helpers))])
     return build("xiso", tuple(sources), ("xiso.c",))
 
 
-def header(version=5, scenario=2):
+def header(version=5, scenario=2, name=b"ui", length=SECTOR, offset=0, size=0):
     data = bytearray(SECTOR)
-    struct.pack_into("<4sII", data, 0, b"daeh", version, SECTOR)
+    struct.pack_into("<4sII", data, 0, b"daeh", version, length)
+    struct.pack_into("<II", data, 0x10, offset, size)
+    struct.pack_into("<32s", data, 0x20, name)
     struct.pack_into("<H", data, 0x60, scenario)
     data[-4:] = b"toof"
     return data
@@ -72,7 +74,7 @@ class DesktopImport(unittest.TestCase):
         self.source = self.root / "disc image.iso"
 
     def test_stage(self):
-        files = [(b"UI.MaP", header()), (b"Another.map", header(scenario=0)), (b"loading.tga", b"picture"),
+        files = [(b"UI.MaP", header()), (b"Another.map", header(scenario=0, name=b"another")), (b"loading.tga", b"picture"),
                  (b".opence-prepared", b"fake"), (b"../escape.map", header()), (b"extras.txt", b"other"),
                  (b"NuL.map", header()), (b"COM3 .foo.map", header())]
         self.source.write_bytes(image(files, b"maps_fr"))
@@ -97,7 +99,7 @@ class DesktopImport(unittest.TestCase):
         self.assertEqual(existing.read_bytes(), b"mine")
 
     def test_file_appears_during_copy(self):
-        self.source.write_bytes(image([(b"ui.map", header()), (b"next.map", header(scenario=0))]))
+        self.source.write_bytes(image([(b"ui.map", header()), (b"next.map", header(scenario=0, name=b"next"))]))
         status, reason = run(executable(), "conflict", self.root)
         self.assertEqual(status, 3, reason)
         self.assertEqual((self.stage / "next.map").read_bytes(), b"mine")
@@ -130,6 +132,14 @@ class DesktopImport(unittest.TestCase):
             (image([(b"ui.map", header(7))]), "ui.map"),
             (image([(b"ui.map", header(scenario=1))]), "ui.map"),
             (image([(b"ui.map", header()[:-1])]), "ui.map"),
+            (image([(b"ui.map", header(name=b""))]), "ui.map"),
+            (image([(b"ui.map", header(name=b"x" * 32))]), "ui.map"),
+            (image([(b"ui.map", header(length=0x02300000))]), "ui.map"),
+            (image([(b"ui.map", header(length=TAG_CACHE_SIZE + SECTOR, size=TAG_CACHE_SIZE + 1))]), "ui.map"),
+            (image([(b"ui.map", header(offset=0xFFFFFFFF, size=1))]), "ui.map"),
+            (image([(b"ui.map", header(offset=SECTOR, size=1))]), "ui.map"),
+            (image([good, (b"solo.map", header(scenario=0, name=b"other"))]), "solo.map"),
+            (image([good, (b"multi.map", header(scenario=3, name=b"multi"))]), "multi.map"),
             (image([good, (b"other.map", header(609))]), "other.map"),
         ):
             with self.subTest(expected=expected), tempfile.TemporaryDirectory() as folder:
@@ -169,7 +179,7 @@ class LauncherPreparation(unittest.TestCase):
         self.config = self.root / "config.toml"
         self.source = self.root / "Halo \u00e9 \u65e5\u672c.xiso"
         self.game = "--game=" + str(self.source)
-        self.source.write_bytes(image([(b"ui.map", header()), (b"solo.map", header(scenario=0))]))
+        self.source.write_bytes(image([(b"ui.map", header()), (b"solo.map", header(scenario=0, name=b"solo"))]))
         self.env = dict(os.environ, RECOMPLAUNCHER="1", RECOMPLAUNCHER_DATA=str(self.data),
                         HALO_CONFIG_FILE=str(self.config), SDL_VIDEODRIVER="dummy", HALO_HIDDEN_WINDOW="1")
 
@@ -224,7 +234,7 @@ class LauncherPreparation(unittest.TestCase):
         self.assertIn(b"no usable maps", launch(shortcut, "--server", managed=False, status=2))
         self.assertTrue((direct / "saves").is_dir())
         standalone = self.config.read_bytes()
-        self.assertIn(b"recomp_achievements = false", standalone.splitlines())
+        self.assertIn(b"recomp_achievements = true", standalone.splitlines())
         self.assertFalse(list(library.iterdir()))
 
         args = [arg.replace("{input:game}", str(self.source)) for arg in manifest["prepare"]["args"]]
@@ -232,10 +242,12 @@ class LauncherPreparation(unittest.TestCase):
         receipt = self.receipt.read_bytes()
         self.source.unlink()
         config = library / "config.toml"
-        config.write_text("[server]\nrotation = 'library_missing:slayer'\n[display]\nvsync = false\n")
+        config.write_text("[server]\nrotation = 'library_missing:slayer'\n[display]\nvsync = false\n"
+                          "[game]\nrecomp_achievements = false\n")
         check_server(shortcut)
         settings = config.read_bytes()
         self.assertIn(b"vsync = false", settings.splitlines())
+        self.assertIn(b"recomp_achievements = false", settings.splitlines())
         profile = Path("saves/u/UDATA/player/savegame.bin")
         (library / profile).parent.mkdir(parents=True, exist_ok=True)
         (library / profile).write_bytes(b"player checkpoint")
@@ -275,6 +287,7 @@ class LauncherPreparation(unittest.TestCase):
             self.assertIn(b"data root ., saves ./saves, settings in ./", result.stdout, result.stderr)
             self.assertTrue((folder / "saves").is_dir())
             self.assertIn("saves = 'previous'", settings.read_text())
+            self.assertIn("recomp_achievements = true", settings.read_text().splitlines())
             self.assertFalse((folder / "previous").exists())
             self.assertEqual(list(other.iterdir()), [])
             self.assertEqual(self.config.read_text(), "[paths]\nsaves = 'standalone'\n")
@@ -367,12 +380,20 @@ class LauncherPreparation(unittest.TestCase):
         self.source.write_bytes(image([(b"ui.map", header(7))]))
         self.assertIn("wrong-input game ", self.prepare(self.game, success=False))
         self.assertEqual(self.receipt.read_bytes(), original)
-        changed = header(scenario=0)
+        changed = header(scenario=0, name=b"solo")
         changed[200] = 1
         self.source.write_bytes(image([(b"ui.map", header()), (b"solo.map", changed)]))
         self.prepare(self.game)
         self.assertEqual((self.maps / "solo.map").read_bytes(), changed)
         self.assertNotEqual(self.receipt.read_bytes(), original)
+
+    def test_bad_cache_header_keeps_the_previous_install(self):
+        self.prepare(self.game)
+        original = {p.name: p.read_bytes() for p in self.maps.iterdir()}
+        for menu in (header(name=b"other"), header(offset=SECTOR, size=1)):
+            self.source.write_bytes(image([(b"ui.map", menu)]))
+            self.assertIn("wrong-input game ", self.prepare(self.game, success=False))
+            self.assertEqual({p.name: p.read_bytes() for p in self.maps.iterdir()}, original)
 
     def test_preserves_unowned_maps(self):
         self.maps.mkdir()
@@ -516,14 +537,18 @@ class LauncherPreparation(unittest.TestCase):
         self.assertEqual(result.returncode, 0)
         self.assertNotIn(b"solo.map", result.stderr + result.stdout)
 
-    def edit_during_prepare(self, message, path):
+    def edit_during_prepare(self, message, path, data=b"changed", keep_time=False):
         with subprocess.Popen([str(GAME), "--prepare", self.game], cwd=self.root, env=self.env,
                               stdout=subprocess.PIPE, stderr=subprocess.PIPE) as process:
             try:
                 for line in process.stdout:
                     if message in line:
+                        if keep_time:
+                            before = path.stat()
                         with path.open("r+b") as output:
-                            output.write(b"changed")
+                            output.write(data)
+                        if keep_time:
+                            os.utime(path, ns=(before.st_atime_ns, before.st_mtime_ns))
                         break
                 else:
                     self.fail("setup did not reach " + message.decode())
@@ -532,12 +557,23 @@ class LauncherPreparation(unittest.TestCase):
                 if process.poll() is None:
                     process.kill()
 
-    def test_changed_stage_during_replacement(self):
+    def check_changed_replacement(self, name, data):
         large = self.large_image()
         self.prepare(self.game)
+        original = self.receipt.read_bytes()
         self.source.write_bytes(image([(b"ui.map", header())]))
-        self.edit_during_prepare(b"Installing Xbox maps", self.data / ".opence-staging" / "ui.map")
+        # A quick edit on Windows can leave both the size and the write time unchanged.
+        stage = self.data / ".opence-staging" / name
+        self.edit_during_prepare(b"Installing Xbox maps", stage, data, keep_time=True)
         self.assertEqual((self.maps / "ui.map").stat().st_size, large)
+        self.assertEqual(self.receipt.read_bytes(), original)
+        self.assertEqual(stage.read_bytes()[:len(data)], data)
+
+    def test_changed_stage_during_replacement(self):
+        self.check_changed_replacement("ui.map", b"changed")
+
+    def test_changed_image_digest_during_replacement(self):
+        self.check_changed_replacement(".opence-prepared", b"OpenCE maps 1 " + b"0" * 64)
 
     def test_changed_maps_during_reuse(self):
         self.large_image()

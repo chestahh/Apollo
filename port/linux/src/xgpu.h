@@ -23,6 +23,13 @@ the camera: surfaces a few millimetres apart, which 24 bits run together
 past a few tens of metres (Blood Gulch's lights on the base), stay apart. */
 extern BOOL xgpu_reversed_depth;
 
+/* Flip clip Y in the vertex program when the viewport uses a lower-left origin. */
+#ifdef HALO_GLES
+#define xgpu_flip_clip_y TRUE
+#else
+extern BOOL xgpu_flip_clip_y;
+#endif
+
 #ifdef HALO_GLES
 /* OpenGL ES features that are optional (d3d8_gl.c gl_initialize) */
 struct xgpu_capabilities
@@ -218,6 +225,12 @@ struct nv2a_pixel_shader_key
 	unsigned char shadow_filter;
 	/* a z-sprite draw whose only observable output is additive RGB */
 	unsigned char additive_zsprite;
+	/* display.hdr: a draw into the half-float back buffer whose blend can
+	leave alpha past one (the double multiply: destination times twice the
+	source), which d3d8_gl.c draws a second time with alpha_clamp_pass set,
+	the fragment then one, with GL_MIN into the alpha alone: alpha stops at
+	one, as the Xbox's 8-bit buffer held it */
+	unsigned char hdr_alpha_clamp;
 };
 
 char *nv2a_pixel_shader_to_glsl(const struct nv2a_pixel_shader_key *key);
@@ -333,9 +346,9 @@ struct xgpu_render_target
 	render_target_multisample) */
 	GLuint multisample;
 #ifndef HALO_GLES
-	/* The renderbuffer name remains the framebuffer cache key when shadows
-	   move its pixels into a texture that can be sampled without a copy. */
-	GLuint sample_depth, sample_stencil;
+	/* Keep the renderbuffer name as the framebuffer cache key when
+	   colour or depth samples live in a texture. */
+	GLuint sample_color, sample_depth, sample_stencil;
 	BOOL sample_views_failed;
 #endif
 	int samples;
@@ -358,6 +371,9 @@ device's (d3d8_gl.c). */
 /* the programs and textures of FXAA, or of SMAA, made now; FALSE if they
 cannot be (once FALSE, it stays so) */
 BOOL xgpu_post_prepare(BOOL smaa);
+#ifndef HALO_GLES
+int xgpu_post_smaa_lookup(int area, void *texels, unsigned bytes);
+#endif
 
 /* FXAA, or SMAA, on the corners x0, y0 to x1, y1 (from row 0) of a render
 target's framebuffer, width by height, of that internal format (GL_RGBA8,

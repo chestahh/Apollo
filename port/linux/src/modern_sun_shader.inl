@@ -14,6 +14,10 @@ static const char shadow_filter[] =
     "        vec2(.35,.35),vec2(-.35,-.35),vec2(.35,-.35),vec2(-.35,.35),\n"
     "        vec2(.85,.18),vec2(-.85,-.18),vec2(-.18,.85),vec2(.18,-.85),\n"
     "        vec2(.51,.72),vec2(-.51,-.72),vec2(-.72,.51),vec2(.72,-.51));\n"
+    /* Round the Fast pattern before scaling by the search radius. */
+    "#ifdef HALO_VULKAN\n"
+    "    if(nvidia) return fma(disk[i],vec2(filter_mode==2 ? 1. : 1.45),vec2(0));\n"
+    "#endif\n"
     "    return disk[i]*(filter_mode==2 ? 1. : 1.45);\n"
     "}\n"
     "float shadow_limit(int filter_mode) { return filter_mode==2 ? 8. : 4.; }\n"
@@ -102,7 +106,17 @@ static const char model_sun_search[] =
    receiver. The outer edge leaves room for half a cache-grid step. */
 static const char sun_coverage[] =
     "uniform vec4 sun_region[4], sun_eye;\n"
-    "float sun_detail_fade(float squared_distance) { return 1.-smoothstep(1.,1.02*1.02,squared_distance); }\n"
+    "float sun_detail_fade(float squared_distance) {\n"
+    "#ifdef HALO_VULKAN\n"
+    /* Keep the subtraction before normalising the narrow overlap. */
+    "    if(nvidia) {\n"
+    "        precise float width=1.02*1.02-1.;\n"
+    "        precise float t=clamp((squared_distance-1.)/width,0.,1.);\n"
+    "        return 1.-t*t*(3.-2.*t);\n"
+    "    }\n"
+    "#endif\n"
+    "    return 1.-smoothstep(1.,1.02*1.02,squared_distance);\n"
+    "}\n"
     "vec2 sun_weights(vec3 world) {\n"
     "    vec4 p=vec4(world,1);\n"
     "    vec2 near_xy=vec2(dot(p,sun_region[0]),dot(p,sun_region[1]));\n"
@@ -114,6 +128,18 @@ static const char sun_coverage[] =
     "    return vec2(near_w,(1.-near_w)*far_w);\n"
     "}\n"
     "float sun_fallback(vec3 world) { return 1.-dot(sun_weights(world),vec2(1.)); }\n";
+
+/* A multisample depth resolve can pick a sample anywhere within the pixel.
+   Bound the resulting plane-depth error by projecting half a screen pixel
+   onto the receiver plane. Only BSP self-comparisons need this tolerance. */
+static const char sun_bias[] =
+    "float sun_resolve_bias(vec2 gradient,float view_depth) {\n"
+    "    if(sun_multisampled==0) return 0.;\n"
+    "    vec3 plane=sun_frame[2].xyz+gradient.x*sun_frame[0].xyz+gradient.y*sun_frame[1].xyz;\n"
+    "    vec2 slope=vec2(dot(plane,camera[0].xyz),dot(plane,camera[1].xyz));\n"
+    "    vec2 spread=abs(slope/(viewport.zw*vec2(projection[0][0],projection[1][1])));\n"
+    "    return (.5*view_depth/sun_color_radius.w)*(spread.x+spread.y);\n"
+    "}\n";
 
 /* RGB adds exposed sunlight. Alpha attenuates baked light only where a posed
    object blocks a ray that the BSP alone leaves open. Separate object and
@@ -147,6 +173,14 @@ static const char sun_lighting[] =
     "#endif\n"
     "    return (uv-tile.xy)*tile.z+.5;\n"
     "}\n"
+    /* NVIDIA GL rounds the disk offset before adding it to the centre. */
+    "vec2 sun_offset(int tap,float radius) {\n"
+    "    vec2 point=shadow_disk(tap,sun_soft);\n"
+    "#ifdef HALO_VULKAN\n"
+    "    if(nvidia) return fma(vec2(radius),point,vec2(0));\n"
+    "#endif\n"
+    "    return radius*point;\n"
+    "}\n"
     "float sun_tile_visibility(sampler2D map,vec2 local,float scale,int tile,float depth,vec2 gradient,ivec2 size,bool bsp) {\n"
     "    ivec2 offset=ivec2(tile*size.x,0);\n"
     "    if(tile==8) {offset=ivec2(0,sun_region[2].z<1.?size.y:0);size=ivec2(sun_contact.w);}\n"
@@ -163,7 +197,16 @@ static const char sun_lighting[] =
     "        vec2 pos=local*vec2(size)-.5;\n"
     "        float z=depth;\n"
     "        if(SUN_FILTER!=0) {\n"
-    "            vec2 uv=local+radius*shadow_disk(tap,sun_soft);\n"
+    /* On model detail tiles NVIDIA GL rounds the sum once. The world
+       and the main sun map still need the separately rounded offset. */
+    "            vec2 uv;\n"
+    "#if defined(HALO_VULKAN) && !defined(SCENE_RECEIVER)\n"
+    "            if(nvidia) {\n"
+    "                precise vec2 point=fma(vec2(radius),shadow_disk(tap,sun_soft),local);\n"
+    "                uv=point;\n"
+    "            } else\n"
+    "#endif\n"
+    "                uv=local+sun_offset(tap,radius);\n"
     "            pos=clamp(uv*vec2(size)-.5,vec2(0),vec2(size)-1.001);\n"
     "            z+=dot(pos+.5-local*vec2(size),slope);\n"
     "        }\n"
@@ -192,6 +235,18 @@ static const char sun_lighting[] =
     "    vec2 close_uv=(uv-sun_close.xy)*sun_close.z+.5;\n"
     "    float rim=max(abs(close_uv.x-.5),abs(close_uv.y-.5));\n"
     "    float close_weight=sun_close.z>0.?sun_close.w*(1.-smoothstep(sun_contact.w>0.?.24:.43,.49,rim)):0.;\n"
+    /* NVIDIA GL measures the fade on models before adding the tile
+       centre and rounds the smoothstep before subtracting it from one. */
+    "#if defined(HALO_VULKAN) && !defined(SCENE_RECEIVER)\n"
+    "    if(nvidia && sun_close.z>0.) {\n"
+    "        precise vec2 delta=(uv-sun_close.xy)*sun_close.z;\n"
+    "        close_uv=delta+.5;\n"
+    "        float inner=sun_contact.w>0.?.24:.43;\n"
+    "        precise float t=clamp((max(abs(delta.x),abs(delta.y))-inner)/(.49-inner),0.,1.);\n"
+    "        precise float fade=t*t*(3.-2.*t);\n"
+    "        close_weight=sun_close.w*(1.-fade);\n"
+    "    }\n"
+    "#endif\n"
     "    float close_lit=0.; if(close_weight>0.) close_lit=sun_tile_visibility(sun_objects,close_uv,sun_close.z,2,depth,gradient,size,bsp);\n"
     "    if(close_weight>=1.)return vec2(1.,close_lit);\n"
     "    vec2 contact_uv=(uv-sun_contact.xy)*sun_contact.z+.5;\n"
@@ -236,14 +291,19 @@ static const char sun_lighting[] =
     "    if(detail.x<1.) {\n"
     "        vec2 bias=vec2(static_bias,bsp?2.e-7:.0001);\n"
     "        vec2 radii=shadow_radii(ground_map,objects_map,true,offset,size,center,z,gradient,bias,spread,SUN_FILTER);\n"
-    "        radius=max(radii.x,radii.y*(1.-detail.x));\n"
+    "        float object_radius=radii.y*(1.-detail.x);\n"
+    "#ifdef HALO_VULKAN\n"
+    /* GL fuses the attenuation of the object radius in the overlap. */
+    "        if(nvidia) object_radius=fma(-radii.y,detail.x,radii.y);\n"
+    "#endif\n"
+    "        radius=max(radii.x,object_radius);\n"
     "    } else {\n"
     "        radius=shadow_ortho_radius(ground_map,offset,size,center,z,gradient,static_bias,spread,SUN_FILTER);\n"
     "    }\n"
     "    vec2 visibility=vec2(0);\n"
     "    int taps=radius>0. ? shadow_taps(SUN_FILTER) : 1;\n"
     "    for(int tap=0;tap<taps;tap++) {\n"
-    "        vec2 delta=radius*shadow_disk(tap,sun_soft);\n"
+    "        vec2 delta=sun_offset(tap,radius);\n"
     "        vec2 uv=tap==0?center:clamp(center+delta,vec2(0.),vec2(1.));\n"
     "        float depth=tap==0?z:z+dot(uv-center,gradient);\n"
     "        vec2 pos=uv*vec2(size)-.5, f=fract(pos);\n"

@@ -43,7 +43,14 @@ static int glCheckFramebufferStatus(int target) { status_checks++; return refuse
 #define glDisable(...) ((void)0)
 #define glBlitFramebuffer(...) (++blits)
 static int world_resolves, refuse_resolve;
-static int resolve_world_depth(int samples) { world_resolves++; return samples==8 && !refuse_resolve; }
+static GLuint depth_view, stencil_view;
+static int environment_snapshot_valid(GLuint depth, GLuint stencil);
+static int resolve_world_depth(int samples)
+{
+    world_resolves++;
+    if (samples!=8 || refuse_resolve) return 0;
+    return environment_snapshot_valid(depth_view,stencil_view);
+}
 #include "under_test.inc"
 
 int main(void)
@@ -60,18 +67,23 @@ int main(void)
     environment.copied=0; width*=2;
     CHECK(environment_snapshot() && queries==5,"new destination validated even with same source");
     environment.copied=0; source_image=0;
-    CHECK(environment_snapshot() && blits==1 && queries==5 && world_resolves==1,"mixed pixels use the level depth resolve");
-    environment.verified_copy_source=1;
-    CHECK(environment_draw_receiver(0) && submitted==1 && queries==7,"validate first sun receiver");
-    CHECK(environment_draw_receiver(0) && submitted==2 && queries==7,"stable sun draw stays queued");
-    environment.destination++; error=1;
-    CHECK(!environment_draw_receiver(0) && submitted==2,"rejected setup does not draw");
+    depth_view=12; stencil_view=13;
+    CHECK(environment_snapshot() && blits==1 && queries==6 && world_resolves==1,"mixed pixels use the level depth resolve");
+    CHECK(environment_draw_receiver(0) && submitted==1 && queries==8,"validate first sun receiver");
+    environment.copied=0;
+    CHECK(environment_snapshot() && world_resolves==2 && queries==8,"repeat resolve still draws without a CPU wait");
+    CHECK(environment_draw_receiver(0) && submitted==2 && queries==9,"one check for the shared resolve and sun");
     refuse_draw=1;
-    CHECK(!environment_draw_receiver(0) && submitted==3,"failed receiver uses fallback");
+    CHECK(!environment_draw_receiver(0) && !sun.checked_receiver_target && queries==10,"failed repeat keeps ordinary shadows");
     refuse_draw=0;
-    CHECK(environment_draw_receiver(0) && submitted==4,"retry target after receiver failure");
+    environment.destination++; error=1;
+    CHECK(!environment_draw_receiver(0) && submitted==3,"rejected setup does not draw");
+    refuse_draw=1;
+    CHECK(!environment_draw_receiver(0) && submitted==4,"failed receiver uses fallback");
+    refuse_draw=0;
+    CHECK(environment_draw_receiver(0) && submitted==5,"retry target after receiver failure");
     sun.projecting=0; refuse_draw=1;
-    CHECK(!environment_draw_receiver(0) && submitted==5,"per-object receiver retains per-draw checks");
+    CHECK(!environment_draw_receiver(0) && submitted==6,"per-object receiver retains per-draw checks");
     refuse_draw=0;
     draws[0].nodes=3; draws[0].alpha=22;
     CHECK(environment_draw_receiver(1),"first handoff succeeds");
@@ -89,17 +101,27 @@ int main(void)
       CHECK(environment_draw_receiver(1) && queries==after+10,"changed destination is checked");
       draws[0].mesh=1; error=1;
       CHECK(!environment_draw_receiver(1) && queries==after+11,"other mesh rechecked on changed target");
-      environment.verified_copy_source=0; refuse_draw=1;
-      CHECK(!environment_draw_receiver(1),"multisample handoff retains ordinary fallback");
+      environment.copied=0; stencil_view++;
+      CHECK(environment_snapshot() && queries==after+12,"different stencil view needs validation");
+      CHECK(!environment.checked_handoff_target && !sun.checked_receiver_target,"new view invalidates both receivers");
     }
-    environment.copied=0; refuse_resolve=1;
-    CHECK(environment_snapshot() && world_resolves==2 && blits==2,"rejected multisample resolve blits this frame");
+    environment.copied=0; depth_view++; error=1;
+    CHECK(environment_snapshot() && world_resolves==4 && blits==2,"rejected multisample resolve blits this frame");
+    refuse_draw=1;
+    CHECK(!environment_draw_receiver(1),"failed multisample handoff retains ordinary fallback");
+    refuse_draw=0;
     environment.copied=0;
-    CHECK(environment_snapshot() && world_resolves==2 && blits==3,"keep the working fallback on the same target");
+    CHECK(environment_snapshot() && world_resolves==4 && blits==3,"keep the working fallback on the same target");
     CHECK(status_checks==2,"stable multisample and blit fallback share a validated destination");
     width/=2; refuse_resolve=0; refuse_status=1;
     CHECK(!environment_snapshot() && status_checks==3,"resize rejects an incomplete framebuffer");
     refuse_status=0;
-    CHECK(environment_snapshot() && world_resolves==3 && blits==3 && status_checks==4,"retry multisample resolve after resize");
+    CHECK(environment_snapshot() && world_resolves==5 && blits==3 && status_checks==4,"retry multisample resolve after resize");
+    sun.projecting=1; source_image=1;
+    CHECK(environment_snapshot() && environment_draw_receiver(0),"switch to single-sample depth");
+    {
+        int after=queries;
+        CHECK(environment_draw_receiver(0) && queries==after,"stable single-sample sun stays queued");
+    }
     return 0;
 }

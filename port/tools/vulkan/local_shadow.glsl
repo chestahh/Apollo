@@ -1,6 +1,13 @@
 #include "projection.glsl"
 const int local_filter = int((features >> 27) & 3u);
+/* All three maps use the level's filter. As in OpenGL's hard model
+   shader, let the compiler remove the soft blocker searches. The
+   separate ground projector still reads the filter from its block. */
+#define spot_soft local_filter
+#define sun_soft local_filter
 #include "shadow_filter.glsl"
+#undef sun_soft
+#undef spot_soft
 
 /* The two distant lights project the model and its attachments into
 their own bounds. Keep the Hard filter's weighted visibility sum. */
@@ -44,9 +51,24 @@ vec4 local_compare(vec4 raw, float radius, vec4 ray_length, float distance,
 	float numerator, vec4 denominator, vec3 normal, out vec4 stored)
 {
 	bvec4 valid = greaterThan(abs(denominator), vec4(0.000001));
-	vec4 plane = mix(vec4(distance), numerator / mix(vec4(1), denominator, valid) * ray_length, valid);
+	vec4 divisor = mix(vec4(1), denominator, valid);
+	vec4 plane;
+	if (nvidia)
+	{
+		/* GL divides before multiplying by the ray length on the
+		   receiver and by the near distance on the caster. A change
+		   of one bit can reverse the result of a whole Hard tap. */
+		precise vec4 projected = (numerator / divisor) * ray_length;
+		precise vec4 radial = (ray_length / fma(raw, vec4(radius - 0.00001), vec4(0.00001))) * 0.00001;
+		plane = mix(vec4(distance), projected, valid);
+		stored = min(radial, 1);
+	}
+	else
+	{
+		plane = mix(vec4(distance), numerator / divisor * ray_length, valid);
+		stored = min(0.00001 * ray_length / (0.00001 + raw * (radius - 0.00001)), 1);
+	}
 	vec4 z = min((plane - max(vec4(0.0005), plane * 0.00001)) / radius, 1);
-	stored = min(0.00001 * ray_length / (0.00001 + raw * (radius - 0.00001)), 1);
 	vec4 lit = step(z, stored);
 	if (dot(normal, normal) > 0.5)
 		lit = mix(lit, vec4(1), lessThanEqual(numerator * denominator, vec4(0)));

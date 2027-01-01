@@ -7,6 +7,7 @@ layout(location=2) in float weight;
 layout(location=3) in vec2 uv;
 layout(location=0) out vec2 texcoord;
 layout(constant_id=0) const bool llvmpipe = false;
+layout(constant_id=1) const bool nvidia_caster = false;
 const bool nvidia = false;
 #define SHADOW_CASTER
 #include "projection.glsl"
@@ -18,6 +19,18 @@ vec4 transform_node(mat4 m)
 	if (!llvmpipe) return m * vec4(position, 1);
 	precise vec4 p = m[0] * position.x + m[1] * position.y + m[2] * position.z + m[3];
 	return p;
+}
+
+/* NVIDIA GL fuses the second product, then adds the translation.
+   A one-bit change can select a different alpha at a cutout edge. */
+float transform_uv(vec4 row)
+{
+	if (nvidia_caster)
+	{
+		precise float t = fma(uv.y, row.y, uv.x * row.x) + row.w;
+		return t;
+	}
+	return dot(vec4(uv, 0, 1), row);
 }
 
 void main()
@@ -39,7 +52,7 @@ void main()
 		p = blended;
 	}
 	else p = mix(a, b, weight);
-	texcoord = vec2(dot(vec4(uv, 0, 1), uv_transform[0]), dot(vec4(uv, 0, 1), uv_transform[1]));
+	texcoord = vec2(transform_uv(uv_transform[0]), transform_uv(uv_transform[1]));
 	if (face == 7)
 	{
 		if (light.w < 0)
@@ -60,5 +73,12 @@ void main()
 	else if (face == 4) v = vec3(d.x, -d.y, d.z);
 	else v = vec3(-d.x, -d.y, -d.z);
 	const float near_plane = 0.00001;
-	gl_Position = vec4(v.xy, near_plane * (light.w - v.z) / (light.w - near_plane), v.z);
+	if (nvidia_caster)
+	{
+		/* Match the receiver's order in local_compare. A single bit
+		   of depth can change which side of the plane a tap is on. */
+		precise float depth = ((light.w - v.z) / (light.w - near_plane)) * near_plane;
+		gl_Position = vec4(v.xy, depth, v.z);
+	}
+	else gl_Position = vec4(v.xy, near_plane * (light.w - v.z) / (light.w - near_plane), v.z);
 }

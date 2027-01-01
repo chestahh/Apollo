@@ -27,6 +27,8 @@ static unsigned caster_face;
 static int rigid_pose_bound;
 static float rigid_pose[16], rigid_light[4];
 
+static void receiver_programs(unsigned format);
+
 static void shadow_programs(void)
 {
 	struct pipeline entry = {0};
@@ -39,6 +41,7 @@ static void shadow_programs(void)
 	shadow_fragment = shader("shadow.frag.spv");
 	sky_fragment = shader("shadow.sky.frag.spv");
 	entry.instructions[0] = driver_id == VK_DRIVER_ID_MESA_LLVMPIPE;
+	entry.instructions[1] = driver_id == VK_DRIVER_ID_NVIDIA_PROPRIETARY;
 	key->topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
 	key->depth = key->write = 1;
 	key->compare = VK_COMPARE_OP_GREATER;
@@ -60,7 +63,7 @@ static void shadow_programs(void)
 		key->write = kind != shadow_enclosure;
 		key->colour = kind == sky_visible || kind == sky_hidden;
 		entry.program[0] = kind == sky_visible;
-		CHECK(create_pipeline(&entry, key->colour ? sizeof(entry.program[0]) : 0, 0, kind));
+		CHECK(create_pipeline(&entry, key->colour ? sizeof(entry.program[0]) : 0, sizeof(entry.instructions[1]), kind));
 		shadow_pipelines[kind] = entry.handle;
 	}
 
@@ -68,28 +71,39 @@ static void shadow_programs(void)
 	SDL_memset(&entry, 0, sizeof(entry));
 	projector_vertex = shader("projector.vert.spv");
 	projector_fragment = shader("projector.frag.spv");
+	receiver_programs(colour ? attachment_index(colour->format) : 0);
+}
+
+static void receiver_programs(unsigned format)
+{
+	struct pipeline entry = {0};
+	struct vulkan_pipeline *key = &entry.key;
+
+	if (projector[format]) return;
+	key->format = format / 4;
+	key->samples = sample_count(colour);
 	key->topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
-	key->attached = key->stencil = key->blend = 1;
-	key->test = VK_COMPARE_OP_EQUAL;
+	key->attached = key->blend = 1;
 	key->colour = 7;
 	key->source = VK_BLEND_FACTOR_ZERO;
 	key->destination = VK_BLEND_FACTOR_SRC_COLOR;
 	entry.program[0] = driver_id == VK_DRIVER_ID_NVIDIA_PROPRIETARY;
 	entry.program[1] = driver_id == VK_DRIVER_ID_MESA_LLVMPIPE;
 	CHECK(create_pipeline(&entry, 2 * sizeof(entry.program[0]), 0, projector_pipeline));
-	projector = entry.handle;
+	projector[format] = entry.handle;
 	key->source = VK_BLEND_FACTOR_DST_COLOR;
 	key->destination = VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA;
 	entry.program[2] = 1;
+	entry.program[3] = key->samples > 1;
 	key->depth = depth_clamp;
 	key->compare = VK_COMPARE_OP_GREATER_OR_EQUAL;
-	CHECK(create_pipeline(&entry, 3 * sizeof(entry.program[0]), 0, projector_pipeline));
-	sun_projector[0] = entry.handle;
+	CHECK(create_pipeline(&entry, 4 * sizeof(entry.program[0]), 0, projector_pipeline));
+	sun_projector[format][0] = entry.handle;
 	if (depth_clamp)
 	{
 		key->compare = VK_COMPARE_OP_LESS_OR_EQUAL;
-		CHECK(create_pipeline(&entry, 3 * sizeof(entry.program[0]), 0, projector_pipeline));
-		sun_projector[1] = entry.handle;
+		CHECK(create_pipeline(&entry, 4 * sizeof(entry.program[0]), 0, projector_pipeline));
+		sun_projector[format][1] = entry.handle;
 	}
 }
 
@@ -242,11 +256,13 @@ static void begin_shadow_face(int clear, int whole)
 	if (caster_visibility) transition(caster_visibility, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
 	command = enqueue(start_pass);
 	command->data.pass.colour = caster_visibility ? caster_visibility->view : VK_NULL_HANDLE;
+	command->data.pass.mask = VK_NULL_HANDLE;
 	command->data.pass.depth = caster_target->kind ? caster_target->faces[caster_face] : caster_target->view;
 	command->data.pass.stencil = 0;
 	command->data.pass.area = caster_tile;
 	if (whole)
 		command->data.pass.area = (VkRect2D){{0, 0}, {caster_target->size.width, caster_target->size.height}};
+	command->data.pass.shadow = 1;
 	command->data.pass.clear = clear;
 	rendering = 1;
 }
@@ -386,21 +402,53 @@ void vulkan_shadow_end(void)
 	caster_target = caster_visibility = NULL;
 }
 
-/* All projected objects in a view use the depth from before the first
-   projection. Sample only depth, keeping stencil on the game target. */
-int vulkan_shadow_snapshot(unsigned *scene, int copied)
+/* A model and a wall can share a pixel. Sample both aspects so only
+   world samples contribute to the projected shadow. */
+static int resolve_world_depth(unsigned *scene, int copied, int reversed)
+{
+	struct image *c = colour, *z = depth, *src = images[z->multisample];
+	struct post_state state = {0};
+	unsigned w = src->size.width, h = src->size.height;
+
+	if (copied && images[*scene] && images[*scene]->format == VK_FORMAT_R32_SFLOAT &&
+		images[*scene]->size.width == w && images[*scene]->size.height == h) return 1;
+	if (!post_image(scene, VK_FORMAT_R32_SFLOAT, w, h)) return 0;
+	if (!src->faces[0])
+	{
+		VkImageViewCreateInfo view = { VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO };
+
+		view.image = src->image;
+		view.format = src->format;
+		view.viewType = VK_IMAGE_VIEW_TYPE_2D;
+		view.subresourceRange = src->range;
+		view.subresourceRange.aspectMask = VK_IMAGE_ASPECT_DEPTH_BIT;
+		CHECK(vkCreateImageView(device, &view, NULL, &src->faces[0]));
+		view.subresourceRange.aspectMask = VK_IMAGE_ASPECT_STENCIL_BIT;
+		CHECK(vkCreateImageView(device, &view, NULL, &src->faces[1]));
+	}
+	if (!resolve_fragment) resolve_fragment = shader("resolve.frag.spv");
+	state.metrics[0] = reversed ? 0 : 1;
+	post_draw(post_resolve_depth, *scene, z->multisample, 0, 0, 0, 0, w, h, &state);
+	end_rendering();
+	colour = c;
+	depth = z;
+	return 1;
+}
+
+int vulkan_shadow_snapshot(unsigned *scene, int copied, int reversed)
 {
 	struct image *image = images[*scene];
 	struct command *command;
 	VkImageCopy copy = {0};
 
 	if (!depth || !colour) return 0;
-	if (!image || image->size.width != depth->size.width || image->size.height != depth->size.height)
+	if (depth->multisample) return resolve_world_depth(scene, copied, reversed);
+	if (!image || image->format != depth_format || image->size.width != depth->size.width || image->size.height != depth->size.height)
 	{
 		vulkan_delete(*scene);
 		*scene = vulkan_texture();
 		image = images[*scene];
-		if (try_create_image(*scene, DEPTH, 0, 1, depth->size.width, depth->size.height, 1, 0) != VK_SUCCESS)
+		if (try_create_image(*scene, depth_format, 0, 1, depth->size.width, depth->size.height, 1, 0) != VK_SUCCESS)
 		{
 			destroy_image(image);
 			images[*scene] = NULL;
@@ -427,6 +475,7 @@ void vulkan_shadow_receive(unsigned scene, unsigned shadow, const int rect[4], c
 	struct vulkan_draw draw = {0};
 	struct recorded_draw *item;
 	int sun = projection->sunlight == 1;
+	unsigned format = attachment_index(colour->format);
 	VkDescriptorSet set;
 	VkBuffer buffer;
 	VkDeviceSize offset;
@@ -440,7 +489,8 @@ void vulkan_shadow_receive(unsigned scene, unsigned shadow, const int rect[4], c
 	set = draw_set(&draw, buffer, sizeof(*projection));
 	colour->written = ++target_write;
 	begin_rendering();
-	item = queue_draw(sun ? sun_projector[depth_clamp && projection->reversed] : projector, set, offset);
+	receiver_programs(format);
+	item = queue_draw(sun ? sun_projector[format][depth_clamp && projection->reversed] : projector[format], set, offset);
 	item->bindings = 1;
 	item->buffers[0] = buffer;
 	item->offsets[0] = offset;
@@ -454,6 +504,8 @@ void vulkan_shadow_receive(unsigned scene, unsigned shadow, const int rect[4], c
 	item->state.viewport.width = (float)rect[2];
 	item->state.viewport.height = (float)rect[3];
 	item->state.viewport.maxDepth = 1;
+	item->state.stencil.enabled = 1;
+	item->state.stencil.test = VK_COMPARE_OP_EQUAL;
 	item->state.reference = 128;
 	item->state.read_mask = 129;
 }

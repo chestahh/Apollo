@@ -104,7 +104,8 @@ def test_breakable_changes_invalidate_offscreen_fixture_and_sun_maps():
 def test_scene_depth_copy_validates_new_images_and_retains_msaa_fallback():
     source = read('port/linux/src/modern_environment_gl.inl')
     state = source[source.index('struct environment_receiver_uniforms'):source.index('static GLuint environment_program')]
-    code = state + function(source, 'environment_snapshot') + function(source, 'environment_draw_receiver')
+    code = state + function(source, 'environment_snapshot_valid') + function(source, 'environment_snapshot')
+    code += function(source, 'environment_draw_receiver')
     status, output = run(build('environment_snapshot', (('under_test.inc', code),)), 'all')
     assert status == 0, output
 

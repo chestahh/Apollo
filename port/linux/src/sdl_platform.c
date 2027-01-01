@@ -1200,7 +1200,9 @@ static BOOL platform_window_color_refused(void)
 	else
 		platform_log("display.color_depth: no 10-bit window (%s); the window has 8 bits a channel", SDL_GetError());
 	platform_window_color = _window_color_8_bit;
+#ifndef HALO_VULKAN
 	platform_window_color_attributes(_window_color_8_bit);
+#endif
 	if (platform_window)
 		SDL_DestroyWindow(platform_window);
 	platform_window = NULL;
@@ -1427,6 +1429,26 @@ static void platform_swap_interval(int interval)
 	platform_swap_interval_applied = interval;
 }
 
+#if !defined(HALO_ANDROID) && !defined(HALO_WEB)
+/* destroy the window on exit so SDL leaves exclusive fullscreen and restores
+the display's desktop mode (on X11, XRandR otherwise keeps the game's mode
+after the process exits) */
+static void platform_video_shutdown(void)
+{
+	if (!platform_window || SDL_GetCurrentThreadID() != platform_event_thread)
+		return;
+#ifndef HALO_VULKAN
+	if (platform_gl_context)
+	{
+		SDL_GL_DestroyContext(platform_gl_context);
+		platform_gl_context = NULL;
+	}
+#endif
+	SDL_DestroyWindow(platform_window);
+	platform_window = NULL;
+}
+#endif
+
 BOOL platform_video_initialize(unsigned long width, unsigned long height)
 {
 	if (platform_window)
@@ -1434,10 +1456,12 @@ BOOL platform_video_initialize(unsigned long width, unsigned long height)
 	platform_video_tried = TRUE;
 	if (!platform_sdl_initialize())
 		return FALSE;
-#ifndef HALO_VULKAN
 #ifndef HALO_ANDROID
 	if (platform_window_color == _window_color_none)
 		platform_window_color = platform_window_color_setting();
+#endif
+#ifndef HALO_VULKAN
+#ifndef HALO_ANDROID
 	if (platform_window_color != _window_color_8_bit)
 		platform_window_color_attributes(platform_window_color);
 #endif
@@ -1503,6 +1527,15 @@ BOOL platform_video_initialize(unsigned long width, unsigned long height)
 		driver_threading_context(NULL);
 		return FALSE;
 	}
+	platform_event_thread = SDL_GetCurrentThreadID();
+#if !defined(HALO_ANDROID) && !defined(HALO_WEB)
+	{
+		static BOOL shutdown_registered;
+
+		if (!shutdown_registered && atexit(platform_video_shutdown) == 0)
+			shutdown_registered = TRUE;
+	}
+#endif
 #ifndef HALO_ANDROID
 #ifndef HALO_GLES
 	if (platform_window_color == _window_color_10_bit &&
@@ -1547,6 +1580,8 @@ BOOL platform_video_initialize(unsigned long width, unsigned long height)
 		platform_window = NULL;
 		return FALSE;
 	}
+	vulkan_window_color(platform_window_color == _window_color_float ? 16 :
+		platform_window_color == _window_color_10_bit ? 10 : 8);
 #else
 	platform_gl_context = SDL_GL_CreateContext(platform_window);
 #ifdef HALO_GLES
@@ -1577,7 +1612,6 @@ BOOL platform_video_initialize(unsigned long width, unsigned long height)
 	driver_threading_context((const char *)glGetString(GL_VENDOR));
 #endif
 	platform_swap_interval(config_boolean("display.vsync") ? 1 : 0);
-	platform_event_thread = SDL_GetCurrentThreadID();
 #ifdef HALO_WINDOWS
 	/* SDL caches the modes on first use. Asking Windows for them while
 	building the pause menu can stop a direct map load for half a second. */

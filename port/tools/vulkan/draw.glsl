@@ -36,7 +36,6 @@ layout(location=7) VARYING vec4 fog;
 #ifdef HALO_VULKAN
 layout(location=8) VARYING vec4 world_normal;
 layout(location=9) VARYING vec3 world_position;
-layout(location=10) VARYING float edge_offset;
 layout(binding=4) uniform sampler3D visibility_field[2];
 
 float plasma_visibility(uint slot, vec3 position)

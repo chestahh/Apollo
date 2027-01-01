@@ -22,7 +22,7 @@ static struct
     GLint opaque_frame, opaque_radius, opaque_bones;
     int order[SUN_DRAWS];
     struct environment_receiver_uniforms uniforms;
-    GLuint destination, verified_copy_source, checked_handoff_target;
+    GLuint destination, verified_copy_source, verified_stencil, checked_handoff_target;
     int viewport[4], multisampled_depth;
     float frame[16], radius, pixel_center[2];
 } environment;
@@ -322,9 +322,6 @@ static int environment_resources_for(int projector)
         "gl_Position=projection*vec4(transpose(mat3(camera))*(world-camera[3].xyz),1);\n"
         "gl_Position.xy+=clip_offset*gl_Position.w;\n"
         "if(reversed_depth!=0)gl_Position.z=gl_Position.w-gl_Position.z;}\n";
-    /* A multisample depth resolve can pick a sample anywhere within the pixel.
-       Bound the resulting plane-depth error by projecting half a screen pixel
-       onto the receiver plane. Only BSP self-comparisons need this tolerance. */
     static const char receiver_fragment[] =
         "#version 330 core\n"
         "uniform sampler2D scene_depth, shadow_depth; uniform mat4 camera, projection, frame;\n"
@@ -332,13 +329,6 @@ static int environment_resources_for(int projector)
         "out vec4 result;\n"
         "#ifdef SUN\n"
         "uniform int sun_multisampled;\n"
-        "float sun_resolve_bias(vec2 gradient,float view_depth) {\n"
-        "    if(sun_multisampled==0) return 0.;\n"
-        "    vec3 plane=sun_frame[2].xyz+gradient.x*sun_frame[0].xyz+gradient.y*sun_frame[1].xyz;\n"
-        "    vec2 slope=vec2(dot(plane,camera[0].xyz),dot(plane,camera[1].xyz));\n"
-        "    vec2 spread=abs(slope/(viewport.zw*vec2(projection[0][0],projection[1][1])));\n"
-        "    return (.5*view_depth/sun_color_radius.w)*(spread.x+spread.y);\n"
-        "}\n"
         "#endif\n"
         "float compare_at(vec2 uv,float z,vec2 gradient){\n"
         "vec2 size=vec2(textureSize(shadow_depth,0)); vec2 center=(floor(uv*size)+0.5)/size;\n"
@@ -420,7 +410,7 @@ static int environment_resources_for(int projector)
         static const char sun_extensions[] =
             "#ifdef GL_ARB_texture_gather\n#extension GL_ARB_texture_gather : enable\n#define SUN_GATHER\n#endif\n#define SUN\n";
         char filter[48];
-        char source[sizeof(receiver_fragment)+sizeof(shadow_filter)+sizeof(sun_coverage)+sizeof(sun_lighting)+sizeof(sun_extensions)+sizeof(scene_receiver)+sizeof(filter)];
+        char source[sizeof(receiver_fragment)+sizeof(shadow_filter)+sizeof(sun_coverage)+sizeof(sun_lighting)+sizeof(sun_bias)+sizeof(sun_extensions)+sizeof(scene_receiver)+sizeof(filter)];
         const char version[] = "#version 330 core\n";
         strcpy(source, version);
         strcat(source,sun_extensions);
@@ -432,6 +422,7 @@ static int environment_resources_for(int projector)
         strcat(source,sun_coverage);
         strcat(source,sun_lighting);
         strcat(source, receiver_fragment + sizeof(version) - 1);
+        strcat(source,sun_bias);
         if (sun.receiver) glDeleteProgram(sun.receiver);
         sun.checked_receiver_target = 0;
         sun.receiver = environment_program(sun_vertex, source);
@@ -466,6 +457,21 @@ static int environment_resources(void)
 #else
     return environment_resources_for(0);
 #endif
+}
+
+/* The depth copy or resolve still runs on every view. Check a new
+   image pair once before leaving repeat draws on the driver thread.
+   A blit through a temporary image has no stable source to remember. */
+static int environment_snapshot_valid(GLuint depth, GLuint stencil)
+{
+    if (depth && environment.verified_copy_source == depth && environment.verified_stencil == stencil)
+        return 1;
+    sun.checked_receiver_target = environment.checked_handoff_target = 0;
+    environment.verified_copy_source = environment.verified_stencil = 0;
+    if (glGetError() != GL_NO_ERROR) return 0;
+    environment.verified_copy_source = depth;
+    environment.verified_stencil = stencil;
+    return 1;
 }
 
 /* Hardware depth resolves can pick a model sample even when the stencil test
@@ -556,7 +562,7 @@ static int resolve_world_depth(int samples)
     glEnable(GL_DEPTH_TEST); glDepthFunc(GL_ALWAYS); glDepthMask(GL_TRUE); glDepthRange(0,1);
     glUniform1f(environment.resolve_clear_depth,xgpu_reversed_depth?0.f:1.f);
     glBindVertexArray(vao); glDrawArrays(GL_TRIANGLES,0,3);
-    return glGetError()==GL_NO_ERROR;
+    return environment_snapshot_valid(direct ? depth : 0, direct ? stencil : 0);
 }
 
 static int environment_snapshot(void)
@@ -579,7 +585,7 @@ static int environment_snapshot(void)
         environment.scene_depth = 0;
         environment.scene_fbo_complete = 0;
         sun.checked_receiver_target = environment.checked_handoff_target = 0;
-        environment.verified_copy_source = 0;
+        environment.verified_copy_source = environment.verified_stencil = 0;
         environment.copied = 0;
         memcpy(environment.scene_size, size, sizeof(size));
         environment.scene_format = format;
@@ -602,22 +608,14 @@ static int environment_snapshot(void)
        always samples its private image, including on the multisample path. */
     if (sun.projecting && source && glCopyImageSubData)
     {
-        if (environment.verified_copy_source != source) sun.checked_receiver_target = environment.checked_handoff_target = 0;
         glCopyImageSubData(source,GL_TEXTURE_2D,0,0,0,0,environment.scene_depth,
             GL_TEXTURE_2D,0,0,0,0,size[0],size[1],1);
-        /* Source/target format, dimensions and sample count are fixed for
-           this image pair. Validate a new pair before trusting it. A rejected
-           copy still takes the depth-blit path on the same frame. */
-        if (environment.verified_copy_source == source || glGetError() == GL_NO_ERROR)
+        if (environment_snapshot_valid(source, 0))
         {
-            environment.verified_copy_source = source;
             environment.copied = 1;
             return 1;
         }
-        environment.verified_copy_source = 0;
     }
-    sun.checked_receiver_target = environment.checked_handoff_target = 0;
-    environment.verified_copy_source = 0;
     if (!environment.scene_fbo) return 0;
     glBindFramebuffer(GL_FRAMEBUFFER, environment.scene_fbo);
     if (!environment.scene_fbo_complete)
@@ -645,7 +643,7 @@ static int environment_snapshot(void)
     glDisable(GL_SCISSOR_TEST);
     glBindFramebuffer(GL_READ_FRAMEBUFFER, environment.destination);
     glBlitFramebuffer(0,0,size[0],size[1],0,0,size[0],size[1],GL_DEPTH_BUFFER_BIT,GL_NEAREST);
-    environment.copied = glGetError() == GL_NO_ERROR;
+    environment.copied = environment_snapshot_valid(0, 0);
     return environment.copied;
 }
 
@@ -655,7 +653,7 @@ int modern_environment_begin(const float frame[16], float radius, int soft)
     if (drawing || environment.count >= 32 ||
         !vulkan_shadow_view(environment.viewport, environment.pixel_center)) return 0;
     environment.count++;
-    if (!environment_resources() || !vulkan_shadow_snapshot(&environment.scene_depth, environment.copied))
+    if (!environment_resources() || !vulkan_shadow_snapshot(&environment.scene_depth, environment.copied, xgpu_reversed_depth))
     {
         environment.failed_size = environment.size;
         return 0;
@@ -909,9 +907,9 @@ static int environment_draw_depth(GLuint target)
     return success;
 }
 
-/* A sun handoff reuses the same single-sample receiver and immutable caster
-   meshes. Check new draw inputs and targets before leaving their repeat draws
-   queued. The ordinary per-object and multisample paths retain both checks. */
+/* A sun handoff reuses the same receiver and immutable caster meshes.
+   Check new draw inputs and targets before leaving repeat draws queued.
+   Per-object draws and blit fallbacks retain both checks. */
 static int environment_draw_receiver(int handoff)
 {
     GLuint target = environment.verified_copy_source ? environment.destination : 0;
@@ -935,7 +933,11 @@ static int environment_draw_receiver(int handoff)
     if (!repeat && handoff) environment.checked_handoff_target = 0;
     if (!repeat && glGetError() != GL_NO_ERROR) return 0;
     glDrawArrays(GL_TRIANGLES, 0, sun.projecting ? 36 : 3);
-    if (repeat) return 1;
+    /* Check the multisample resolve and the sun draw together before
+       suppressing the ordinary shadows. One check per view keeps the
+       driver thread from queuing several frames of multisample work. */
+    if (repeat && (!sun.projecting || environment.sample_count <= 1)) return 1;
+    if (sun.projecting) sun.checked_receiver_target = 0;
     if (glGetError() != GL_NO_ERROR) return 0;
     if (sun.projecting) sun.checked_receiver_target = target;
     else if (handoff && target)
@@ -1578,9 +1580,7 @@ int modern_environment_sun_finish(int complete, const float color[3], float unti
         if (sun.far_available || sun.contact_side) { glBindTextures(5,1,&sun.far_objects); glBindSampler(5,0); }
         glBindTextures(14,1,&sun.static_depth); glBindSampler(14,0);
         glBindTextures(15,1,&sun.object_depth); glBindSampler(15,0);
-        /* The last depth snapshot tells us whether to expect an MSAA
-           resolve. Start the sun draws before its error check can stall
-           the CPU. Single-sample copies normally skip that check. */
+        /* Start the sun draws before the multisample depth resolve. */
         if (environment.sample_count > 1) glFlush();
     }
 #endif
@@ -1593,7 +1593,7 @@ int modern_environment_sun_project(const float camera[16], const float projectio
     if (drawing || !sun.ready) return 0;
 #ifdef HALO_VULKAN
     if (!vulkan_shadow_view(environment.viewport, environment.pixel_center) ||
-        !vulkan_shadow_snapshot(&environment.scene_depth, environment.copied)) return 0;
+        !vulkan_shadow_snapshot(&environment.scene_depth, environment.copied, xgpu_reversed_depth)) return 0;
     environment.copied = 1;
 #endif
     sun.projecting = drawing = environment_drawing = 1;

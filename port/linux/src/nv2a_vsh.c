@@ -768,10 +768,8 @@ char *nv2a_vertex_shader_to_glsl(const DWORD *instructions, unsigned long instru
 		"\tif (!(abs(position.w) > 0.0))\n"
 		"\t\tposition = vec4(0.0, 0.0, 0.0, -1.0);\n"
 		"\tgl_Position = position;\n"
+		"%s"
 #ifdef HALO_GLES
-		/* what glClipControl(GL_UPPER_LEFT, GL_ZERO_TO_ONE) does on desktop
-		GL: rows from the top, depth 0..1 */
-		"\tgl_Position.y = -gl_Position.y;\n"
 		"\tgl_Position.z = 2.0 * gl_Position.z - gl_Position.w;\n"
 #endif
 		"\tgl_PointSize = oPts.x;\n"
@@ -785,7 +783,8 @@ char *nv2a_vertex_shader_to_glsl(const DWORD *instructions, unsigned long instru
 		"\txT2 = oT2;\n"
 		"\txT3 = oT3;\n"
 		"\txFog = oFog.x;\n"
-		"}\n");
+		"}\n",
+		xgpu_flip_clip_y ? "\tgl_Position.y = -gl_Position.y;\n" : "");
 	return text.buffer;
 }
 
@@ -809,8 +808,8 @@ char *nv2a_fixed_function_glsl(void)
 	xgpu_text_append(&text,
 		"void main()\n{\n"
 		"\tgl_Position = v0_in;\n"
+		"%s"
 #ifdef HALO_GLES
-		"\tgl_Position.y = -gl_Position.y;\n"
 		"\tgl_Position.z = 2.0 * gl_Position.z - gl_Position.w;\n"
 #endif
 		"%s"
@@ -826,6 +825,7 @@ char *nv2a_fixed_function_glsl(void)
 		"\txT3 = v12_in;\n"
 		"\txFog = 1.0;\n"
 		"}\n",
+		xgpu_flip_clip_y ? "\tgl_Position.y = -gl_Position.y;\n" : "",
 		/* (display.reversed_depth) */
 		xgpu_reversed_depth ? "\tgl_Position.z = gl_Position.w - gl_Position.z + depth_bias * gl_Position.w;\n" : "");
 	return text.buffer;

@@ -379,7 +379,7 @@ void modern_spot_bsp(void)
     struct vulkan_projection receiver = {0};
     int i;
 
-    if (!(spots.mask & 3) || !vulkan_shadow_snapshot(&environment.scene_depth, environment.copied)) return;
+    if (!(spots.mask & 3) || !vulkan_shadow_snapshot(&environment.scene_depth, environment.copied, xgpu_reversed_depth)) return;
     environment.copied = 1;
     spot_parameters(&receiver.spots);
     memcpy(receiver.camera, spots.camera, sizeof(receiver.camera));

@@ -9,6 +9,8 @@ checks a [synthetic Soft receiver](#m2-textured-draw-and-soft-receiver)
 and [compares NV2A draws](#m3-offscreen-draw-comparisons) with the GL
 translators. The game defaults to OpenGL. See [M4 desktop integration](#m4-desktop-integration)
 for the experimental desktop build, comparisons and open checks.
+The [delivery order](#delivery-order) ends with a single integration
+branch for OpenCE in [M12](#m12-integrate-the-vulkan-milestones-for-opence).
 
 **Build a native Vulkan implementation behind the existing Xbox Direct3D 8
 interface.** Preserve draw order and reuse Apollo's interpretation of Xbox
@@ -588,7 +590,7 @@ only the referenced range. The fallback still expands unsupported or
 unaligned declarations and primitives that need new indices. Immediate
 draws pack only position and the registers written since Begin.
 
-Each fenced slot reserves 4 MiB of its mapped stream for reusable geometry
+Each fenced slot reserves 5 MiB of its mapped stream for reusable geometry
 and keeps a CPU copy of those bytes. The address and length select up to
 eight candidate ranges. After a range of at least 4 KiB repeats, the
 device asks the desktop memory watch to protect it. An unchanged generation
@@ -600,7 +602,13 @@ The first version tried one candidate. Two Linux runs streamed 16 and
 145 KiB per frame because unrelated ranges could evict one another.
 The device can replace a range from an earlier recording after its fence
 signals. A second write during recording must use different storage.
-When the cache fills, further misses stream until the next safe reset.
+When a new range cannot fit, it uses ordinary streaming. After the
+fence signals, keep the ranges used in that recording. Place each new
+range in the smallest span of free 4 KiB pages that fits. This leaves
+room for large meshes without uploading the entire cache on overflow.
+The earlier 4 MiB limit was smaller than the geometry used in one
+frame on the Standard route with MSAA. The extra MiB per slot costs
+6 MiB for three slots including their CPU copies.
 If the CPU copy cannot be allocated, draws use ordinary streaming.
 These entries hold bytes only. A changed map, buffer, declaration or
 index range cannot inherit the previous drawing state.
@@ -924,13 +932,10 @@ subtexel tie on the affected sampler axes.
 On Mesa 25.0.7, the same projected vertices produced different coverage
 when a horizontal edge crossed pixel centres. GL included the bottom edge
 and Vulkan included the top. This moved one row of a motion sensor blip
-and put three model pixels over the sky. Moving every vertex near a pixel
-centre also changed unrelated surfaces. The software path checks exact
-ties for screen-space fans. For skinned triangle strips it checks connected
-endpoints and supplies the marked rows only on draws with a tie. The
-vertex shader checks the projected position again. This keeps the normal
-vertex streams on hardware and avoids a geometry stage, which changed
-interpolation on the software driver.
+and put three model pixels over the sky. The first correction moved the
+endpoints of selected edges in Vulkan. With MSAA, moving those endpoints
+also changed interpolation in neighbouring pixels. See M8 for the
+replacement.
 
 #### Comparing the effects
 
@@ -1373,6 +1378,386 @@ count to two in a repeat. The request leaves explicit process power
 settings alone. A 64-bit observer checked all three threads with
 automatic scheduling and both explicit settings.
 
+### M8 desktop effects and display settings
+
+OpenGL is still the default build. With `--vulkan`, the game calls the
+same three operations in [render.c](../../source/render/render.c) after
+the lens flares and before the HUD. Each operation uses the player's
+part of the back buffer. A player can see the next player's bright
+pixels through a blur if either the input or the scratch image is
+sampled outside that rectangle.
+
+1. Bloom downsamples the view, estimates local brightness, extracts
+   highlights, then blurs at two scales. The first eligible sand draw
+   starts a second colour attachment. Subsequent lightmap draws mark
+   sand or cover it. The mask belongs to that view. With Bloom off the
+   Surface Bloom selection remains saved and no mask is read.
+2. In SDR the composite adds light in the remaining headroom. In HDR
+   it feeds the tone mapping pass. Both keep the alpha channel for the
+   game. Tone mapping reads the resolved scene before writing the
+   original target. The UI is drawn after this pass.
+3. FXAA and SMAA read a copy of the view. SMAA clears the edge and
+   weight targets before each view and uses the same two lookup tables
+   as OpenGL. Supersampling uses the game's resolution selection and
+   the final scale to the window. MSAA instead keeps multisampled
+   attachments beside the colour, depth and mask images. Resolve colour
+   before sampling it. For shadows, read depth and stencil at the same
+   sample and project the receiver to the centre of the pixel. Scale
+   visibility counts by the actual sample count.
+
+At 2560×1440 on the Windows NVIDIA driver, a two-sample Vulkan
+resolve gave one sample a weight of 129/256 in every fifth column.
+The render pass resolve gave the same result. Compare the individual
+samples before comparing the resolved image. For two samples on this
+driver, fetch each value by integer coordinates and give them equal
+weight. For 8-bit targets, including the Surface Bloom mask, writing
+the column and row indices into the two samples of a 256×256 square
+checks all input pairs. NVIDIA OpenGL rounded odd sums down except
+at 31, 63, 95, 127, 159, 191 and 223. A 16-bit normalised target
+rounded odd sums up. For HDR the OpenGL resolve also rounds to the
+nearest half float with ties up. The Vulkan attachment truncated the
+same averages. Round before storing, including the range below the
+smallest normal half float.
+
+On NVIDIA, when the 16-bit normalised back buffer and window are the
+same size, the display shader can average two samples at the pixel
+it is drawing. This saves a full image write and read. Keep the
+resolved texture available on demand for a screenshot or a later draw.
+Use the ordinary path when scaling, letterboxing or reading other
+formats. Check the dithered window separately from the screenshot.
+Multiplication by the nearest float to 1/65535 rounds 512 of the
+65,536 channel values differently from a normalised texture read.
+For a channel value `n`, let `h = n / 65536`. This is exact. Adding
+`h / 65535` to `h` in one fused operation gave the expected rounding
+for every value. The moving PCSS replay caught three differences
+of one level in the 10-bit window before this correction.
+
+Check cutouts at partial coverage. The two-sample case can select one
+sample at quarter coverage and none one rounding step below it. On
+NVIDIA, OpenGL adds the half-pixel offset in the same operation as
+multiplying by the reciprocal width. Check the alpha, derivatives and
+sample mask before adjusting the shadow filter.
+
+Also check the texture coordinates of the caster. In a Bigass Tropical
+east-facing replay a cutout changed one sun depth texel. The caster
+positions and source coordinates agreed. The transformed coordinate
+at one vertex differed by one float step. After interpolation the
+filtered alpha fell on opposite sides of 127/255. NVIDIA OpenGL rounds
+the first product, fuses the second and adds the translation last.
+Keep the threshold and the filter unchanged.
+
+For the sun, the receiver depth is clamped to the depth range after
+projection to the pixel centre. Both backends use the same half-pixel
+tolerance when testing a multisampled level surface against itself.
+
+A light inside a closed model can redraw several 2048² faces whenever
+the player's body or weapon enters its radius. Check the bounds of
+both against the light before discarding a previous visibility result.
+Only unchanged, opaque geometry shared by the two views may seal the
+light. If the six-face depth test proves it does, both views can use
+the world cube while the private casters remain outside the guard
+distance. Check moving a weapon back inside, a single uncovered pixel
+and a pending query. All three must restore the ordinary draw path.
+
+For Soft shadows, check the overlap between near and distant tiles.
+Compare the weights, the blocker counts, the radius and the first
+noncentral tap in that order. In the east-facing replay, NVIDIA OpenGL
+attenuated the object radius in one fused operation. It rounded the
+Fast pattern and the scaled offset separately before adding the centre.
+A single float step in the radius changed the bilinear weights on the
+detail tile. Check the model shader separately. On the first-person
+weapon NVIDIA OpenGL adds the centre in the same operation as scaling
+the detail offset. It measures the fade from the centre before adding
+the half-tile translation. Compare the lit colour before multiplying
+by visibility, since regrouping those products can change a sample.
+
+On llvmpipe with four samples, a horizontal edge can pass through a
+sample without touching a pixel centre. Recording the primitive at each
+sample showed that the two renderers selected adjacent triangles on
+model and water surfaces. For NV2A draws on llvmpipe, OpenGL now uses
+the lower-left clip origin and reverses Y and winding as on OpenGL ES.
+This keeps the same window coordinates and depth range, but includes
+the top edge. Vulkan can use the original vertices without the CPU
+scan for horizontal edges or the texture coordinate adjustment.
+
+The Vulkan shader uses the same tone curves as OpenGL. Fold the inverse
+gamma with a single-precision denominator. On the NVIDIA driver, match
+the fused operations in the GT7 curve before encoding luminance. On
+llvmpipe, keep the OpenGL expression order. Test both with and without
+Bloom to distinguish the composite from the curve.
+
+Check Neutral at exposure 4 with Stronger Bloom. Compare the largest
+channel, its compressed value and the fade to white before checking
+the final blend. On NVIDIA, both the subtraction and the addition in
+that blend use the same unrounded product. Comparing only the default
+exposure missed differences that reached the window at exposure 4.
+
+When checking a one-level difference at the window, keep dithering on
+and restart with 8-bit output. This keeps the 16-bit back buffer. In a
+moving Two Betrayals replay the same two samples differed before Bloom
+at both output depths. The 8-bit conversion hid both differences and
+the 10-bit conversion exposed one. Check both samples before averaging.
+A later blend can separate two averages that initially rounded alike.
+
+In this case the transparent draw used an inverted weight in the
+particle mask and a distance fade in the vertex program. NVIDIA OpenGL
+subtracts the weighted product in one operation. The fade can read
+the product from a different register than the one it writes. Track
+the source lane across intervening writes to other lanes.
+
+This check reads the window before presentation. It cannot establish
+whether the brief black blocks reported on a 10-bit display are gone.
+The [colour depth setting](../../port/linux/README.md) remains
+experimental and defaults to 8.
+
+The display draw handles the window format, letterboxing, scaling and
+dithering. A key screenshot records the back buffer at draw resolution
+with opaque alpha. Compare the actual window separately. A floating-point
+window on an SDR desktop cannot establish physical HDR output.
+
+To check the calibration shader on an SDR desktop that accepts scRGB,
+substitute a display white of 2 and headroom of 5 in the capture build
+only. The peak square should read 10 (800 nits) and its ring 125
+(10,000 nits). Set the peak to 1,000 nits and check that the square
+changes to 12.5. With the original values, move down to Paper White.
+Check all eight greys, the white square at 2 and its ring at 10.
+Schedule the input by game tick so both renderers show the same row.
+Restore the real display query for the fallback and hardware tests.
+
+#### Comparing effects
+
+Build the private capture executables as for M7. Run these checks with
+the paths to the two executables, the local Xbox maps and a new directory
+for each command. Keep the pictures and saved settings private.
+For deterministic effects comparisons, use one frame in flight on both
+renderers. A delayed visibility count can change a flare for several
+frames even when each sample agrees. Compare the complete visibility
+histories as well as the images. Check asynchronous readback separately
+at the default queue depth and leave the benchmark settings unchanged.
+
+```sh
+python port/tools/vulkan/check_game.py --post bloom    GL VK MAPS OUT_BLOOM
+python port/tools/vulkan/check_game.py --post settings GL VK MAPS OUT_SETTINGS
+python port/tools/vulkan/check_game.py --post transitions GL VK MAPS OUT_TRANSITIONS
+python port/tools/vulkan/check_game.py --post aa       GL VK MAPS OUT_AA
+python port/tools/vulkan/check_game.py --post filtering GL VK MAPS OUT_FILTERING
+python port/tools/vulkan/check_game.py --post colour   GL VK MAPS OUT_COLOUR
+python port/tools/vulkan/check_game.py --post menus    GL VK MAPS OUT_MENUS
+python port/tools/vulkan/check_game.py --cache         GL VK MAPS OUT_CACHE
+```
+
+The filtering test captures the weapon without firing and the edge of the
+radar sweep. It then compares each level with OpenGL on a device that
+supports 16× anisotropy and checks that changing levels changes the picture.
+On the Windows NVIDIA test system, solid colours in successive mip levels
+showed different blend weights despite equal sampler settings. Increasing
+the texture gradient in eighths of a mip level showed the Vulkan blend
+starting earlier. The NVIDIA sampler correction centres the blend as in
+OpenGL. It leaves isotropic filtering and point selection of mip levels alone.
+
+In the moving Two Betrayals firefight, compare the three-dimensional
+light falloff near each face of the texture. The loading screen can
+leave a grey border on that stage. Even with the same coordinates,
+derivatives and mip level, adding the border after filtering transparent
+black changed the light reflected on the weapon. Use the sampler's
+custom colour for 2D textures and volumes when the device supports it
+without a format and the custom sampler limit covers the full sampler
+budget. Keep the shader calculation available on other devices.
+
+The radar mask uses the same nonzero border alpha as the sweep. At the
+edge of the 64-pixel render target, the filter can reach beyond the sampled
+mip level even though it would stay inside the original texture. Weight the
+border at the dimensions of each sampled level before blending the levels.
+Check the blip's red channel after drawing the mask. A change in the
+mask's alpha affects the destination through the source alpha blend.
+The first-person weapon also exercises the vertex program's distant lights
+when neither point light tests for occlusion. Its colour accumulates in
+temporary registers before interpolation.
+
+The checks compare random streams, visibility results, intermediate
+attachments, three frames, a PNG from the screenshot command and the
+window before presentation. Capture the primary view after Bloom,
+tone mapping and AA separately. A one-step difference in tone mapping
+can disappear during filtering or grow into a different edge in SMAA.
+A requested MSAA count that the device
+cannot supply is reported separately from a pixel mismatch. The settings
+test writes to a private configuration using the menu's settings functions.
+It compares the old boolean values and environment overrides with the
+corresponding string choices. It switches off Bloom while Surface Bloom
+is selected, changes filters and precision, then returns to the original
+settings. Each renderer also starts from each saved configuration.
+
+The menu test includes the first two draws that read the loading
+screen back. The window format and dithering must be known before the
+first draw. The private builds wait for profile enumeration and keep
+the Xbox menu shortcut visible so driver startup time cannot advance
+its fade. The test compares both menu styles, original and native
+resolution, high resolution text, 10-bit colour, dithering and MSAA.
+
+The transition test turns Bloom off on a restart of The Silent
+Cartographer, restores it, returns to the menu and tries a missing
+Custom Edition map. It then loads Blood Gulch and returns to the menu.
+Check that Surface Bloom stays selected, the mask disappears while
+Bloom is off and the new level supplies its own mask. Compare the
+intermediate images, window output and gameplay pictures across both
+renderers.
+
+#### Checking presentation and Bloom
+
+The pictures below use the same synthetic 512 × 288 SDR target.
+The grid shows where the light spreads beyond the original bright
+edges. Compare with Bloom disabled and at its default strength.
+
+| Bloom off | Bloom on |
+| --- | --- |
+| ![Unfiltered rings](../images/vulkan-bloom-before.png) | ![Bloom around the rings](../images/vulkan-bloom-after.png) |
+
+The Windows comparisons covered the menus, high resolution HUD,
+colour and filter choices, split views, both depth directions, AA,
+Bloom, Surface Bloom, settings and level transitions. The calibration
+test simulated an HDR display and read the floating-point output.
+Physical HDR output still needs a display check. The shader cache
+checks included cold, warm, disabled, damaged and incomplete data.
+
+On the RTX 5070 Ti the hidden presentation test ran with one through
+four frames in flight, resizing and switching present modes. Its
+`--local` test clears 500 shadow faces before the visibility checks to
+exercise query reuse. The Linux i386 presentation check used Xvfb
+and llvmpipe with three frames in flight. Both ran with synchronisation
+validation. The software device cannot measure Linux GPU pacing.
+
+#### Windows firefights and Tropical routes
+
+On the Core i7-14700K and RTX 5070 Ti, the twelve offline comparisons
+matched the OpenGL replay and the saved reference on all 348 outputs.
+Each case compared five screenshots, 19 intermediate images, four Bloom
+images and the 10-bit window. The two random streams and the sampled
+camera and combat state also matched. [Check these before timing](renderer_validation.md#before-timing-a-windows-build).
+
+Use the [M0 settings and clock](opengl_m0.md) with three frames in
+flight for timing. These runs used 2560 × 1440, 2× MSAA, reversed depth,
+dynamic lighting, 2048 shadows, both Bloom options and 10-bit SDR with
+dithering. Each renderer ran as OpenCE.exe. OpenGL reported NVIDIA
+threading on at startup. Alternate the first renderer in each pair.
+Reject interference and unequal workloads. In one discarded pair an
+OpenGL stall preceded a sample with five projectiles against four.
+Repeat both runs when a workload differs.
+
+Each row averages three 180-second runs per renderer. The paired gain
+is the median of the three Vulkan minus OpenGL differences in FPS.
+The lows, frame times in milliseconds and time below 240 FPS are for
+Vulkan. The [individual runs](vulkan_m8_windows.csv) include both
+renderers, the first minute, slowest rolling minute, its start time in
+seconds and the longest stretch below 240 FPS.
+
+| Route | Shadows | M0 FPS | GL FPS | Vulkan FPS | Paired gain | 1% low | 0.1% low | p99 | p99.9 | Below 240 |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Tropical Standard | Hard | 334.78 | 324.74 | 353.45 | 28.75 | 239.64 | 217.73 | 4.00 | 4.39 | 0.58% |
+| Tropical Standard | Soft Fast | 309.80 | 305.79 | 337.15 | 30.66 | 228.82 | 208.34 | 4.19 | 4.58 | 1.67% |
+| Tropical Standard | Soft PCSS | 278.96 | 273.80 | 308.20 | 35.29 | 208.46 | 189.91 | 4.61 | 5.03 | 8.63% |
+| Tropical East | Hard | 282.25 | 284.75 | 298.38 | 12.81 | 229.58 | 211.73 | 4.20 | 4.56 | 1.57% |
+| Tropical East | Soft Fast | 263.61 | 264.60 | 283.24 | 18.15 | 222.59 | 204.68 | 4.35 | 4.66 | 4.11% |
+| Tropical East | Soft PCSS | 228.79 | 232.62 | 254.92 | 22.34 | 202.44 | 185.99 | 4.78 | 5.13 | 23.21% |
+| Two Betrayals fixed | Hard | 256.29 | 242.60 | 339.16 | 97.17 | 207.42 | 178.23 | 4.46 | 5.29 | 3.18% |
+| Two Betrayals fixed | Soft Fast | 241.71 | 222.48 | 301.04 | 76.80 | 186.45 | 161.98 | 5.01 | 5.80 | 9.88% |
+| Two Betrayals fixed | Soft PCSS | 204.04 | 191.32 | 251.24 | 60.12 | 165.43 | 146.40 | 5.71 | 6.46 | 40.65% |
+| Two Betrayals moving | Hard | 271.45 | 246.41 | 348.22 | 102.03 | 211.56 | 175.77 | 4.33 | 5.21 | 2.46% |
+| Two Betrayals moving | Soft Fast | 239.62 | 229.26 | 321.21 | 91.47 | 192.81 | 164.15 | 4.78 | 5.72 | 6.21% |
+| Two Betrayals moving | Soft PCSS | 225.74 | 201.34 | 267.89 | 69.50 | 164.83 | 144.66 | 5.70 | 6.53 | 29.54% |
+
+Standard Hard's p99 was 3.98–4.02 ms against 4.02–4.04 ms in the
+paired OpenGL runs. M0 ranged from 3.87 to 4.14 ms. In each of the 18
+firefight pairs, both the longest frame and the slowest nine consecutive
+frames took less time on Vulkan. OpenGL had 70 frames over 8 ms during
+the firefights and Vulkan had 14. These intervals measure the game's
+throughput. Check physical presentation, HDR output and input latency
+separately.
+
+#### Checking intermittent shadow stalls
+
+In the Windows NVIDIA firefight, consecutive frames could spend over
+3 ms drawing local shadow faces. The same work normally took less than
+1 ms. Profiling can hide this fault. In a diagnostic build, alternate
+timestamp writes inside and outside the passes during a burst, leaving
+the draws and clears unchanged. Writing inside the pass brought the
+cost back below 1 ms even at the top of the pipeline.
+
+The renderer uses a timestamp inside each shadow pass on this driver.
+Each frame slot owns its queries. Reset before rendering, including
+when the slot runs out of queries. No results are read. Test without
+additional GPU instrumentation. Check the first 40 seconds of the
+firefight and several laps of Tropical East for repeated slow frames
+at the same camera positions. Short runs can reject a change. They
+cannot replace the complete comparisons.
+
+The original burst did not recur in the timed firefights. Shorter
+slowdowns occurred at other points. In a separate trace the game
+thread took 5–7 ms while local shadows took about 0.6 ms. Restricting
+the game, recording and presentation threads to performance cores in a
+test build still produced a slowdown. Keep the normal scheduling
+request and compare CPU work, waits and GPU pass times separately.
+
+#### Preparing shaders
+
+With `display.shader_cache` enabled, Vulkan saves the driver's pipeline
+data under `shader_cache/vulkan-<vendor>-<device>.bin`. The cache is
+optional. Its limit is 64 MiB. The loader checks the driver, byte count,
+checksum and Vulkan header, including the pipeline cache UUID. A failed
+load must still allow the first draw. The cache test uses a private save
+directory and compares three gameplay frames across cold, warm, disabled,
+damaged, mismatched and truncated cache runs. Loading can finish before
+the feedback effect starts, so this check compares gameplay only.
+
+`display.shader_prepare` works with either cache setting. On the first
+visit, the game's material scan supplies shader variants during loading.
+The renderer can infer the packed model layout from the declaration.
+It must leave the placeholder bitmap addresses and vertex buffers
+alone. Stencil operations can change between a first-person draw and
+the world without changing the pipeline. Record them with the masks
+and reference value on the command buffer.
+
+Vulkan records up to 512 game pipelines per map under
+`shader_cache/vulkan-<map checksum>.recipes`. The records describe
+render states, declarations and shader instructions. Validate the file
+and each description before preparing it. At draw time the entire key
+and program must match. Two compiler slots are shared with decal
+preparation. Join the jobs before releasing unused pipelines. The
+cache check repeats a map with the driver cache off, verifies that
+recorded pipelines are prepared, then truncates the records and checks
+the fallback to normal compilation.
+
+#### Display checks by caller
+
+Use [the settings table](../../port/linux/README.md) for the saved
+values, defaults and environment variables. The desktop menu comes from
+[port_settings.py](../../tools/port_settings.py). Its generated widgets
+are checked against the shipped XML by `tools/test_video_settings.py`
+and `tools/test_android_dynamic_lighting.py`. Menu choices that control
+several lighting settings also need the individual configuration checks.
+The following table describes what to observe. Record the results separately.
+
+| Settings under `display` | Where to check the result |
+| --- | --- |
+| `fullscreen`, `mode`, `resolution`, `window_size`, `window_scale`, `resolution_scaling` | Check the drawable and back buffer separately at window creation, resize and a mode change. Include letterboxing, the original resolution and the supersampling limit. |
+| `vsync`, `max_fps`, `frames_in_flight`, `nvidia_threading`, `nvidia_present` | Check swap interval on focus changes, actual frame intervals, queue depth and the OpenGL profile at startup. Check NVIDIA Auto, DXGI and Driver presentation on Windows. Vulkan must leave the OpenGL profile alone. Verify the Vulkan swapchain directly in windowed and fullscreen modes. |
+| `show_fps`, `latency_meter`, `stats_log` | Compare the counter and input indicator in motion. Check that the periodic log names the selected device and map. |
+| `interpolation`, `direct_camera`, `fov`, `reticle_scale`, `viewmodel_fov`, `viewmodel_visible`, `passenger_third_person` | Check the moving camera, zoom, reticle, gun and passenger view. Compare against a stationary frame and the same view after dismounting. |
+| `anti_aliasing`, `color_depth`, `dithering`, `bloom`, `surface_bloom` | Check view boundaries, masks, sample counts, resolve precision, the display conversion and screenshots before dithering. |
+| `hdr`, `hdr_exposure`, `hdr_tone_mapping`, `hdr_output`, `hdr_paper_white`, `hdr_peak_brightness` | Check Video Setup → HDR, including Neutral by default, GT7, ACES and Reinhard. Check exposure from the configuration file. Verify alpha under overlapping decals, bright highlights with Bloom, window selection after restart, calibration patterns, display headroom and SDR fallback. |
+| `decal_projection` | Compare Classic level decals, Basic scenery and device collision surfaces and Advanced render meshes including moving vehicles and animated bipeds. Check the legacy setting, unchanged items, unloading and return to Classic. |
+| `high_res_hud`, `high_res_text`, `widescreen_loading` | Compare the HUD, scaled menu text, title pictures and loading frames. Check replacements with and without bitmap mods. |
+| `menus`, `menu_language`, `menu_cursor`, `map_selection_layout`, `map_thumbnail_style` | Check the PC and Xbox menus, cursor position, map list and vote pictures, including after returning from play. |
+| `hud_button_style` and its Xbox, PlayStation and Switch choices, `hud_bumper_style`, the Duke, Slim and 360 bumper and Start/Back choices, `keyboard_glyphs`, `menu_button_glyphs`, `menu_glyph_style` | Switch input devices. Check prompt text, glyphs and placement in the HUD and menus. |
+| `player_names`, `player_name_scale`, `match_timer`, `time_remaining`, `kill_feed`, `text_chat`, `chat_style`, `scoreboard_team_layout`, `scoreboard_stats`, `scoreboard_background`, `scoreboard_background_color` | Check name placement, timers, messages, scoreboard columns, tint and pointer coordinates. |
+| `anisotropic_filtering`, `per_pixel_lighting`, `structure_culling`, `model_detail`, `draw_distance`, `reversed_depth` | Compare oblique surfaces, moving models, distant geometry, cutouts, depth ordering and visibility counts. Record the device limit. |
+| `shader_cache`, `shader_prepare`, `texture_prepare_mb`, `mcc_texture_prepare_mb` | Compare a cold map load, first draw, reload and a fresh process. Keep the MCC and Xbox or Custom Edition budgets separate. Check the programs and bytes actually prepared. |
+| `shadow_resolution`, `shadow_map_reuse`, `modern_shadows`, `soft_shadow_filter`, `environment_fixtures`, `emissive_shader_shadows`, `flashlight_shadows`, `flashlight_extra_slot`, `environment_sun`, `environment_distant_sun`, `sun_colour_tint`, `near_shadow_filter`, `sun_shadow_detail_range` | Repeat M5–M7 on a fresh map. Check Hard and both Soft filters under the same post-processing and sample counts as the performance run. |
+| `plasma_occlusion`, `jackal_shield_lighting`, `weapon_glow`, `vehicle_lighting`, `world_lighting`, `needler_lighting`, `ammo_counter_lighting`, `fuel_rod_lighting`, `covenant_shield_lighting`, `muzzle_lighting`, `plasma_lighting` | Isolate the M6 emitters, compare occlusion and receivers, then combine them in the firefight. |
+| `viewmodel_shield`, `first_person_legs`, `overshield_effect`, `shield_glow`, `shield_glow_intensity`, `shield_look` | Check the first-person model, recharge, damage and shield loss. Verify the effect disappears when the state ends. |
+
+`screen_width` and `dxt1_astc` are Android settings. Check them with the
+guest and host in M10.
+
 ## Device and frame lifetime
 
 1. For the first desktop prototype try Vulkan 1.3 with dynamic rendering
@@ -1667,6 +2052,84 @@ fallback visible in diagnostics. Never silently lower the quality preset.
    cannot choose the browser's underlying native driver. Report this as
    WebGPU coverage even when the browser uses Vulkan internally.
 
+### Renderer selection after M8
+
+Keep OpenGL as the default through M8. Roll out Auto separately on
+each platform once its comparisons and recovery tests pass. Keep both
+renderers available in the same installation.
+
+| Milestone | Platform | Auto tries first | Fallback |
+| --- | --- | --- | --- |
+| M9 | Windows and Linux | Vulkan | OpenGL |
+| M10 | Android | Vulkan | OpenGL ES |
+| M11 | Browser | WebGPU | WebGL 2 |
+
+In M9 add a **Renderer** selector to **Video Setup** in both desktop
+menu styles. Offer **Auto**, **Vulkan** and **OpenGL**. Show the active
+renderer separately so a player can see what Auto selected. Use the
+same setting for the menu and `config.toml`. Cancel restores the previous
+choice. When a saved change requires a restart, offer **Restart now**
+and **Later**. Warn before leaving a game. Choosing Later must leave
+the running device and session intact. Check that the next launch
+honours the saved setting and that a temporary override does not
+overwrite it. Adapt the choices to the platform in M10 and M11.
+
+Use this desktop help hint. Check the line breaks in both menu styles
+at original and native resolution.
+
+> What renderer the game uses. Auto is Vulkan in most cases. If your device doesn't support Vulkan, Auto will fall back to OpenGL.
+
+Check device features and limits, window or canvas creation and the
+first present. If startup fails in Auto, release the partial device and
+try the fallback once. Tell the player which renderer started and log
+the failed step. A failed allocation or a missing shader can occur on
+a supported device. Report unsupported hardware only when the capability
+check establishes it. Preserve the player's quality settings.
+
+Show the unsupported-device notice once, using the renderer names
+for the platform. On Windows and Linux use this wording.
+
+> Your device doesn't support Vulkan. OpenCE will use OpenGL.
+
+For an explicit choice, offer to use the fallback once, save it for
+future launches, or quit. Only the second choice changes the saved
+renderer. Test all three outcomes, including a read-only configuration.
+If both renderers fail, report both causes and stop retrying. Check
+recovery from device loss separately from startup. Automated comparisons
+must request a specific renderer and fail if it cannot start.
+
+### M11 main menu version and renderer
+
+On every platform, replace the main menu's Xbox build number with
+two lines. Centre the second line beneath the first using the same
+horizontal midpoint, even when the release name changes length.
+
+| Build | First line | Second line on desktop and Android |
+| --- | --- | --- |
+| Release | OpenCE 1.1.2 | Vulkan or OpenGL |
+| Hotfix | OpenCE 1.1.2a | Vulkan or OpenGL |
+| Testing or local | OpenCE dev build | Vulkan or OpenGL |
+
+The release numbers above are examples. Use the version supplied by
+the [release workflow](../../.github/workflows/build.yml) through
+`HALO_BUILD_VERSION`. The [release tool](../../tools/release.py) reads
+the version from the release or hotfix PR merged into `main`. Use
+`OpenCE dev build` when the release version is empty, even if the
+build has a CI run number.
+
+Use **OpenGL** for the Android OpenGL ES renderer. In a browser use
+**WebGPU** or **WebGL 2** on the second line for every build.
+Show the active renderer after startup or recovery. Never display
+Auto or a saved choice that did not start. Keep the change local to
+the menu. Preserve the build strings used for maps and saves, the
+network version and the updater's numeric build identifier.
+
+Compare both menu styles with each renderer and after fallback.
+Check font widths, line spacing, clipping and centring with high
+resolution text on and off, at original and native resolution, on
+both narrow and wide screens. Include development, release and
+hotfix strings in the comparisons.
+
 ## Delivery order
 
 Each row is a milestone to divide into reviewable changes. Each change
@@ -1690,11 +2153,51 @@ before starting the next milestone.
 | 5 | Render targets, Classic shadows, transparency, decals, water, mirrors, particles, fog, flare queries and screen effects. | Matched intermediate images and query histories, no accidental feedback or foreground halos. Check each split and secondary view. |
 | 6 | Dynamic emitters, volume uploads, model slots, local Hard cubes, first-person exclusions and cached faces. | Check cold firing, sustained bursts, active camouflage, vehicles and cutouts. Compare forced redraw against reuse and measure the heavy minute. |
 | 7 | Environmental projection, fixtures, flashlight, sun tiles, distant coverage and both Soft filters. | Run the Radeon matrix, verify each light family in isolation and combined, check scope and moving transitions. Report unverified hardware explicitly. |
-| 8 | Match post-processing, AA, HDR, presentation, high-resolution imagery, mods and all map-family-specific rendering. | Full desktop feature matrix, no missing or degraded passes, equivalent capture and UI output. Test performance without validation instrumentation. |
-| 9 | Optimize measured bottlenecks individually and together. Complete startup selection and recovery. | Pass pacing, memory, latency and [performance gates](renderer_validation.md#decision-rule). Keep GL selectable before considering a default change. |
+| 8 | Match post-processing, AA, HDR and its calibration menu, all three decal projection modes, presentation, high-resolution imagery, mods and map-family rendering. | Run the [display checks](#display-checks-by-caller) and [visual comparisons before timing](renderer_validation.md#before-timing-a-windows-build). Require matching passes, captures, UI, FPS and frame pacing. |
+| 9 | Optimize measured bottlenecks individually and together. Complete desktop [renderer selection](#renderer-selection-after-m8) and recovery. | Repeat M8 after each rendering change. Pass pacing, memory, latency and [performance gates](renderer_validation.md#decision-rule) on all twelve frozen cases. Verify Auto and explicit choices before changing the desktop default. |
 | 10 | Android host integration, surface lifecycle, uploads, full existing Android feature set and fallback. | Physical-device parity, thermal runs, emulator checks and no new import or ABI mismatches. |
-| 11 | Browser WGSL translation, worker integration, image comparisons, device loss and fallback. | WebGPU and WebGL 2 comparisons across supported browsers. Preserve playback on browsers without WebGPU. |
-| 12 | Consider retiring GL separately for each supported platform. | Verify all configurations, provide a rollback build and resolve coverage gaps first. A desktop result cannot authorize removal of a browser or mobile path. |
+| 11 | Browser WGSL translation, worker integration, image comparisons, device loss and fallback. Show the [version and active renderer](#m11-main-menu-version-and-renderer) on every platform. | Compare WebGPU and WebGL 2 across supported browsers. Preserve playback on browsers without WebGPU. Check the two-line label on all four platforms. |
+| 12 | Assemble [one Vulkan branch for OpenCE](#m12-integrate-the-vulkan-milestones-for-opence) from the latest OpenCE `testing`. | Verify the combined changes and hand the branch to the maintainer for a single OpenCE PR. Keep all fallback renderers. |
+
+For M10 and M11 repeat the decal and HDR checks against the platform's
+existing renderer. Include the half-float capability check, the fallback
+when it fails and the alpha mask used for reflections. Keep the desktop
+HDR display and calibration controls out of the mobile and web menus.
+
+### M12 Integrate the Vulkan milestones for OpenCE
+
+After M11, fetch OpenCommunityEdition/OpenCE `testing` and record its
+commit. Create a fresh integration branch at that commit. Keep the
+individual Apollo milestone PRs as the review history. The final branch
+must contain the work from M0 through M11, including fixes made during
+review, tests, build changes, documentation and the frozen reference.
+
+1. Inventory the merged Vulkan changes in order. Apollo PRs
+   [#1](https://github.com/chestahh/Apollo/pull/1) through
+   [#4](https://github.com/chestahh/Apollo/pull/4) cover the initial
+   work through M7. Continue with the separate M8–M11 PRs. Account
+   for follow-up commits and changes already present in OpenCE.
+2. Keep a list of the source commits and where each change landed.
+   Use `git cherry-pick -x` for individual commits from the fork.
+   Inspect merge resolutions separately for fixes absent from those
+   commits. Exclude the independent launcher work in Apollo PRs
+   #5–#10. Preserve later OpenCE changes. Check the resulting file
+   list and diff against the recorded OpenCE base, including the
+   original M0 results.
+3. Review the complete diff against OpenCE `testing` using the current
+   project guidance. Recheck every platform's renderer selection,
+   fallback, menu and recovery paths. Repeat the visual comparisons
+   before timing and check all twelve M0 targets, paired OpenGL pacing,
+   Android and browser results. Resolve any regression on the combined
+   branch. Verify desktop Vulkan directly as well as all four CI builds.
+4. Fetch the base again before handoff. If it moved, integrate the new
+   changes and repeat review and verification on the final revision.
+   Publish the branch to Apollo and keep it available for review. Give
+   the maintainer the base and head commits, comparison link, test
+   evidence, before-and-after images, PR description and reviewer's
+   guide. The maintainer opens the single OpenCE PR. Leave the branch
+   on Apollo for that PR. M12 ends at handoff, without a merge into
+   Apollo `testing` or a push to OpenCE.
 
 ### Build and rollback checks
 

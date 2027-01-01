@@ -11,9 +11,17 @@ retiring the targets and check both colours after submission.
 #include <vulkan/vulkan_core.h>
 #include "vulkan_game.h"
 #include "../../linux/include/modern_shadows.h"
+#include "../../linux/game/map_loading.h"
 
 static SDL_Window *window;
 static unsigned mask, cube;
+
+/* The standalone device has no map or loading screen. */
+void map_loading_cached_programs(long index, long count)
+{
+	(void)index;
+	(void)count;
+}
 
 static void close_window(void)
 {
@@ -235,6 +243,9 @@ static int local_shadows(void)
 
 	if (!world || !view || !mesh) return 1;
 	vulkan_upload(alpha, 0, 0, 1, 0, 2, 1, 1, 0, 0, 0, texels);
+	/* On Windows with NVIDIA, exhaust the frame's timestamp pool
+	several times before checking the visibility queries and pixels. */
+	for (i = 0; i < 500; i++) vulkan_shadow_face(world, i % 6, 1);
 	for (i = 0; i < 3; i++)
 	{
 		vulkan_shadow_face(i ? view : world, 4, 1);

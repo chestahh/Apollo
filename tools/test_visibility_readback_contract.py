@@ -16,7 +16,8 @@ ROOT = Path(__file__).resolve().parents[1]
                                              "reuse_pending", "no_flush", "no_unbind",
                                              "ignore_error", "wrong_order", "buffered",
                                              "early_buffer", "wrong_offset", "blocking_wait",
-                                             "early_fence", "unchecked_copy", "unchecked_wait"])
+                                             "early_fence", "unchecked_copy", "unchecked_wait",
+                                             "stale_flares"])
 def test_visibility_readback(tmp_path, negative_control):
     compiler = shutil.which("clang")
     if not compiler:
@@ -25,12 +26,16 @@ def test_visibility_readback(tmp_path, negative_control):
     code = source.split("/* ---------- visibility (occlusion) tests */", 1)[1]
     code = code.split("/* ---------- render and texture stage state */", 1)[0]
     read_code = "\n".join(function(source, name) for name in (
-        "visibility_fall_back_to_queries", "visibility_send_batch", "visibility_read_batch"))
+        "visibility_fall_back_to_queries", "visibility_send_batch", "visibility_read_batch",
+        "xgpu_draw_flare_visibility"))
     batch_type = structure(source, "visibility_batch")
     for forbidden in ("glFinish", "glWaitSync"):
         assert forbidden not in code + read_code
     buffered = negative_control in ("buffered", "early_buffer", "wrong_offset", "blocking_wait",
-                                    "early_fence", "unchecked_copy", "unchecked_wait", "no_flush")
+                                    "early_fence", "unchecked_copy", "unchecked_wait", "no_flush", "stale_flares")
+    if negative_control == "stale_flares":
+        reset = "glCopyNamedBufferSubData(device.flare_counter_buffer, device.flare_counter_buffer,"
+        read_code = mutated(read_code, reset, "if (count == VISIBILITY_TEST_SLOTS) " + reset)
     if negative_control == "early_buffer":
         read_code = mutated(read_code, "GLenum status = glClientWaitSync(batch->fence, GL_SYNC_FLUSH_COMMANDS_BIT, 0);",
                             "GLenum status = GL_ALREADY_SIGNALED;")
@@ -127,6 +132,8 @@ static struct {
     BOOL visibility_logging, visibility_unavailable;
     BOOL visibility_cpu_queries;
     GLuint visibility_buffer, flare_counter_buffer;
+    unsigned long flare_draw_count;
+    float flare_vertices[VISIBILITY_TEST_SLOTS][4][4];
     volatile GLuint *visibility_mapped;
     struct { unsigned long submitted, completed, samples, nonzero, maximum,
                            unavailable, dropped, failures; } visibility_stats;
@@ -222,6 +229,32 @@ static void glGetIntegerv(GLenum pname, GLint *value) {
 }
 static const char *vendor = "ATI Technologies Inc.";
 static GLuint mapped[VISIBILITY_BATCH_COUNT * VISIBILITY_TEST_SLOTS];
+static GLuint counters[2 * VISIBILITY_TEST_SLOTS];
+static int barrier;
+struct vertex_layout { int unused; };
+static struct vertex_array_entry { int unused; } flare_array;
+#define layout_attribute(...) ((void)0)
+#define vertex_array_get(layout) (&flare_array)
+#define stream_upload(data, size) 0
+#define state_vertex_array(...) ((void)0)
+#define state_vertex_buffer(...) ((void)0)
+#define glMemoryBarrier(bits) (barrier = 1)
+static void draw_sequential_quads(unsigned vertices) {
+    unsigned i;
+    assert(vertices == 4 * device.flare_draw_count);
+    for (i = 0; i < vertices / 4; i++) counters[i] += i + 1;
+    barrier = 0;
+}
+static void glCopyNamedBufferSubData(GLuint src, GLuint dst, GLintptr from, GLintptr to, GLsizeiptr bytes) {
+    assert(src == device.flare_counter_buffer && bytes == device.flare_draw_count * sizeof(GLuint));
+    if (dst == src) {
+        assert(from == VISIBILITY_TEST_SLOTS * sizeof(GLuint) && !to);
+        memcpy(counters, counters + VISIBILITY_TEST_SLOTS, bytes);
+    } else {
+        assert(barrier && dst == device.visibility_buffer && !from && to >= 0 && to + bytes <= sizeof(mapped));
+        memcpy((char *)mapped + to, counters, bytes);
+    }
+}
 static GLintptr offsets[1024];
 static unsigned copy_serial[1024];
 static unsigned buffer_calls, fence_count, deletes, copies;
@@ -232,10 +265,14 @@ static void glGenBuffers(GLsizei n, GLuint *buffer) {
     assert(n == 1);
     buffer_calls++; *buffer = device.visibility_buffer ? 124 : 123;
 }
-static void glBufferStorage(GLenum target, GLsizeiptr size, void *data, GLbitfield flags) {
+static void glBufferStorage(GLenum target, GLsizeiptr size, const void *data, GLbitfield flags) {
     if (target == GL_SHADER_STORAGE_BUFFER) {
-        assert(storage_buffer == 124 && size == VISIBILITY_TEST_SLOTS * sizeof(GLuint));
-        assert(!data && !flags); return;
+        unsigned i;
+        assert(storage_buffer == 124 && size == 2 * VISIBILITY_TEST_SLOTS * sizeof(GLuint));
+        assert(data && !flags);
+        memcpy(counters, data, size);
+        for (i = VISIBILITY_TEST_SLOTS; i < 2 * VISIBILITY_TEST_SLOTS; i++) assert(!counters[i]);
+        return;
     }
     assert(target == GL_QUERY_BUFFER && query_buffer == 123 && size == sizeof(mapped));
     assert(!data && flags == 15); buffer_calls++;
@@ -396,6 +433,17 @@ int main(void) {
     unsigned i, b, before;
     visibility_results_initialize();
     CHECK(device.visibility_cpu_queries && device.visibility_mapped == mapped && device.flare_counter_buffer);
+    device.visibility_batch = 1;
+    device.visibility_batches[1].count = VISIBILITY_TEST_SLOTS;
+    device.flare_draw_count = VISIBILITY_TEST_SLOTS;
+    xgpu_draw_flare_visibility();
+    CHECK(!device.flare_draw_count);
+    for (i = 0; i < VISIBILITY_TEST_SLOTS; i++) CHECK(mapped[VISIBILITY_TEST_SLOTS + i] == i + 1);
+    /* Reuse the counters for two flares after six other tests. */
+    device.flare_draw_count = 2;
+    xgpu_draw_flare_visibility();
+    CHECK(mapped[13] == 6 && mapped[14] == 1 && mapped[15] == 2);
+    memset(mapped, 0, sizeof(mapped));
     memset(&device, 0, sizeof(device));
     vendor = "NVIDIA Corporation";
     map_null = TRUE; visibility_results_initialize();
