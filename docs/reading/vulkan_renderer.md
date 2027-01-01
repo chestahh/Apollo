@@ -9,6 +9,8 @@ checks a [synthetic Soft receiver](#m2-textured-draw-and-soft-receiver)
 and [compares NV2A draws](#m3-offscreen-draw-comparisons) with the GL
 translators. The game defaults to OpenGL. See [M4 desktop integration](#m4-desktop-integration)
 for the experimental desktop build, comparisons and open checks.
+The [delivery order](#delivery-order) ends with a single integration
+branch for OpenCE in [M12](#m12-integrate-the-vulkan-milestones-for-opence).
 
 **Build a native Vulkan implementation behind the existing Xbox Direct3D 8
 interface.** Preserve draw order and reuse Apollo's interpretation of Xbox
@@ -1618,8 +1620,8 @@ Physical HDR output still needs a display check. The shader cache
 checks included cold, warm, disabled, damaged and incomplete data.
 
 On the RTX 5070 Ti the hidden presentation test ran with one through
-four frames in flight, resizing and switching present modes. A separate
-test cleared 500 shadow faces before the local visibility checks to
+four frames in flight, resizing and switching present modes. Its
+`--local` test clears 500 shadow faces before the visibility checks to
 exercise query reuse. The Linux i386 presentation check used Xvfb
 and llvmpipe with three frames in flight. Both ran with synchronisation
 validation. The software device cannot measure Linux GPU pacing.
@@ -2175,10 +2177,13 @@ review, tests, build changes, documentation and the frozen reference.
    [#4](https://github.com/chestahh/Apollo/pull/4) cover the initial
    work through M7. Continue with the separate M8–M11 PRs. Account
    for follow-up commits and changes already present in OpenCE.
-2. Bring across the Vulkan changes with their attribution. Inspect
-   merge resolutions individually. Apollo's history also contains
-   independent launcher changes. Exclude unrelated work and preserve
-   OpenCE changes made since each milestone.
+2. Keep a list of the source commits and where each change landed.
+   Use `git cherry-pick -x` for individual commits from the fork.
+   Inspect merge resolutions separately for fixes absent from those
+   commits. Exclude the independent launcher work in Apollo PRs
+   #5–#10. Preserve later OpenCE changes. Check the resulting file
+   list and diff against the recorded OpenCE base, including the
+   original M0 results.
 3. Review the complete diff against OpenCE `testing` using the current
    project guidance. Recheck every platform's renderer selection,
    fallback, menu and recovery paths. Repeat the visual comparisons
@@ -2190,7 +2195,9 @@ review, tests, build changes, documentation and the frozen reference.
    Publish the branch to Apollo and keep it available for review. Give
    the maintainer the base and head commits, comparison link, test
    evidence, before-and-after images, PR description and reviewer's
-   guide. The maintainer opens the single OpenCE PR.
+   guide. The maintainer opens the single OpenCE PR. Leave the branch
+   on Apollo for that PR. M12 ends at handoff, without a merge into
+   Apollo `testing` or a push to OpenCE.
 
 ### Build and rollback checks
 
