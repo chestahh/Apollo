@@ -24,6 +24,7 @@ struct widget_instance
 static struct { char const *key; char value[24]; char const *standard; int writes; } settings[] =
 {
 	{ "display.hdr", "true", "false" }, { "display.hdr_output", "true", "false" },
+	{ "display.renderer", "auto", "auto" },
 	{ "display.hdr_tone_mapping", "aces", "neutral" }, { "display.hdr_paper_white", "203", "0" },
 	{ "display.hdr_peak_brightness", "1000", "0" }, { "display.vsync", "true", "false" }, { "display.fov", "100", "0" },
 };
@@ -113,6 +114,7 @@ static void ui_widget_delete(struct widget_instance *widget)
 		widget->next->previous = widget->previous;
 	free(widget);
 }
+static wchar_t const *renderer_label;
 struct widget_instance *ui_widget_port_inject_row(struct widget_instance *source, struct widget_instance *before,
 	short vertical_offset, wchar_t const *label, wchar_t const *description, wchar_t const *const *values,
 	short value_count)
@@ -122,12 +124,15 @@ struct widget_instance *ui_widget_port_inject_row(struct widget_instance *source
 	if (!rows_left)
 		return NULL;
 	rows_left--;
+	if (value_count == 3 && !wcscmp(values[0], L"AUTO") && !wcscmp(values[1], L"VULKAN"))
+		renderer_label = label;
 	row = widget_new(source->parent, before, source->name, 0);
 	widget_new(row, NULL, "label", 1);
 	spinner = widget_new(row, NULL, "spinner", 2);
 	spinner->parameters.list.number_of_items = value_count;
 	return row;
 }
+#define HALO_VULKAN
 #include "video.inc"
 
 static struct widget_instance *screen, *list, *cancel, *ok, *defaults;
@@ -192,6 +197,27 @@ int main(int argc, char **argv)
 	ok = widget_new(bar, NULL, "button_ok", 1);
 	cancel = widget_new(bar, NULL, "button_cancel", 1);
 	CHECK(pc_menu_video_function(list, _halo_pc_function_video_init, &deleted) == TRUE, "Video Setup does not open");
+	if (!strncmp(case_name, "renderer", 8))
+	{
+		open_page(VIDEO_DISPLAY);
+		CHECK(renderer_label && !wcscmp(renderer_label, L"RENDERER:"), "unexpected renderer label");
+		CHECK(!strcmp(shown(V_RENDERER), "auto"), "replaced Auto with the active renderer");
+		choose(V_RENDERER, "vulkan");
+		choose(V_RENDERER, "opengl");
+		press(cancel);
+		CHECK(!writes && !applied && video_page == VIDEO_MAIN, "leaving Display saved a setting");
+		if (!strcmp(case_name, "renderer-cancel"))
+		{
+			press(cancel);
+			CHECK(!writes && !applied, "Cancel saved the renderer");
+		}
+		else
+		{
+			press(ok);
+			CHECK(writes == 1 && applied == 1 && !strcmp(SAVED("display.renderer"), "opengl"), "wrong renderer");
+		}
+		return 0;
+	}
 
 	/* the HDR page left with choices not saved: HDR off, another curve and Paper White */
 	open_page(VIDEO_HDR);

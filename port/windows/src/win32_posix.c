@@ -36,6 +36,60 @@ int crash_reporter_process(void);
 /* mcc_memory.c retains failures from before the log was available. */
 void mcc_memory_log_startup(void);
 
+#ifdef HALO_VULKAN
+static int log_open;
+
+int win32_stderr_is_halo_log(void)
+{
+	return log_open;
+}
+#endif
+
+/* restarting after a Vulkan error replaces halo.log. Keep the last
+complete report for one more launch, apart from this run's messages */
+static void open_game_log(const char *path)
+{
+#ifdef HALO_VULKAN
+	static const char fatal[] = "Vulkan fatal error: ", startup[] = "Vulkan startup failure: ";
+	char tail[16384], *report = NULL, *line, *end;
+	FILE *previous = fopen(path, "rb");
+
+	if (previous)
+	{
+		if (fseek(previous, 1 - (long)sizeof(tail), SEEK_END))
+			rewind(previous);
+		tail[fread(tail, 1, sizeof(tail) - 1, previous)] = 0;
+		fclose(previous);
+		/* (when a launcher takes stderr, the game appends reports
+		directly, without platform_log's prefix) */
+		for (line = tail; (line = strstr(line, "Vulkan ")) != NULL; line++)
+			if (!strncmp(line, fatal, sizeof(fatal) - 1) || !strncmp(line, startup, sizeof(startup) - 1))
+				report = line;
+		if (report)
+		{
+			end = strstr(report, "\nEnd of Vulkan report.");
+			if (end && end - report < 3072)
+				*end = 0;
+			else
+				report = NULL;
+		}
+	}
+#endif
+	if (!freopen(path, "wb", stderr))
+	{
+		/* (freopen closed stderr. Writing to a closed stream raises
+		the runtime's invalid parameter exception before the menu) */
+		freopen("NUL", "w", stderr);
+		return;
+	}
+	setvbuf(stderr, NULL, _IONBF, 0);
+#ifdef HALO_VULKAN
+	log_open = 1;
+	if (report)
+		fprintf(stderr, "Previous launch:\n%s\nCurrent launch:\n", report);
+#endif
+}
+
 /* The ASCII switch is visible to the constructors before main runs.
 The image path itself needs the wide command line. */
 int recomplauncher_preparing(void)
@@ -75,15 +129,13 @@ static void windows_startup(void)
 
 		if (recomplauncher_managed())
 		{
-			if (freopen("logs/halo.log", "w", stderr))
-				setvbuf(stderr, NULL, _IONBF, 0);
+			open_game_log("logs/halo.log");
 		}
 		else if (length && length < sizeof(path) && (slash = strrchr(path, '\\')) &&
 			(size_t)(slash + 1 - path) + sizeof("halo.log") <= sizeof(path))
 		{
 			strcpy(slash + 1, "halo.log");
-			if (freopen(path, "w", stderr))
-				setvbuf(stderr, NULL, _IONBF, 0);
+			open_game_log(path);
 		}
 	}
 	if (!crash_reporter_process())

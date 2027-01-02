@@ -375,7 +375,7 @@ def generate_windows_build(n: Writer, sln: Any) -> None:
         extra = " ".join(extra_cflags)
         objects: List[Path] = []
 
-        def add_object(source: Path, cflags: str) -> None:
+        def add_object(source: Path, cflags: str, generated=()) -> None:
             obj = obj_dir / source.with_suffix(".o")
             objects.append(obj)
             compiled = inline_export_wrapper(source)
@@ -383,7 +383,7 @@ def generate_windows_build(n: Writer, sln: Any) -> None:
                 outputs=obj,
                 rule="windows_cc",
                 inputs=compiled,
-                implicit=[*xdk_headers(), prefix_header, tags_header, source, *implicit_inputs],
+                implicit=[*xdk_headers(), prefix_header, tags_header, source, *implicit_inputs, *generated],
                 variables={"cflags": f"{cflags} {extra}"},
             )
 
@@ -413,7 +413,8 @@ def generate_windows_build(n: Writer, sln: Any) -> None:
                 flags += " " + updater_defines(getattr(sln, "port_release", False))
             add_object(source, flags)
         for source in sorted(Path(linux_config["game_sources"]).glob("*.c")):
-            add_object(source, game_cflags)
+            flags = " -DHALO_VULKAN" if shaders and source.name == "menu_functions.c" else ""
+            add_object(source, game_cflags + flags)
 
         linux_platform = Path(linux_config["platform_sources"])
         platform_cflags = " ".join([
@@ -440,7 +441,7 @@ def generate_windows_build(n: Writer, sln: Any) -> None:
             f"-I{quote_path(sdl_include)}",
         ])
         if shaders:
-            vulkan_game.objects(add_object, win32_cflags, platform_cflags)
+            vulkan_game.objects(add_object, win32_cflags, platform_cflags, BUILD)
         replaced = set(config.get("replaced_platform_sources", []))
         mbedtls_include = f"-I{MBEDTLS_DIR / 'include'}"
         for source in sorted(linux_platform.glob("*.c")):
@@ -457,6 +458,8 @@ def generate_windows_build(n: Writer, sln: Any) -> None:
                 add_object(source, f"{platform_cflags} {updater_defines(getattr(sln, 'port_release', False))}")
             else:
                 flags = vulkan_game.flags(source) if shaders else ""
+                if shaders and source.name == "sdl_platform.c":
+                    flags += " " + updater_defines(getattr(sln, "port_release", False))
                 add_object(source, platform_cflags + flags)
         miniupnpc_include = f"-I{MINIUPNPC_DIR / 'include'} -DMINIUPNP_STATICLIB"
         for source in sorted((PORT_DIR / "src").glob("*.c")):

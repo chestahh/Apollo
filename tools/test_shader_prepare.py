@@ -29,7 +29,7 @@ def checker(tmp_path_factory):
     return binary
 
 
-@pytest.mark.parametrize('case', ['disabled','ownership','cached','failed','allocation','invalid','bounds','toggle',
+@pytest.mark.parametrize('case', ['disabled','ownership','cached','live','failed','allocation','invalid','bounds','toggle',
     'malformed_length','malformed_hash','malformed_terminator','malformed_embedded_nul',
     'malformed_trailing','malformed_duplicate'])
 def test_recipes(checker, tmp_path, case):

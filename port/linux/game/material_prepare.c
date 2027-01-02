@@ -2,7 +2,6 @@
  * Descriptors supply sampler types without loading pixels or spending the
  * independent texture preparation budget. All state is local to this pass. */
 #include "cseries.h"
-#include "cseries/errors.h"
 #include "bitmaps/bitmap_group.h"
 #include "cache/cache_files.h"
 #include "math/real_math.h"
@@ -24,6 +23,30 @@
 #include <string.h>
 
 #ifndef HALO_GLES
+#include "game/game.h"
+#include "rasterizer/xbox/rasterizer_xbox_vertex_shaders.h"
+
+extern void platform_log(const char *format, ...);
+
+unsigned material_map_checksum(void)
+{
+    return cache_files_get_checksum() * 16777619u + tag_groups_checksum();
+}
+
+/* rasterizer_sun_glow_draw uses the billboard and convolution programs.
+   Leave the actual flare selection to the rasterizer. */
+int material_sun_glow_shaders(unsigned long *billboard, unsigned long *blur)
+{
+    struct tag_iterator iterator;
+    if (game_time_menu_scene() || !rasterizer_debug_options.draw_lens_flares ||
+        !rasterizer_debug_options.lens_flare_sun_glow_enabled) return FALSE;
+    tag_iterator_new(&iterator,'lens');
+    if (tag_iterator_next(&iterator)==NONE) return FALSE;
+    *billboard=vertex_shader_table[0x38].handle;
+    *blur=vertex_shader_table[0x26].handle;
+    return TRUE;
+}
+
 #define MATERIAL_PREPARE_LIMIT 512
 #define MATERIAL_BITMAP_LIMIT 4096
 #define MATERIAL_DRAW_LIMIT 8192
@@ -164,16 +187,15 @@ void material_prepare_map(void)
     long index;
     unsigned count=0,material_count=0,variant,completed_variants=0,total_variants=0;
     short saved_mode;
-    int shadows, ordinary;
-    if (config_server_mode_enabled() || config_boolean("debug.null_renderer")) return;
+    int shadows;
+    if (!map_loading_preparing_programs()) return;
     shadows = modern_shadows_prepare_loaded_map();
-    ordinary = config_boolean("display.shader_prepare");
-    if (!ordinary && !shadows) return;
+    if (render_materials_cached()) return;
     bitmaps=malloc(MATERIAL_BITMAP_LIMIT*sizeof(*bitmaps));
     if (!bitmaps) return;
     memset(bitmaps,0,MATERIAL_BITMAP_LIMIT*sizeof(*bitmaps));
-    if (!render_material_prepare_mode((shadows ? MATERIAL_PREPARE_SHADOWS : 0) |
-        (ordinary ? MATERIAL_PREPARE_STOCK : 0))) {free(bitmaps);bitmaps=NULL;return;}
+    if (!render_material_prepare_mode(MATERIAL_PREPARE_STOCK |
+        (shadows ? MATERIAL_PREPARE_SHADOWS : 0))) {free(bitmaps);bitmaps=NULL;return;}
     bitmap_count=0;
     prepared_draws=0;
     preparing=1;
@@ -221,23 +243,32 @@ void material_prepare_map(void)
     tag_iterator_new(&iterator,'shdr');
     while (material_count<MATERIAL_PREPARE_LIMIT && (index=tag_iterator_next(&iterator))!=NONE) {
         struct shader *shader=tag_get('shdr',index);
-        if (!shader || shader->base.type<3 || shader->base.type>6) continue;
-        if (!ordinary && shader->base.type > 4) continue;
+        if (!shader || shader->base.type<3 || shader->base.type>4) continue;
         materials[material_count++]=shader;
-        total_variants+=shader->base.type<=4 ? 24 : 18;
+        total_variants+=24;
     }
-    if (!ordinary) {
+    {
         unsigned extra=transparent_model_materials(materials+material_count,MATERIAL_PREPARE_LIMIT-material_count);
         material_count+=extra;
-        total_variants+=extra*12;
+        total_variants+=extra*18;
+    }
+    /* Model materials get first use of the budget. Fill any remaining
+       slots with transparent world materials. */
+    tag_iterator_new(&iterator,'shdr');
+    while (material_count<MATERIAL_PREPARE_LIMIT && (index=tag_iterator_next(&iterator))!=NONE) {
+        struct shader *shader=tag_get('shdr',index);
+        unsigned i;
+        if (!shader || (shader->base.type!=5 && shader->base.type!=6)) continue;
+        for (i=0;i<material_count;i++) if (materials[i]==shader) break;
+        if (i<material_count) continue;
+        materials[material_count++]=shader;
+        total_variants+=18;
     }
     while (count<material_count && prepared_draws<MATERIAL_DRAW_LIMIT) {
         struct shader *shader=materials[count++];
         unsigned variants=shader->base.type<=4 ? 24 : 18;
         static short const types[]={0,1,4,5,6,7};
-        /* The first six transparent variants use world vertex layouts. */
-        unsigned first=(!ordinary && shader->base.type>4) ? 6 : 0;
-        for (variant=first;variant<variants && prepared_draws<MATERIAL_DRAW_LIMIT;variant++) {
+        for (variant=0;variant<variants && prepared_draws<MATERIAL_DRAW_LIMIT;variant++) {
             unsigned choice=variant/3,fog=variant%3;
             vertices.type=shader->base.type<=4 ? types[2+choice/4] : types[choice];
             parameters.skinning.node_matrix_count=shader->base.type<=4 && (choice&1) ? 2 : 1;
@@ -259,12 +290,12 @@ void material_prepare_map(void)
                 rasterizer_transparent_geometry_group_draw(&transparent,TRUE);
             }
             completed_variants++;
-            if (shadows && map_loading_frame_due()) {
+            if (map_loading_frame_due()) {
                 int flags=render_material_prepare_set_draw_flags(0);
                 float fraction=MAX((float)completed_variants/total_variants,
                     (float)prepared_draws/MATERIAL_DRAW_LIMIT);
                 preparing=0;
-                map_loading_shadows(.25f + .10f*fraction);
+                render_material_prepare_progress(fraction, shadows);
                 preparing=1;
                 render_material_prepare_set_draw_flags(flags);
             }
@@ -276,7 +307,7 @@ void material_prepare_map(void)
     rasterizer_frame_statistics=saved_statistics;
     rasterizer_debug_options.statistics_mode=saved_mode;
     free(bitmaps);bitmaps=NULL;bitmap_count=0;
-    error(_error_silent,"shader preparation: selected %u materials in %u draw variants",count,prepared_draws);
+    platform_log("shader preparation: selected %u materials in %u draw variants",count,prepared_draws);
     prepared_draws=0;
 #endif
 }

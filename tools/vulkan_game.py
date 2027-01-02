@@ -6,6 +6,7 @@ from pathlib import Path
 import re
 from struct import pack, unpack
 import sys
+import zlib
 
 
 SOURCE = Path("port/tools/vulkan")
@@ -15,6 +16,40 @@ SUN = Path("port/linux/src/modern_sun_shader.inl")
 SPOTS = Path("port/linux/src/modern_spots_gl.inl")
 POST = Path("port/linux/src/xgpu_post.c")
 SMAA = Path("port/third_party/smaa/SMAA.hlsl")
+
+# The desktop updater installs at most 32 files. Ship one file and
+# compile its sizes and checksums into the matching executable.
+MODULES = {
+    "draw.vert": "vertex",
+    "draw.frag": "fragment",
+    "draw.depth.frag": "fragment_depth",
+    "draw.mask.frag": "coverage_fragment",
+    "draw.mask.depth.frag": "coverage_depth",
+    "draw.mask.surface.frag": "coverage_surface",
+    "draw.surface.frag": "surface_fragment",
+    "post.vert": "post_vertex",
+    "post.frag": "post_fragment",
+    "average.frag": "average_fragment",
+    "resolve.frag": "resolve_fragment",
+    "shadow.vert": "shadow_vertex",
+    "shadow.frag": "shadow_fragment",
+    "shadow.sky.frag": "sky_fragment",
+    "projector.vert": "projector_vertex",
+    "projector.frag": "projector_fragment",
+}
+
+
+def pack_shaders(folder):
+    data = bytearray()
+    entries = []
+    for name, module in MODULES.items():
+        code = (folder / (name + ".spv")).read_bytes()
+        if len(code) < 20 or len(code) % 4 or code[:4] != pack("<I", 0x07230203):
+            raise ValueError(f"Invalid SPIR-V module {name}")
+        entries.append(f'{{ "{name}.spv", &{module}, {len(code)}, 0x{zlib.crc32(code):08x}u }},\n')
+        data.extend(code)
+    (folder / "vulkan-shaders.bin").write_bytes(data)
+    (folder / "vulkan_shaders.inc").write_text("".join(entries), encoding="ascii")
 
 
 def shader_string(path, name):
@@ -37,7 +72,7 @@ def headers():
 
 
 def flags(source):
-    if source.name in ("memory_watch.c", "win32_memory_watch.c", "nv2a_psh.c"):
+    if source.name in ("memory_watch.c", "win32_memory_watch.c", "win32_posix.c", "nv2a_psh.c", "port_config.c"):
         return " -DHALO_VULKAN"
     if source.name in ("d3d8_gl.c", "modern_shadows_gl.c", "sdl_platform.c", "hud_hires.c", "text_hires.c",
                        "menu_files.c", "mcc_texture_bridge.c", "xbox_textures.c", "xgpu_texture_names.c"):
@@ -45,9 +80,10 @@ def flags(source):
     return ""
 
 
-def objects(add_object, native, platform, **options):
+def objects(add_object, native, platform, out, **options):
     native += headers()
-    add_object(DEVICE / "vulkan.c", native + FLAGS, **options)
+    add_object(DEVICE / "vulkan.c", native + FLAGS + f" -I{out.as_posix()}",
+               generated=[out / "vulkan_shaders.inc"], **options)
     add_object(SOURCE / "nv2a_draw.c", native + FLAGS, **options)
     add_object(SOURCE / "nv2a_geometry.c", platform + FLAGS)
 
@@ -73,8 +109,7 @@ def shaders(n, platform, out):
         "draw.mask.surface.frag": ("draw.frag", "-DMULTISAMPLE -DSURFACE_BLOOM"),
         "shadow.sky.frag": ("shadow.frag", "-DSKY_VISIBILITY"),
     }
-    for name in ("draw.vert", "draw.frag", "shadow.vert", "shadow.frag", "projector.vert", "projector.frag",
-                 "post.vert", "post.frag", "resolve.frag", "average.frag", *variants):
+    for name in MODULES:
         output = out / (name + ".spv")
         source, defines = variants.get(name, (name, ""))
         includes = []
@@ -98,7 +133,11 @@ def shaders(n, platform, out):
             includes.append(SOURCE / "projection.glsl")
         n.build(outputs=output, rule=rule, inputs=SOURCE / source, implicit=includes, variables={"defines": defines})
         outputs.append(output)
-    return outputs
+    package = out / "vulkan-shaders.bin"
+    n.rule(rule + "_pack", command="$python tools/vulkan_game.py $out")
+    n.build(outputs=package, implicit_outputs=[out / "vulkan_shaders.inc"], rule=rule + "_pack",
+            inputs=outputs, implicit=[Path("tools/vulkan_game.py")])
+    return [package]
 
 
 def tone_shader():
@@ -199,7 +238,9 @@ def post_shader():
     return result
 
 
-if __name__ == "__main__" and Path(sys.argv[1]).name == "post.glsl":
+if __name__ == "__main__" and Path(sys.argv[1]).name == "vulkan-shaders.bin":
+    pack_shaders(Path(sys.argv[1]).parent)
+elif __name__ == "__main__" and Path(sys.argv[1]).name == "post.glsl":
     Path(sys.argv[1]).write_text(post_shader())
 elif __name__ == "__main__" and Path(sys.argv[1]).name == "present.glsl":
     Path(sys.argv[1]).write_text(present_shader())

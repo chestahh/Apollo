@@ -151,6 +151,9 @@ int config_boolean(char const *name);
 int config_default(char const *name, char *text, unsigned int size);
 char const *config_string(char const *name);
 void platform_display_apply(void);
+#ifdef HALO_VULKAN
+int platform_renderer_save(char const *value);
+#endif
 int halo_hdr_calibration_available(void);
 int platform_ten_bit_color_offered(void);
 void halo_hdr_calibration_show(int pattern, int paper_white, int peak_brightness);
@@ -500,6 +503,10 @@ static boolean setting_write(char const *name, char const *value)
 	int grouped = lighting_menu_write(name, value);
 	if (grouped >= 0) return grouped;
 
+#ifdef HALO_VULKAN
+	if (!strcmp(name, "display.renderer"))
+		return platform_renderer_save(value);
+#endif
 	/* (DISCORD ACCOUNT's LINK: done, not written: the master's page opened
 	in the browser, or the account forgotten, player_link.c) */
 	if (!strcmp(name, "link.action"))
@@ -1925,6 +1932,11 @@ static void video_rows_show(struct widget_instance *list)
 
 	if (!setting || !resolution || !window_size)
 		return;
+#ifndef HALO_VULKAN
+	child = named(list, "op_renderer", 0);
+	if (child)
+		child->visible = FALSE;
+#endif
 	index = mode->parameters.list.selected_index;
 	shown = index >= 0 && index < setting->value_count && !strcmp(setting->values[index], "windowed") ?
 		window_size : resolution;

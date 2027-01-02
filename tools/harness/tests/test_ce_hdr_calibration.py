@@ -24,7 +24,7 @@ CONTROLS = {
     "any-list": (("list != ce_video_list", "list != ce_video_list && FALSE"), "frame"),
 }
 # The buttons, on the screen's whole code
-BUTTON_CASES = ["cancel", "defaults", "ok", "whole-screen", "no-memory"]
+BUTTON_CASES = ["cancel", "defaults", "ok", "whole-screen", "no-memory", "renderer", "renderer-cancel"]
 BUTTON_CONTROLS = {
     "cancel-keeps": (("if (video_page != VIDEO_CALIBRATION)\n\t\tvideo_capture(list);", "video_capture(list);"), "cancel"),
     "parent-forgotten": (("if (video_page != VIDEO_CALIBRATION)\n\t\tvideo_capture(list);",

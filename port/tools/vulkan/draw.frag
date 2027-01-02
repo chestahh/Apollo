@@ -529,14 +529,17 @@ void shade()
 #endif
 	reg[4] = diffuse;
 	reg[5] = specular;
-	/* Sample the material before the sun's per-fragment branches.
-	   Foliage alpha needs the original quad for its mip gradients. */
+	/* Keep foliage alpha ahead of the sun's per-fragment branches.
+	   Fetch detail and reflection textures afterwards so their samples
+	   need no registers during the shadow filters. */
 	sample_stage(0);
+#ifdef HALO_VULKAN
+	if (model_lights != 0) reg[4].rgb = model_lighting();
+#endif
 	sample_stage(1);
 	sample_stage(2);
 	sample_stage(3);
 #ifdef HALO_VULKAN
-	if (model_lights != 0) reg[4].rgb = model_lighting();
 	if ((receiver == 1 && !test_shadow) || receiver == 2)
 	{
 		vec3 delta = (texcoord[receiver].xyz - vec3(0.5)) * shadow_extent.x;

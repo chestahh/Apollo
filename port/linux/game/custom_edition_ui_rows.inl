@@ -154,34 +154,11 @@ static void ui_widget_port_description_extent(
 		ui_widget_port_description_extent(child, y, top, bottom);
 }
 
-/* port: a map's own list that has had rows injected into it (ui_widget_port_inject_row) is taller than its
-screen was made for, so its side description (the extended description, which the map placed below the rows
-it had) is drawn over the new rows. Each frame, while the list has injected rows, the description is moved
-down to just below the lowest row if it would overlap them. Lists with none are left as the map made them. */
-void ui_widget_port_description_clear(
-	struct widget_instance *list)
+static long ui_widget_port_rows_bottom(struct widget_instance *list, long base)
 {
-	struct widget_instance *description = list->parameters.list.extended_description;
 	struct widget_instance *row;
-	struct widget_instance *ancestor;
-	long base = 0;
 	long rows_bottom = NONE;
-	long top = 10000;
-	long bottom = -10000;
-	boolean injected = FALSE;
-	short slot;
 
-	if (!description)
-		return;
-	for (slot = 0; slot < PORT_MAXIMUM_ROWS; slot++)
-	{
-		if (ui_widget_port_rows[slot].row && ui_widget_port_rows[slot].row->parent == list)
-			injected = TRUE;
-	}
-	if (!injected)
-		return;
-	for (ancestor = list; ancestor; ancestor = ancestor->parent)
-		base += ancestor->vertical_offset;
 	for (row = list->child; row; row = row->next)
 	{
 		if (row->visible && row->type == _ui_widget_type_container)
@@ -193,6 +170,66 @@ void ui_widget_port_description_clear(
 				rows_bottom = row_bottom;
 		}
 	}
+	return rows_bottom;
+}
+
+/* A map's two-line text box cuts off longer descriptions even if the
+   widget moves up. Use the Display screen's three lines where they fit
+   between the visible rows and the bottom of the original box. */
+static void ui_widget_port_description_bounds(struct widget_instance *widget, rectangle2d *bounds, long base)
+{
+	short index = widget->parameters.text_box.string_list_index;
+	struct widget_instance *list;
+	wchar_t const *text;
+	long bottom, top;
+	short lines = 1;
+
+	if (!(index & 1))
+		return;
+	text = ui_widget_port_row_text(index);
+	if (!text)
+		return;
+	list = ui_widget_port_rows[(index - PORT_ROW_TEXT_BASE) / 2].row->parent;
+	if (!list || list->parameters.list.extended_description != widget)
+		return;
+	for (; *text; text++)
+		if (*text == L'\n')
+			lines++;
+	if (lines < 3)
+		return;
+	bottom = ui_widget_port_rows_bottom(list, base);
+	if (bottom == NONE)
+		return;
+	top = MAX(bottom + 8, MIN(base + 312, bounds->y1 - 66));
+	if (top < bounds->y0)
+		bounds->y0 = (short)top;
+}
+
+/* Keep the description below the extra rows. Leave lists with only the
+   map's own rows as they were. */
+void ui_widget_port_description_clear(
+	struct widget_instance *list)
+{
+	struct widget_instance *description = list->parameters.list.extended_description;
+	struct widget_instance *ancestor;
+	long base = 0;
+	long rows_bottom;
+	long top = 10000;
+	long bottom = -10000;
+	short slot;
+
+	if (!description)
+		return;
+	for (slot = 0; slot < PORT_MAXIMUM_ROWS; slot++)
+	{
+		if (ui_widget_port_rows[slot].row && ui_widget_port_rows[slot].row->parent == list)
+			break;
+	}
+	if (slot == PORT_MAXIMUM_ROWS)
+		return;
+	for (ancestor = list; ancestor; ancestor = ancestor->parent)
+		base += ancestor->vertical_offset;
+	rows_bottom = ui_widget_port_rows_bottom(list, base);
 	description->vertical_offset = 0;
 	ui_widget_port_description_extent(description, base, &top, &bottom);
 	if (rows_bottom != NONE && top < rows_bottom + 8)

@@ -659,7 +659,7 @@ int platform_display_resolutions(long *widths, long *heights, int maximum);
 int platform_window_sizes(long *widths, long *heights, int maximum);
 
 #define VIDEO_MAX 64
-#define VIDEO_CHOICES 38
+#define VIDEO_CHOICES 39
 enum
 {
 	VIDEO_MAIN,
@@ -679,7 +679,7 @@ enum
 	V_MODE, V_RESOLUTION, V_WINDOW, V_SCALING, V_VSYNC, V_FPS, V_SMOOTH, V_MENUS, V_MENU_STYLE, V_THUMBNAIL_STYLE,
 	V_SHOW_FPS, V_HUD, V_TEXT, V_WIDE, V_AA, V_TEXFILTER, V_SHADOW, V_PPL, V_MODEL, V_DRAW, V_DITHER,
 	V_FOV, V_RETICLE, V_VMFOV, V_VIEWMODELS, V_PASSENGER, V_ARMSHIELD, V_SHIELDLOOK, V_LEGS,
-	V_OVERSHIELD, V_GLOW, V_GLOWINT, V_DEPTH, V_HDR, V_HDRDISPLAY, V_TONE, V_PAPER, V_PEAK
+	V_OVERSHIELD, V_GLOW, V_GLOWINT, V_RENDERER, V_DEPTH, V_HDR, V_HDRDISPLAY, V_TONE, V_PAPER, V_PEAK
 };
 
 static struct settings_row const video_rows[VIDEO_CHOICES] =
@@ -747,6 +747,8 @@ static struct settings_row const video_rows[VIDEO_CHOICES] =
 		L"Shields light their surroundings as they flare.\r\nOnline: the host's choice.", VIDEO_EFFECTS },
 	{ "display.shield_glow_intensity", L"GLOW INTENSITY:",
 		L"Light Show: three times as far, at full from a\r\nthird of the flare. Online: the host's choice.", VIDEO_EFFECTS },
+	{ "display.renderer", L"RENDERER:",
+		L"What renderer the game uses. Auto is Vulkan\r\nin most cases. If your device doesn't support\r\nVulkan, Auto will fall back to OpenGL.", VIDEO_DISPLAY },
 	{ "display.color_depth", L"COLOR DEPTH:",
 		L"10-bit draws smoother skies, fog and glows on a\r\n10-bit display. From the next start.", VIDEO_DISPLAY },
 	{ "display.hdr", L"HDR:",
@@ -968,6 +970,7 @@ static void video_choices_read(void)
 	video_choice_list(&video_choices[V_OVERSHIELD], on_off);
 	video_choice_list(&video_choices[V_GLOW], on_off);
 	video_choice_list(&video_choices[V_GLOWINT], "DEFAULT:default;LIGHT SHOW:light_show");
+	video_choice_list(&video_choices[V_RENDERER], "AUTO:auto;VULKAN:vulkan;OPENGL:opengl");
 	video_choice_list(&video_choices[V_DEPTH], "8-BIT:8;10-BIT:10");
 	video_choice_list(&video_choices[V_HDR], on_off);
 	video_choice_list(&video_choices[V_HDRDISPLAY], on_off);
@@ -1115,10 +1118,14 @@ static boolean video_build(struct widget_instance *list, short page, short focus
 #endif
 		if (choice == V_DEPTH && !video_choices[V_DEPTH].value && !platform_ten_bit_color_offered())
 			continue;
+#ifndef HALO_VULKAN
+		if (choice == V_RENDERER)
+			continue;
+#endif
 		places[choice] = nth;
 		row = ui_widget_port_inject_row(&video_template, bar, (short)(73 + (page == VIDEO_DISPLAY ? 23 : 30) * nth),
-			video_rows[choice].label, video_rows[choice].help, video_choices[choice].pointers,
-			video_choices[choice].count);
+			video_rows[choice].label, video_rows[choice].help,
+			video_choices[choice].pointers, video_choices[choice].count);
 		if (!row)
 			goto failed;
 		nth++;

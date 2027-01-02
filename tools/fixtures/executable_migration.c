@@ -34,6 +34,8 @@ int main(void)
 	write_file(STAGED(UPDATE_GAME), 'B');
 	assert(!updater_replace_files(names, 1, error, sizeof(error)));
 	assert(!updater_replace_files(names + 1, 1, error, sizeof(error)));
+	assert(!updater_replace_files(names, 2, error, sizeof(error)));
+	assert(strstr(error, "vulkan-shaders.bin"));
 	assert(!updater_replace_files(names, 3, error, sizeof(error)));
 	assert(contents(STAGED(UPDATE_GAME)) == 'B');
 
@@ -46,6 +48,8 @@ int main(void)
 	assert(zip_name_allowed("recomplauncher.json"));
 	write_file("recomplauncher.json", 'M');
 	write_file(STAGED("recomplauncher.json"), 'N');
+	write_file("vulkan-shaders.bin", 'O');
+	write_file(STAGED("vulkan-shaders.bin"), 'P');
 	write_file(UPDATE_GAME, 'G');
 #ifndef _WIN32
 	assert(!chmod(UPDATE_LAUNCHER, 0644));
@@ -56,6 +60,7 @@ int main(void)
 	assert(strstr(error, "could not start " UPDATE_GAME));
 	assert(contents(UPDATE_GAME) == 'G');
 	assert(contents("recomplauncher.json") == 'M');
+	assert(contents("vulkan-shaders.bin") == 'O');
 	assert(contents(UPDATE_LAUNCHER) == 'A');
 
 #ifndef _WIN32
@@ -72,6 +77,8 @@ int main(void)
 	assert(contents(UPDATE_LAUNCHER) == 'L');
 	assert(contents("recomplauncher.json") == 'N');
 	assert(contents("recomplauncher.json.old") == 'M');
+	assert(contents("vulkan-shaders.bin.old") == 'O');
+	assert(contents("vulkan-shaders.bin") == 'P');
 	assert(contents(UPDATE_GAME ".old") == 'G');
 	assert(contents(UPDATE_LAUNCHER ".old") == 'A');
 #ifndef _WIN32
@@ -79,6 +86,8 @@ int main(void)
 #endif
 	updater_clean_up();
 	assert(contents("recomplauncher.json.old") == EOF);
+	assert(contents("vulkan-shaders.bin.old") == EOF);
+	assert(contents("vulkan-shaders.bin") == 'P');
 	assert(contents("recomplauncher.json") == 'N');
 	assert(contents("config.toml") == 'C');
 	assert(contents("profile.sav") == 'S');

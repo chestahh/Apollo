@@ -328,25 +328,24 @@ def effects(graph, build, scratch, vulkan):
                              for stage in ("TRANSFER", "COLOR_ATTACHMENT_OUTPUT")),
                            ("if (present_thread && !vsync", "capture_window_vk();\n"
                             "\tif (!snapshot_count && present_thread && !vsync", 1),
-                           ("if (statistics && ++presents", "save_snapshots();\n\tif (statistics && ++presents", 1))
-    else:
-        extract = "bloom_draw(extract, source_texture, post.bloom_framebuffers[_bloom_highlights],"
-        combine = "/* HDR combines these two textures"
-        graph = instrument(graph, build, scratch, "port/linux/src/xgpu_post.c",
-                           ('#include "xgpu.h"', '#include "xgpu.h"\nextern void capture_post_gl('
-                            'const char *, GLuint, unsigned, unsigned, GLenum);', 1),
-                           (extract, 'if (surface) capture_post_gl("mask", surface_bloom.texture, surface_bloom.width, '
-                            'surface_bloom.height, GL_R8);\n'
-                            'capture_post_gl("scene", post.bloom_textures[_bloom_scene], across, down, format);\n'
-                            + extract, 1),
-                           ("glViewport(0, 0, wide_width, wide_height);\n\tbloom_draw(_post_program_bloom_downsample, "
-                            "post.bloom_textures[_bloom_highlights]", 'capture_post_gl("extract", '
-                            'post.bloom_textures[_bloom_highlights], across, down, format);\n'
-                            'glViewport(0, 0, wide_width, wide_height);\n\tbloom_draw(_post_program_bloom_downsample, '
-                            'post.bloom_textures[_bloom_highlights]', 1),
-                           (combine, 'capture_post_gl("near", post.bloom_textures[_bloom_highlights], across, down, format);\n'
-                            'capture_post_gl("wide", post.bloom_textures[_bloom_wide], wide_width, wide_height, format);\n'
-                            + combine, 1))
+                           ("presents++;", "save_snapshots();\n\tpresents++;", 1))
+    extract = "bloom_draw(extract, source_texture, post.bloom_framebuffers[_bloom_highlights],"
+    combine = "/* HDR combines these two textures"
+    graph = instrument(graph, build, scratch, "port/linux/src/xgpu_post.c",
+                       ('#include "xgpu.h"', '#include "xgpu.h"\nextern void capture_post_gl('
+                        'const char *, GLuint, unsigned, unsigned, GLenum);', 1),
+                       (extract, 'if (surface) capture_post_gl("mask", surface_bloom.texture, surface_bloom.width, '
+                        'surface_bloom.height, GL_R8);\n'
+                        'capture_post_gl("scene", post.bloom_textures[_bloom_scene], across, down, format);\n'
+                        + extract, 1),
+                       ("glViewport(0, 0, wide_width, wide_height);\n\tbloom_draw(_post_program_bloom_downsample, "
+                        "post.bloom_textures[_bloom_highlights]", 'capture_post_gl("extract", '
+                        'post.bloom_textures[_bloom_highlights], across, down, format);\n'
+                        'glViewport(0, 0, wide_width, wide_height);\n\tbloom_draw(_post_program_bloom_downsample, '
+                        'post.bloom_textures[_bloom_highlights]', 1),
+                       (combine, 'capture_post_gl("near", post.bloom_textures[_bloom_highlights], across, down, format);\n'
+                        'capture_post_gl("wide", post.bloom_textures[_bloom_wide], wide_width, wide_height, format);\n'
+                        + combine, 1))
     return graph
 
 
@@ -363,10 +362,7 @@ def main():
     output = Path("build/vulkan") / (platform + ("-vk" if vulkan else "-gl") + suffix)
     output.mkdir(parents=True, exist_ok=True)
     exe = "OpenCE.exe" if windows else "opence"
-    shaders = ["draw.vert.spv", "draw.frag.spv", "draw.depth.frag.spv", "shadow.vert.spv",
-               "shadow.frag.spv", "shadow.sky.frag.spv", "projector.vert.spv", "projector.frag.spv",
-               "post.vert.spv", "post.frag.spv", "draw.surface.frag.spv", "resolve.frag.spv", "average.frag.spv",
-               "draw.mask.frag.spv", "draw.mask.depth.frag.spv", "draw.mask.surface.frag.spv"] if vulkan else []
+    shaders = ["vulkan-shaders.bin"] if vulkan else []
     with TemporaryDirectory(dir=output) as tmp:
         scratch = Path(tmp).resolve().relative_to(Path.cwd())
         graph = instrument(graph, build, scratch, "source/math/random_math.c",
@@ -388,8 +384,14 @@ def main():
                            ("perform_filesystem_initialization();",
                             "perform_filesystem_initialization();\n\t\tui_widget_port_wait_for_profiles();", 1))
         graph = instrument(graph, build, scratch, "source/interface/progress_bar.c",
+                           ("loading_widescreen_begin();", 'platform_log("capture bar begin");\n\tloading_widescreen_begin();', 1),
+                           ("progress_bar_mode.active= FALSE;\n\tSetThreadPriority",
+                            'platform_log("capture bar end");\n\tprogress_bar_mode.active= FALSE;\n\tSetThreadPriority', 1),
+                           ("if (!global_d3d_device) return 0;",
+                            'if (!global_d3d_device) return 0;\n    platform_log("capture bar %.5f", progress);', 1),
                            ("last_t= progress;", "progress= 0.5f;\n\tlast_t= progress;", 1),
-                           ("current_time= GetTickCount();", "current_time= 10000;", 1))
+                           ("current_time= GetTickCount();", "current_time= 10000;", 1),
+                           prefix="extern void platform_log(const char *, ...);\n")
         # Finish profile enumeration before the first menu tick. Keep the
         # Xbox menu shortcut visible when the two drivers load at different speeds.
         graph = instrument(graph, build, scratch, "port/linux/game/menu_switch.c",
@@ -402,9 +404,8 @@ def main():
             source = Path(__file__).with_name("capture_effects.inl").read_text(encoding="utf-8")
             write = "static void write_screenshot(struct render_target_entry *target)"
             changes.append((write, source + "\n" + write, 1))
-            if not vulkan:
-                bind = "glBindFramebuffer(GL_READ_FRAMEBUFFER, 0);"
-                changes.append((bind, bind + "\n\t\tcapture_window_gl(window_width, window_height);", 1))
+            bind = "glBindFramebuffer(GL_READ_FRAMEBUFFER, 0);"
+            changes.append((bind, bind + "\n\t\tcapture_window_gl(window_width, window_height);", 1))
             capture = capture.replace("screenshot_every = 0;", "capture_visibility(tick);\n"
                                       '        screenshot_every = getenv("HALO_CAPTURE_CYCLE") && capture_settings(tick);')
         graph = instrument(graph, build, scratch, "port/linux/src/d3d8_gl.c", *changes, (hook, capture, 1))

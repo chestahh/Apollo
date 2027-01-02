@@ -19,6 +19,7 @@ static const struct config_setting config_settings[] =
 {
 	{ "display.vsync", _config_boolean, "true", NULL, _environment_value, _platform_all, "" },
 	{ "server.rotation", _config_string, "\"\"", NULL, _environment_value, _platform_all, "" },
+	{ "display.renderer", _config_string, "\"auto\"", NULL, _environment_value, _platform_desktop, "" },
 };
 #define NUMBER_OF_CONFIG_SETTINGS (sizeof(config_settings) / sizeof(config_settings[0]))
 
@@ -32,6 +33,7 @@ of those by a run that only answers its command line */
 static char *file_text;
 static int file_writes;
 static int answering_writes;
+static int read_only;
 
 static long config_setting_index(const char *name);
 
@@ -56,6 +58,8 @@ static char *config_read_file(const char *path, size_t *size)
 static int config_write_file(const char *path, const char *text)
 {
 	(void)path;
+	if (read_only)
+		return 0;
 	free(file_text);
 	file_text = strdup(text);
 	file_writes++;
@@ -63,6 +67,7 @@ static int config_write_file(const char *path, const char *text)
 	return 1;
 }
 
+#define HALO_VULKAN
 #include "under_test.inc"
 
 /* the file's line for the key, NULL if none */
@@ -89,6 +94,15 @@ int main(int argc, char **argv)
 
 	file_text = strdup("[display]\nvsync = true\n\n[server]\nrotation = \"bloodgulch\"\n");
 	config_values[1].string = strdup("bloodgulch");
+	CASE("renderer-read-only")
+	{
+		CHECK(config_write("display.renderer", "vulkan"), "could not save the initial choice");
+		read_only = 1;
+		CHECK(!config_write("display.renderer", "opengl"), "read-only file accepted a write");
+		CHECK(!strcmp(config_value("display.renderer", _config_string)->string, "vulkan"), "showed an unsaved choice");
+		CHECK(file_writes == 1 && strstr(file_text, "renderer = \"vulkan\""), "changed the saved choice");
+		return 0;
+	}
 	/* a rotation as long as one may be, with quotes, backslashes and control
 	characters escaped */
 	CASE("long-string")

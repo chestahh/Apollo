@@ -45,8 +45,10 @@ ROOT = Path(__file__).resolve().parent.parent
 OUTPUTS = {
     # (and the SDL3 the portable build brings, tools/linux_build.py, with its
     # zlib license, as the release carries the other libraries')
-    "linux": ["build/linux/opence", "build/linux/halo", "build/linux/libSDL3.so.0", "build/linux/SDL3-LICENSE.txt"],
-    "windows": ["build/windows/OpenCE.exe", "build/windows/halo.exe", "build/windows/SDL3.dll"],
+    "linux": ["build/linux/opence", "build/linux/halo", "build/linux/libSDL3.so.0", "build/linux/SDL3-LICENSE.txt",
+              "build/linux/vulkan-shaders.bin"],
+    "windows": ["build/windows/OpenCE.exe", "build/windows/halo.exe", "build/windows/SDL3.dll",
+                "build/windows/vulkan-shaders.bin"],
     "android": [],  # the APK, below
     "web": [],  # the site, below
 }
@@ -91,6 +93,8 @@ def main() -> int:
 
     android = "on" if args.platform == "android" else "off"
     configure = [sys.executable, "configure.py", "--portable", f"--android={android}"]
+    if args.platform in ("windows", "linux"):
+        configure.append("--vulkan")
     if args.config == "release":
         configure.append("--release")
     else:

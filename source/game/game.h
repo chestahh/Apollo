@@ -133,6 +133,7 @@ void game_initialize(
 	void);
 void game_dispose(void);
 void game_precache_new_map(char *map_name, boolean blocking);
+void game_precache_ui_map(char *map_name); /* port: return to the menu without a gameplay loading screen */
 boolean game_map_loading_in_progress(real *progress);
 void game_unload(
 	void);

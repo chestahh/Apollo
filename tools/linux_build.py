@@ -597,7 +597,7 @@ def generate_linux_build(n: Writer, sln: Any) -> None:
         posix_extra = " ".join(flag for flag in extra_cflags if not flag.startswith("-flto"))
         objects: List[Path] = []
 
-        def add_object(source: Path, cflags: str, posix: bool = False) -> None:
+        def add_object(source: Path, cflags: str, posix: bool = False, generated=()) -> None:
             obj = obj_dir / source.with_suffix(".o")
             objects.append(obj)
             n.build(
@@ -607,7 +607,7 @@ def generate_linux_build(n: Writer, sln: Any) -> None:
                 # (the SDK declarations are system headers, which the depfile
                 # leaves out)
                 implicit=[*xdk_headers(), prefix_header, semantics_header, platform_semantics_header,
-                          *sysroot_inputs, *implicit_inputs],
+                          *sysroot_inputs, *implicit_inputs, *generated],
                 variables={"cflags": f"{cflags} {posix_extra if posix else extra}"},
             )
 
@@ -632,7 +632,8 @@ def generate_linux_build(n: Writer, sln: Any) -> None:
         # Port-specific units that must see the game exactly as its own
         # sources do (port/linux/game).
         for source in sorted(Path(config["game_sources"]).glob("*.c")):
-            add_object(source, game_cflags)
+            flags = " -DHALO_VULKAN" if shaders and source.name == "menu_functions.c" else ""
+            add_object(source, game_cflags + flags)
 
         platform_dir = Path(config["platform_sources"])
         platform_cflags = " ".join([
@@ -648,7 +649,7 @@ def generate_linux_build(n: Writer, sln: Any) -> None:
         ])
         posix_cflags = " ".join(POSIX_FLAGS + target + [f"-I{platform_dir}"])
         if shaders:
-            vulkan_game.objects(add_object, posix_cflags, platform_cflags, posix=True)
+            vulkan_game.objects(add_object, posix_cflags, platform_cflags, build_dir, posix=True)
         # (with Mbed TLS's own locks, as built from its unchanged config by
         # these defines: on Linux the self-updater's thread (posix_update.c)
         # and internet play's (posix_dtls.c) both use it, and two threads
@@ -668,6 +669,8 @@ def generate_linux_build(n: Writer, sln: Any) -> None:
                 add_object(source, f"{platform_cflags} {updater_defines(getattr(sln, 'port_release', False))}")
             else:
                 flags = vulkan_game.flags(source) if shaders else ""
+                if shaders and source.name == "sdl_platform.c":
+                    flags += " " + updater_defines(getattr(sln, "port_release", False))
                 add_object(source, platform_cflags + flags)
         for source in embedded_assets:
             add_object(source, platform_cflags)

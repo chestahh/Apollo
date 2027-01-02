@@ -5776,6 +5776,9 @@ static void widget_instance_render_text_box(
 	bounds.y0 += offset.y;
 	bounds.x0 += definition->horizontal_offset;
 	bounds.y0 += definition->vertical_offset;
+	/* port: room for three lines of help on a Custom Edition settings screen */
+	if (widget->parameters.text_box.string_list_index >= PORT_ROW_TEXT_BASE && custom_edition_menu_widget(widget))
+		ui_widget_port_description_bounds(widget, &bounds, offset.y - widget->vertical_offset);
 	if (focus)
 	{
 		color = get_ui_argb_white();

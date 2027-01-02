@@ -132,7 +132,7 @@ if not is_windows():
         "folder with `Include` and `Lib`, each with a versioned folder (default: WindowsSdkDir)",
     )
 
-parser.add_argument("--vulkan", action="store_true", help="build the experimental desktop Vulkan renderer")
+parser.add_argument("--vulkan", action="store_true", help="build the desktop Vulkan renderer alongside OpenGL")
 args = parser.parse_args()
 try:
     check_profile_options(args.profile, args.pgo)

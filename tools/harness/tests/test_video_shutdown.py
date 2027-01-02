@@ -7,7 +7,7 @@ import pytest
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 from harness import CHECK_FAILED, build, function, mutated, read, run  # noqa: E402
 
-CASES = ["shutdown", "no-context", "other-thread", "no-window"]
+CASES = ["shutdown", "no-context", "other-thread", "no-window", "restart", "launch-failed"]
 CONTROLS = {
     "skip-window": ("\tSDL_DestroyWindow(platform_window);\n", "", "shutdown"),
     "skip-context": ("\t\tSDL_GL_DestroyContext(platform_gl_context);\n", "", "shutdown"),

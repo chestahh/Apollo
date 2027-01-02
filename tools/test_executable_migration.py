@@ -4,12 +4,14 @@ import json
 import os
 from pathlib import Path
 import shutil
+import struct
 import subprocess
 import sys
+import zlib
 
 import pytest
 
-from tools import ci_build, symbolize_crash
+from tools import ci_build, symbolize_crash, vulkan_game
 from tools.harness import constant, function, read
 
 
@@ -23,7 +25,29 @@ WINDOWS = sys.platform == "win32"
 ])
 def test_desktop_release_contains_both_entry_points(platform, game, legacy):
     files = {Path(name).name for name in ci_build.OUTPUTS[platform]}
-    assert {game, legacy} <= files
+    assert {game, legacy, "vulkan-shaders.bin"} <= files
+
+
+def test_shader_package(tmp_path):
+    """Each module starts where the previous one's checked bytes end."""
+    expected = bytearray()
+    entries = []
+    for index, (name, module) in enumerate(vulkan_game.MODULES.items()):
+        data = struct.pack("<5I", 0x07230203, 0x00010600, 0, 1, 0) + bytes(4 * index)
+        (tmp_path / (name + ".spv")).write_bytes(data)
+        expected.extend(data)
+        entries.append(f'{{ "{name}.spv", &{module}, {len(data)}, 0x{zlib.crc32(data):08x}u }},')
+    vulkan_game.pack_shaders(tmp_path)
+    assert (tmp_path / "vulkan-shaders.bin").read_bytes() == expected
+    assert (tmp_path / "vulkan_shaders.inc").read_text().splitlines() == entries
+    module = tmp_path / "draw.frag.spv"
+    for invalid in (b"", bytes(20), struct.pack("<I", 0x07230203) + bytes(17)):
+        module.write_bytes(invalid)
+        with pytest.raises(ValueError, match="draw.frag"):
+            vulkan_game.pack_shaders(tmp_path)
+    module.unlink()
+    with pytest.raises(FileNotFoundError):
+        vulkan_game.pack_shaders(tmp_path)
 
 
 @pytest.mark.parametrize("config", ["debug", "release"])
@@ -34,6 +58,8 @@ def test_desktop_package(config):
         pytest.skip("needs the staged desktop build")
     files = {path.name for path in folder.iterdir() if path.is_file()}
     assert len(files) <= constant(read("port/linux/src/updater.c"), "MAXIMUM_UPDATE_FILES")
+    assert (folder / "vulkan-shaders.bin").stat().st_size > 0
+    assert not any(name.endswith(".spv") for name in files)
     assert not {"config.toml", "saves", "maps"} & {path.name for path in folder.iterdir()}
     manifest = folder / "recomplauncher.json"
     assert manifest.read_bytes() == (ROOT / manifest.name).read_bytes()
@@ -165,7 +191,8 @@ static int updater_unpack(const char *zip, char names[][256], int *count, char *
     strcpy(names[0], UPDATE_GAME);
     strcpy(names[1], UPDATE_LAUNCHER);
     strcpy(names[2], "recomplauncher.json");
-    *count = 3;
+    strcpy(names[3], "vulkan-shaders.bin");
+    *count = 4;
     return 1;
 }
 ''',

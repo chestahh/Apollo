@@ -135,6 +135,13 @@ static const struct config_setting config_settings[] =
 		"With vsync off, the most frames a second: 0 for twice the display's\n"
 		"refresh rate, -1 for no limit (which can hang some Intel graphics)." },
 #if !defined(HALO_ANDROID) && !defined(HALO_WEB)
+#ifdef HALO_VULKAN
+	{ "display.renderer", _config_string, "\"auto\"", "HALO_RENDERER", _environment_value, _platform_desktop,
+		"Renderer after a restart. \"auto\" selects OpenGL only if Vulkan is unsupported.\n"
+		"Choose \"opengl\" or \"vulkan\" to request one directly." },
+	{ "display.vulkan_notice_shown", _config_boolean, "false", "HALO_VULKAN_NOTICE_SHOWN", _environment_value,
+		_platform_desktop, "Whether Auto has already shown the notice about using OpenGL on this device." },
+#endif
 	{ "display.nvidia_threading", _config_string, "\"on\"", "HALO_NVIDIA_THREADING", _environment_value,
 		_platform_desktop,
 		"NVIDIA OpenGL threaded optimisation after a restart. \"on\" requests threading\n"
@@ -343,13 +350,8 @@ static const struct config_setting config_settings[] =
 		"\"Connection problem\" when the host has sent nothing for two seconds;\n"
 		"the scoreboard's pings in the same colours, as this machine times them." },
 	{ "display.shader_cache", _config_boolean, "true", "HALO_SHADER_CACHE", _environment_value, _platform_desktop,
-		"Keep the GPU programs the game links under the save root (shader_cache),\n"
-		"and load them from there next time instead of linking them again, which\n"
-		"stalls a frame on some drivers; false links each every run." },
-	{ "display.shader_prepare", _config_boolean, "false", "HALO_SHADER_PREPARE", _environment_value, _platform_desktop,
-		"Prepare observed shader pairs and bounded opaque/transparent material\n"
-		"variants while loading. Uses recipe files in shader_cache and can\n"
-		"extend loading. Effects outside this pass still prepare on first use." },
+		"Keep OpenGL programs or Vulkan pipeline cache data in shader_cache\n"
+		"under the save root to reduce stalls when an effect first appears." },
 	{ "display.mcc_texture_prepare_mb", _config_integer, "0", "HALO_MCC_TEXTURE_PREPARE_MB", _environment_value, _platform_desktop,
 		"MCC only: prepare large non-paletted textures during loading, within\n"
 		"this estimated GPU memory budget in MiB (0 disables, maximum 512).\n"
@@ -2456,6 +2458,9 @@ static const struct
 	const char *otherwise;
 } config_words[] =
 {
+#ifdef HALO_VULKAN
+	{ "display.renderer", { "auto", "vulkan", "opengl", NULL }, "Auto" },
+#endif
 	{ "display.mode", { "", "fullscreen", "borderless", "windowed", NULL }, "display.fullscreen's" },
 	{ "display.resolution_scaling", { "native", "75%", "50%", "25%", "original", NULL }, NULL },
 	{ "display.decal_projection", { "classic", "basic", "advanced", NULL }, "classic" },
@@ -3064,6 +3069,9 @@ int config_write(const char *name, const char *value)
 	char *text, *line_text;
 	const char *line;
 	int written = 0, in_section = 0, succeeded;
+#ifdef HALO_VULKAN
+	char *previous_renderer = NULL;
+#endif
 
 	/* (a string as long as a server's rotation, server_rotation.h's
 	SERVER_ROTATION_MAXIMUM_TEXT; any other value is a word or a number) */
@@ -3081,6 +3089,12 @@ int config_write(const char *name, const char *value)
 	/* (the file read first, as the other settings are) */
 	config_value(name, config_settings[index].type);
 	pthread_mutex_lock(&config_lock);
+#ifdef HALO_VULKAN
+	/* Video Setup shows the choice for the next launch. A failed save
+	   must leave that choice alone. */
+	if (!strcmp(name, "display.renderer"))
+		previous_renderer = config_values[index].string;
+#endif
 	config_set_from_text(&config_values[index], config_settings[index].type, value);
 	/* (a run that only answers its command line, a probe's too, writes
 	nothing: the value is this run's alone) */
@@ -3180,6 +3194,10 @@ int config_write(const char *name, const char *value)
 		config_append(&out, line_text);
 	}
 	succeeded = out.buffer && config_write_file(path, out.buffer);
+#ifdef HALO_VULKAN
+	if (!succeeded && previous_renderer)
+		config_values[index].string = previous_renderer;
+#endif
 	config_change_count++;
 	pthread_mutex_unlock(&config_lock);
 	free(out.buffer);

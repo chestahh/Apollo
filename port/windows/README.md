@@ -28,6 +28,10 @@ You do not need the Xbox SDK.
 2. Enter `python configure.py`.
 3. Enter `ninja windows`.
 
+To build both desktop renderers, use `python configure.py --vulkan`
+in step 2 with the Vulkan SDK installed. Keep `vulkan-shaders.bin` from
+the same build beside `OpenCE.exe`. See [Choosing a renderer](../linux/README.md#choosing-a-renderer).
+
 `configure.py` generates the Windows build only on Windows, and with
 `--windows-cross`, which cross-compiles it from Linux: the same clang and
 lld build against an MSVC toolchain, whose directories

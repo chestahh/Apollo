@@ -28,11 +28,6 @@ Conventions carried over from the Xbox:
 #include <vulkan/vulkan_core.h>
 #include "vulkan_game.h"
 static BOOL vulkan_ready;
-
-int xgpu_texture_ready(void)
-{
-	return vulkan_ready;
-}
 #endif
 #include "hud_hires.h"
 #include "flare_visibility.h"
@@ -1221,6 +1216,16 @@ static void program_map_drawn(struct program_entry *entry)
 	entry->map_drawn = program_cache.map;
 	if (program_cache.enabled && entry->vertex_hash && entry->fragment_hash)
 		program_cache_map_list(program_cache_find(entry->vertex_hash, entry->fragment_hash));
+	/* A binary hit may still have uncompiled sources. Recording a pair
+	   must never force the driver to compile them. */
+	if (entry->vertex_shader && entry->vertex_shader <= deferred_shader_count &&
+		entry->fragment_shader && entry->fragment_shader <= deferred_shader_count)
+	{
+		struct deferred_shader *vertex = &deferred_shaders[entry->vertex_shader - 1];
+		struct deferred_shader *fragment = &deferred_shaders[entry->fragment_shader - 1];
+		shader_prepare_record(vertex->shader, fragment->shader, vertex->source, fragment->source,
+			entry->vertex_hash, entry->fragment_hash);
+	}
 }
 
 /* the cached program of these shaders: loaded with the map's
@@ -1332,7 +1337,7 @@ void program_cache_map_loaded(const char *map_name)
 	Uint64 start = SDL_GetPerformanceCounter();
 	struct program_cache_entry *entry;
 
-	if (!program_cache.enabled || !map_name || config_boolean("display.shader_prepare"))
+	if (!program_cache.enabled || !map_name)
 		return;
 	if (program_cache.map_file)
 		fclose(program_cache.map_file);
@@ -1788,6 +1793,7 @@ struct gl_device
 static struct gl_device device;
 static int material_preparing;
 #ifndef HALO_GLES
+static int materials_cached;
 /* Owned only by the loading pass. Gameplay targets and vertex streams are
    never used for preparatory draws. */
 static GLuint prepare_fbo, prepare_color, prepare_array;
@@ -1823,7 +1829,25 @@ int render_material_prepare_set_draw_flags(int flags)
 	material_preparing = flags;
 	return previous;
 }
+
+/* OpenGL finishes the queued shadow programs after material selection.
+   Vulkan prepares them during selection and can use the rest of the bar. */
+void render_material_prepare_progress(float fraction, int shadows)
+{
+	if (shadows)
+		fraction = .25f + (prepare_array ? .10f : .75f) * fraction;
+	map_loading_shadows(fraction);
+}
 #endif
+
+int render_materials_cached(void)
+{
+#ifndef HALO_GLES
+	return materials_cached;
+#else
+	return 0;
+#endif
+}
 
 int render_material_prepare_mode(int enabled)
 {
@@ -1832,7 +1856,7 @@ int render_material_prepare_mode(int enabled)
 	if (vulkan_ready)
 	{
 		render_material_prepare_set_draw_flags(enabled);
-		if (!enabled) vulkan_finish_preparation();
+		if (!enabled) vulkan_finish_materials();
 		return 1;
 	}
 #endif
@@ -1876,6 +1900,7 @@ int render_material_prepare_mode(int enabled)
 		if (prepare_color) glDeleteRenderbuffers(1, &prepare_color);
 		prepare_array = prepare_fbo = prepare_color = 0;
 		memset(device.textures, 0, sizeof(device.textures));
+		shader_prepare_save_materials();
 	}
 	return 1;
 #else
@@ -1884,22 +1909,70 @@ int render_material_prepare_mode(int enabled)
 #endif
 }
 
+#ifdef HALO_VULKAN
+static void vulkan_prepare_sun_glow(void);
+#endif
+
+#ifndef HALO_GLES
+static struct program_entry **program_hash_bucket(unsigned long long vertex_hash, unsigned long long fragment_hash);
+
+/* A live program stays with the renderer across map changes. Only a
+   newly loaded binary belongs to the temporary list. */
+static unsigned program_prepare_load(shader_prepare_hash vertex, shader_prepare_hash fragment, int *live)
+{
+	struct program_entry *entry;
+
+	for (entry = *program_hash_bucket(vertex, fragment); entry; entry = entry->next_by_hash)
+	{
+		if (entry->vertex_hash == vertex && entry->fragment_hash == fragment && entry->program)
+		{
+			*live = TRUE;
+			return 0;
+		}
+	}
+	return program_cache_load(vertex, fragment);
+}
+
+static unsigned material_settings(void)
+{
+	unsigned settings[] = {
+		material_map_checksum(), anti_aliasing_samples, hdr.active, hdr.dithering || hdr.ten_bit_window,
+		xgpu_reversed_depth, modern_shadows_enabled(), modern_shadows_filter(),
+		config_boolean("display.per_pixel_lighting"), config_boolean("display.environment_fixtures"),
+		config_boolean("display.flashlight_shadows"), config_boolean("display.surface_bloom")
+	};
+	return SDL_crc32(0, settings, sizeof(settings));
+}
+#endif
+
 /* Prepare the active renderer when the game changes maps. */
 void render_prepare_map(char const *name)
 {
+#ifndef HALO_GLES
+	unsigned variant;
+
+#ifdef HALO_VULKAN
+	if (vulkan_ready) vulkan_reset_targets();
+#endif
+	if (!map_loading_preparing_programs()) return;
+	variant = material_settings();
 #ifdef HALO_VULKAN
 	if (vulkan_ready)
 	{
-		vulkan_reset_targets();
-		vulkan_prepare_map(platform_cache_root(), config_boolean("display.shader_prepare") ? name : NULL);
+		platform_log("Vulkan: preparing map %.128s", name ? name : "(none)");
+		materials_cached = vulkan_prepare_map(platform_cache_root(), name, variant);
+		if (!materials_cached) vulkan_prepare_sun_glow();
 	}
 #endif
-#ifndef HALO_GLES
 	prepare_spot_models = FALSE;
 	if (device.gl_ready)
 	{
-		shader_prepare_begin(name, program_cache_load, program_cache_store);
-		if (config_boolean("display.shader_prepare")) xgpu_texture_names_prepare();
+		char map[512];
+
+		SDL_snprintf(map, sizeof(map), "%s-%08x", name, variant);
+		shader_prepare_begin(map, program_prepare_load, program_cache_store);
+		materials_cached = shader_prepare_materials_cached();
+		xgpu_texture_names_prepare();
 	}
 #else
 	(void)name;
@@ -1908,6 +1981,9 @@ void render_prepare_map(char const *name)
 
 void render_prepare_end(void)
 {
+#ifndef HALO_GLES
+	materials_cached = FALSE;
+#endif
 #ifdef HALO_VULKAN
 	if (vulkan_ready) vulkan_prepare_end();
 #endif
@@ -2110,6 +2186,18 @@ int xgpu_gl_ready(void)
 {
 	return device.gl_ready;
 }
+
+#ifdef HALO_VULKAN
+int xgpu_vulkan_ready(void)
+{
+	return vulkan_ready;
+}
+
+int xgpu_texture_ready(void)
+{
+	return vulkan_ready || device.gl_ready;
+}
+#endif
 
 void xgpu_gl_state_invalidate(void)
 {
@@ -3262,10 +3350,11 @@ void halo_hdr_calibration_show(int pattern, int paper_white, int peak_brightness
 static void hdr_calibration_fill(const GLint corners[4], const float color[3], const float ring[4])
 {
 #ifdef HALO_VULKAN
-	vulkan_fill(corners, color, ring);
-#else
-	xgpu_post_fill(corners, color, ring);
+	if (vulkan_ready)
+		vulkan_fill(corners, color, ring);
+	else
 #endif
+		xgpu_post_fill(corners, color, ring);
 }
 
 /* a rectangle of the menus' 640 by 480 units (the screen's middle, as the
@@ -3355,30 +3444,31 @@ static float vulkan_bloom_gain;
 
 void halo_surface_bloom_lightmap(int sand)
 {
-#ifndef HALO_VULKAN
-	struct render_target_entry *entry;
-	BOOL has_depth;
-#endif
-
 	if (!surface_bloom_enabled || !bloom_active || material_preparing)
 		return;
 	if (!surface_bloom_lightmap)
 	{
 		/* Don't allocate or clear a mask until the first sand draw in this view. */
+		if (!sand || !device.render_target || device.render_target->Data != device.back_buffer.Data)
+			return;
 #ifdef HALO_VULKAN
-		if (!sand || !device.render_target || device.render_target->Data != device.back_buffer.Data ||
-			!device.depth_stencil || !device.depth_stencil->Data)
-			return;
-		surface_bloom_enabled = vulkan_surface_begin(vulkan_surface(device.render_target));
-#else
-		if (!sand || !device.render_target || device.render_target->Data != device.back_buffer.Data ||
-			!bind_targets(&has_depth) || !has_depth)
-			return;
-		entry = render_target_get(device.render_target);
-		surface_bloom_enabled = entry && xgpu_post_surface_bloom_begin(gl_state.framebuffer,
-			entry->target.gl_width, entry->target.gl_height, entry->target.samples);
-		xgpu_gl_state_invalidate();
+		if (vulkan_ready)
+		{
+			if (!device.depth_stencil || !device.depth_stencil->Data) return;
+			surface_bloom_enabled = vulkan_surface_begin(vulkan_surface(device.render_target));
+		}
+		else
 #endif
+		{
+			struct render_target_entry *entry;
+			BOOL has_depth;
+
+			if (!bind_targets(&has_depth) || !has_depth) return;
+			entry = render_target_get(device.render_target);
+			surface_bloom_enabled = entry && xgpu_post_surface_bloom_begin(gl_state.framebuffer,
+				entry->target.gl_width, entry->target.gl_height, entry->target.samples);
+			xgpu_gl_state_invalidate();
+		}
 		if (!surface_bloom_enabled)
 			return;
 	}
@@ -3390,11 +3480,16 @@ void halo_surface_bloom_end(void)
 	if (surface_bloom_lightmap)
 	{
 #ifdef HALO_VULKAN
-		vulkan_surface_end();
-#else
-		xgpu_post_surface_bloom_end(surface_bloom_enabled);
-		xgpu_gl_state_invalidate();
+		if (vulkan_ready)
+		{
+			vulkan_surface_end();
+		}
+		else
 #endif
+		{
+			xgpu_post_surface_bloom_end(surface_bloom_enabled);
+			xgpu_gl_state_invalidate();
+		}
 		surface_bloom_lightmap = _surface_bloom_none;
 	}
 }
@@ -3412,41 +3507,47 @@ static void hdr_read(void)
 #ifndef HALO_GLES
 	BOOL dithering;
 #endif
-#ifndef HALO_VULKAN
 	struct render_target_entry *entry;
 	GLenum format = back_buffer_format();
-#endif
 	int value;
 
 	if (!xgpu_texture_ready())
 		return;
 #ifdef HALO_VULKAN
-	if (hdr.float_window != (vulkan_window_bits() == 16) || hdr.ten_bit_window != (vulkan_window_bits() == 10))
+	if (vulkan_ready && (hdr.float_window != (vulkan_window_bits() == 16) ||
+		hdr.ten_bit_window != (vulkan_window_bits() == 10)))
 		hdr.read = FALSE;
 #endif
 	if (hdr.read && hdr.read_at == config_changes()) return;
 	if (!hdr.read)
 	{
-#ifdef HALO_VULKAN
-		hdr.float_window = vulkan_window_bits() == 16;
-		hdr.ten_bit_window = vulkan_window_bits() == 10;
-		hdr.window_steps = hdr.ten_bit_window ? 1023.0f : 255.0f;
-#elif defined(HALO_GLES)
+#ifdef HALO_GLES
 		glGetInternalformativ(GL_RENDERBUFFER, GL_RGBA16F, GL_SAMPLES, 1, &hdr.maximum_samples);
 #else
-		GLint component_type = GL_NONE, bits = 0;
+#ifdef HALO_VULKAN
+		if (vulkan_ready)
+		{
+			hdr.float_window = vulkan_window_bits() == 16;
+			hdr.ten_bit_window = vulkan_window_bits() == 10;
+			hdr.window_steps = hdr.ten_bit_window ? 1023.0f : 255.0f;
+		}
+		else
+#endif
+		{
+			GLint component_type = GL_NONE, bits = 0;
 
-		/* (the window's own framebuffer, as display.hdr_output or
-		display.color_depth made it) */
-		glBindFramebuffer(GL_FRAMEBUFFER, 0);
-		glGetFramebufferAttachmentParameteriv(GL_FRAMEBUFFER, GL_BACK_LEFT,
-			GL_FRAMEBUFFER_ATTACHMENT_COMPONENT_TYPE, &component_type);
-		hdr.float_window = component_type == GL_FLOAT;
-		glGetFramebufferAttachmentParameteriv(GL_FRAMEBUFFER, GL_BACK_LEFT,
-			GL_FRAMEBUFFER_ATTACHMENT_RED_SIZE, &bits);
-		hdr.ten_bit_window = !hdr.float_window && bits >= 10 && config_integer("display.color_depth") >= 10;
-		hdr.window_steps = bits >= 10 ? 1023.0f : 255.0f;
-		xgpu_gl_state_invalidate();
+			/* (the window's own framebuffer, as display.hdr_output or
+			display.color_depth made it) */
+			glBindFramebuffer(GL_FRAMEBUFFER, 0);
+			glGetFramebufferAttachmentParameteriv(GL_FRAMEBUFFER, GL_BACK_LEFT,
+				GL_FRAMEBUFFER_ATTACHMENT_COMPONENT_TYPE, &component_type);
+			hdr.float_window = component_type == GL_FLOAT;
+			glGetFramebufferAttachmentParameteriv(GL_FRAMEBUFFER, GL_BACK_LEFT,
+				GL_FRAMEBUFFER_ATTACHMENT_RED_SIZE, &bits);
+			hdr.ten_bit_window = !hdr.float_window && bits >= 10 && config_integer("display.color_depth") >= 10;
+			hdr.window_steps = bits >= 10 ? 1023.0f : 255.0f;
+			xgpu_gl_state_invalidate();
+		}
 #endif
 		hdr.sdr_white = 1.0f;
 		hdr.tone_mapping.peak = 1.0f;
@@ -3467,11 +3568,9 @@ static void hdr_read(void)
 	supported = xgpu_capabilities.color_buffer_half_float;
 #endif
 #ifdef HALO_VULKAN
-	supported = vulkan_hdr_supported();
-	active = wanted && supported;
-#else
-	active = wanted && supported && xgpu_post_prepare_hdr();
+	if (vulkan_ready) supported = vulkan_hdr_supported();
 #endif
+	active = wanted && supported && (!device.gl_ready || xgpu_post_prepare_hdr());
 	bloom_active = FALSE;
 	bloom = config_string("display.bloom");
 	if (!strcmp(bloom, "stronger"))
@@ -3481,21 +3580,26 @@ static void hdr_read(void)
 	else
 		bloom_strength = !strcmp(bloom, "default") ? 1.0f : 0.0f;
 #ifdef HALO_VULKAN
-	vulkan_bloom_gain = (active ? 0.18f : 0.95f) * bloom_strength;
-	bloom_active = bloom_strength > 0;
-	surface_bloom_enabled = bloom_active && config_boolean("display.surface_bloom");
-	if (!bloom_active) vulkan_bloom_reset();
-#else
-	if (bloom_strength > 0.0f)
+	if (vulkan_ready)
 	{
-		bloom_active = xgpu_post_prepare_bloom(active, bloom_strength);
-		xgpu_gl_state_invalidate();
+		vulkan_bloom_gain = (active ? 0.18f : 0.95f) * bloom_strength;
+		bloom_active = bloom_strength > 0;
+		surface_bloom_enabled = bloom_active && config_boolean("display.surface_bloom");
+		if (!bloom_active) vulkan_bloom_reset();
 	}
-	surface_bloom_enabled = bloom_active && config_boolean("display.surface_bloom") &&
-		xgpu_post_prepare_surface_bloom(active);
-	if (!surface_bloom_enabled)
-		xgpu_post_surface_bloom_dispose();
+	else
 #endif
+	{
+		if (bloom_strength > 0.0f)
+		{
+			bloom_active = xgpu_post_prepare_bloom(active, bloom_strength);
+			xgpu_gl_state_invalidate();
+		}
+		surface_bloom_enabled = bloom_active && config_boolean("display.surface_bloom") &&
+			xgpu_post_prepare_surface_bloom(active);
+		if (!surface_bloom_enabled)
+			xgpu_post_surface_bloom_dispose();
+	}
 	/* (logged as it changes) */
 	if (active != hdr.active || wanted != hdr.wanted ||
 		(active && (value != hdr.tone_mapping.curve || (float)exposure != hdr.tone_mapping.exposure)))
@@ -3517,15 +3621,12 @@ static void hdr_read(void)
 #ifndef HALO_GLES
 	/* (a floating-point window has no steps to dither to) */
 	dithering = config_boolean("display.dithering") && !hdr.float_window;
-#ifndef HALO_VULKAN
-	if (dithering) dithering = xgpu_post_prepare_hdr();
-#endif
+	if (device.gl_ready && dithering) dithering = xgpu_post_prepare_hdr();
 	if (dithering != hdr.dithering)
 		platform_log("display: dithering %s (%d-bit window)", dithering ? "on" : "off", hdr.window_steps > 255.0f ? 10 : 8);
 	hdr.dithering = dithering;
 #endif
-#ifndef HALO_VULKAN
-	if (back_buffer_format() == format)
+	if (!device.gl_ready || back_buffer_format() == format)
 		return;
 	for (entry = render_targets; entry; entry = entry->next)
 	{
@@ -3541,7 +3642,6 @@ static void hdr_read(void)
 	xgpu_gl_state_invalidate();
 	/* (multisampling's samples, which may be fewer for half floats) */
 	anti_aliasing_prepare();
-#endif
 }
 
 /* ---------- device creation */
@@ -3999,10 +4099,12 @@ HRESULT WINAPI Direct3D_CreateDevice(UINT adapter, D3DDEVTYPE device_type, void 
 #ifdef HALO_VULKAN
 		if (!config_boolean("debug.null_renderer"))
 		{
-			xgpu_reversed_depth = config_boolean("display.reversed_depth");
-			vulkan_ready = platform_video_initialize(width, height);
+			enum platform_renderer renderer = platform_start_renderer(width, height, gl_initialize);
+
+			vulkan_ready = renderer == _platform_renderer_vulkan;
 			if (vulkan_ready)
 			{
+				xgpu_reversed_depth = config_boolean("display.reversed_depth");
 				stats_log_set_renderer("Vulkan", vulkan_device_name());
 				if (config_boolean("display.shader_cache")) vulkan_open_cache(platform_cache_root());
 				maximum_target_size = vulkan_limit(0);
@@ -4016,7 +4118,7 @@ HRESULT WINAPI Direct3D_CreateDevice(UINT adapter, D3DDEVTYPE device_type, void 
 				memory_watch_initialize();
 				debug_settings.statistics = config_boolean("debug.gpu_stats");
 			}
-			if (!vulkan_ready)
+			if (renderer == _platform_renderer_failed)
 #else
 		if (!config_boolean("debug.null_renderer") && platform_video_initialize(width, height))
 		{
@@ -4048,21 +4150,26 @@ the screen's (the game's drawing: the scoreboard's); x and y are -1 if there
 is no back buffer or window yet */
 static void ui_point_from_window_on(float window_x, float window_y, int centered, short *x, short *y)
 {
+	struct render_target_entry *back_buffer;
 #ifdef HALO_VULKAN
-	struct render_target_entry entry = {0}, *back_buffer = &entry;
+	struct render_target_entry entry = {0};
 	BOOL depth;
-#else
-	struct render_target_entry *back_buffer = render_target_get(&device.back_buffer);
 #endif
 	int window_width, window_height, pixel_width, pixel_height, width, height, left, top;
 	float screen_x, screen_y;
 
 	*x = *y = -1;
 #ifdef HALO_VULKAN
-	surface_dimensions(&device.back_buffer, &entry.target.width, &entry.target.height, &depth);
-	entry.target.gl_width = scaled_pixel((float)entry.target.width, screen_scale[0]);
-	entry.target.gl_height = scaled_pixel((float)entry.target.height, screen_scale[1]);
+	if (vulkan_ready)
+	{
+		surface_dimensions(&device.back_buffer, &entry.target.width, &entry.target.height, &depth);
+		entry.target.gl_width = scaled_pixel((float)entry.target.width, screen_scale[0]);
+		entry.target.gl_height = scaled_pixel((float)entry.target.height, screen_scale[1]);
+		back_buffer = &entry;
+	}
+	else
 #endif
+		back_buffer = render_target_get(&device.back_buffer);
 	if (!back_buffer)
 		return;
 	platform_video_window_size(&window_width, &window_height);
@@ -4475,12 +4582,13 @@ static BOOL visibility_readback_gl_ok(const char *phase)
 void WINAPI D3DDevice_BeginVisibilityTest(void)
 {
 #ifdef HALO_VULKAN
-	if (vulkan_ready && !device.visibility_test_active)
+	if (vulkan_ready)
 	{
+		if (device.visibility_test_active) return;
 		device.visibility_test_active = TRUE;
 		vulkan_visibility_begin();
+		return;
 	}
-	return;
 #endif
 	if (!device.gl_ready || device.visibility_test_active)
 		return;
@@ -4533,19 +4641,18 @@ HRESULT WINAPI D3DDevice_EndVisibilityTest(DWORD index)
 	GLuint scratch;
 #endif
 
-#ifdef HALO_VULKAN
-	if (!vulkan_ready || !device.visibility_test_active)
-#else
-	if (!device.gl_ready || !device.visibility_test_active)
-#endif
+	if (!device.visibility_test_active)
 		return S_OK;
 	device.visibility_test_active = FALSE;
 	index %= VISIBILITY_TEST_SLOTS;
 	/* (numbered whether its count will come or not) */
 	test = ++device.visibility_ended[index];
 #ifdef HALO_VULKAN
-	vulkan_visibility_end(index, test, target_scale[0] * target_scale[1] * (float)target_samples);
-	return S_OK;
+	if (vulkan_ready)
+	{
+		vulkan_visibility_end(index, test, target_scale[0] * target_scale[1] * (float)target_samples);
+		return S_OK;
+	}
 #endif
 #ifdef HALO_GLES
 	if (xgpu_capabilities.atomic_counters)
@@ -4616,9 +4723,12 @@ HRESULT WINAPI D3DDevice_GetVisibilityTestResult(DWORD index, UINT *result, ULON
 		*time_stamp = 0;
 	index %= VISIBILITY_TEST_SLOTS;
 #ifdef HALO_VULKAN
-	vulkan_visibility_read();
-	if (result) *result = vulkan_ready ? device.visibility_known[index] : 0;
-	return S_OK;
+	if (vulkan_ready)
+	{
+		vulkan_visibility_read();
+		if (result) *result = device.visibility_known[index];
+		return S_OK;
+	}
 #endif
 	if (!device.gl_ready || !device.query_pending[index])
 	{
@@ -4667,7 +4777,7 @@ unsigned long long xgpu_visibility_tests_ended(unsigned long index)
 unsigned long long xgpu_visibility_test_counted(unsigned long index)
 {
 #ifdef HALO_VULKAN
-	vulkan_visibility_read();
+	if (vulkan_ready) vulkan_visibility_read();
 #endif
 	return device.visibility_counted[index % VISIBILITY_TEST_SLOTS];
 }
@@ -5316,10 +5426,6 @@ static struct program_entry *program_get(GLuint vertex_shader, GLuint fragment_s
 	unsigned long long vertex_hash, fragment_hash;
 	struct program_entry **hash_bucket;
 
-#ifndef HALO_GLES
-	if (!pending && !material_preparing && shader_prepare_needs_pair(shader_hash(vertex_shader), shader_hash(fragment_shader)))
-		shader_prepare_record(shader_compiled(vertex_shader), shader_compiled(fragment_shader), shader_hash(vertex_shader), shader_hash(fragment_shader));
-#endif
 	if (last && last_vertex_shader == vertex_shader && last_fragment_shader == fragment_shader)
 	{
 		program_map_drawn(last);
@@ -5505,6 +5611,7 @@ static void program_initialize(struct program_entry *entry, BOOL plasma_model, B
 		entry->fragment_hash = fragment_hash;
 		entry->next_by_hash = *hash_bucket;
 		*hash_bucket = entry;
+		program_map_drawn(entry);
 	}
 }
 
@@ -5866,13 +5973,16 @@ static DWORD anisotropic_filtering(void)
 		GLint maximum = 1;
 
 		anisotropic_level_read_at = config_changes();
-#ifdef HALO_VULKAN
-		maximum = vulkan_max_anisotropy();
-#elif defined(HALO_GLES)
+#ifdef HALO_GLES
 		if (xgpu_capabilities.anisotropy)
 			glGetIntegerv(GL_MAX_TEXTURE_MAX_ANISOTROPY_EXT, &maximum);
 #else
-		glGetIntegerv(GL_MAX_TEXTURE_MAX_ANISOTROPY, &maximum);
+#ifdef HALO_VULKAN
+		if (vulkan_ready)
+			maximum = vulkan_max_anisotropy();
+		else
+#endif
+			glGetIntegerv(GL_MAX_TEXTURE_MAX_ANISOTROPY, &maximum);
 #endif
 		if (level > (long)maximum)
 			level = (long)maximum;
@@ -8987,8 +9097,11 @@ void WINAPI D3DDevice_SetIndices(D3DIndexBuffer *index_data, UINT base_vertex_in
 void WINAPI D3DDevice_DrawVertices(D3DPRIMITIVETYPE primitive_type, UINT start_vertex, UINT vertex_count)
 {
 #ifdef HALO_VULKAN
-	vulkan_draw_vertices(primitive_type, start_vertex, vertex_count, NULL, FALSE);
-	return;
+	if (vulkan_ready)
+	{
+		vulkan_draw_vertices(primitive_type, start_vertex, vertex_count, NULL, FALSE);
+		return;
+	}
 #endif
 	if (!vertex_count || !prepare_draw(FALSE))
 		return;
@@ -9193,8 +9306,11 @@ void WINAPI D3DDevice_DrawIndexedVertices(D3DPRIMITIVETYPE primitive_type, UINT 
 	BOOL mirrored;
 
 #ifdef HALO_VULKAN
-	if (index_data) vulkan_draw_vertices(primitive_type, device.base_vertex_index, vertex_count, index_data, FALSE);
-	return;
+	if (vulkan_ready)
+	{
+		if (index_data) vulkan_draw_vertices(primitive_type, device.base_vertex_index, vertex_count, index_data, FALSE);
+		return;
+	}
 #endif
 	if (!vertex_count || !index_data || !prepare_draw(FALSE))
 		return;
@@ -9432,8 +9548,11 @@ void WINAPI D3DDevice_End(void)
 
 	device.immediate_active = FALSE;
 #ifdef HALO_VULKAN
-	vulkan_draw_vertices(type, 0, count, NULL, TRUE);
-	return;
+	if (vulkan_ready)
+	{
+		vulkan_draw_vertices(type, 0, count, NULL, TRUE);
+		return;
+	}
 #endif
 	if (!count || !prepare_draw(TRUE))
 		return;
@@ -9690,27 +9809,30 @@ void WINAPI D3DDevice_Clear(DWORD count, CONST D3DRECT *rectangles, DWORD flags,
 	DWORD index;
 
 #ifdef HALO_VULKAN
-	if (!vulkan_targets()) return;
-	stats.clears++;
-	color_to_vec4(color, rgba);
-	for (index = 0; index < (count && rectangles ? count : 1); index++)
+	if (vulkan_ready)
 	{
-		int x = device.viewport.X, y = device.viewport.Y;
-		int right = x + device.viewport.Width, bottom = y + device.viewport.Height;
-
-		if (count && rectangles)
+		if (!vulkan_targets()) return;
+		stats.clears++;
+		color_to_vec4(color, rgba);
+		for (index = 0; index < (count && rectangles ? count : 1); index++)
 		{
-			if (rectangles[index].x1 > x) x = rectangles[index].x1;
-			if (rectangles[index].y1 > y) y = rectangles[index].y1;
-			if (rectangles[index].x2 < right) right = rectangles[index].x2;
-			if (rectangles[index].y2 < bottom) bottom = rectangles[index].y2;
-			if (x >= right || y >= bottom) continue;
-			x += UI_OFFSET;
-			right += UI_OFFSET;
+			int x = device.viewport.X, y = device.viewport.Y;
+			int right = x + device.viewport.Width, bottom = y + device.viewport.Height;
+
+			if (count && rectangles)
+			{
+				if (rectangles[index].x1 > x) x = rectangles[index].x1;
+				if (rectangles[index].y1 > y) y = rectangles[index].y1;
+				if (rectangles[index].x2 < right) right = rectangles[index].x2;
+				if (rectangles[index].y2 < bottom) bottom = rectangles[index].y2;
+				if (x >= right || y >= bottom) continue;
+				x += UI_OFFSET;
+				right += UI_OFFSET;
+			}
+			vulkan_clear_rect(flags, rgba, z, stencil, x, y, right - x, bottom - y);
 		}
-		vulkan_clear_rect(flags, rgba, z, stencil, x, y, right - x, bottom - y);
+		return;
 	}
-	return;
 #endif
 	if (!device.gl_ready || !bind_targets(&has_depth))
 		return;
@@ -9791,20 +9913,23 @@ int halo_screen_bloom_active(void)
 
 void halo_screen_bloom(short x0, short y0, short x1, short y1)
 {
-#ifdef HALO_VULKAN
-	GLint corners[4];
-	unsigned target;
-
-	if (!bloom_active || !vulkan_ready) return;
-	target = vulkan_screen_view(corners, x0, y0, x1, y1);
-	if (!target) return;
-	bloom_active = vulkan_bloom(target, corners, vulkan_bloom_gain);
-#else
 	struct render_target_entry *entry;
 	struct xgpu_render_target *target;
 	GLuint destination;
 	GLint corners[4];
 
+#ifdef HALO_VULKAN
+	if (vulkan_ready)
+	{
+		unsigned surface;
+
+		if (!bloom_active) return;
+		surface = vulkan_screen_view(corners, x0, y0, x1, y1);
+		if (!surface) return;
+		bloom_active = vulkan_bloom(surface, corners, vulkan_bloom_gain);
+		return;
+	}
+#endif
 	if (!bloom_active || !device.gl_ready)
 		return;
 	entry = render_target_get(&device.back_buffer);
@@ -9824,7 +9949,6 @@ void halo_screen_bloom(short x0, short y0, short x1, short y1)
 		target->unresolved = TRUE;
 	glBindVertexArray(device.vertex_array);
 	xgpu_gl_state_invalidate();
-#endif
 }
 
 /* display.anti_aliasing's pass over a window's 3D view, before the HUD and
@@ -9832,20 +9956,22 @@ menus are drawn over it (source/render/render.c); the window's bounds in the
 game's units of the screen */
 void halo_screen_anti_alias(short x0, short y0, short x1, short y1)
 {
-#ifdef HALO_VULKAN
-	GLint corners[4];
-	int mode = anti_aliasing();
-	unsigned target;
-
-	if (!vulkan_ready || (mode != _anti_aliasing_fxaa && mode != _anti_aliasing_smaa)) return;
-	target = vulkan_screen_view(corners, x0, y0, x1, y1);
-	if (!target) return;
-	vulkan_anti_alias(target, corners, mode == _anti_aliasing_smaa ? xgpu_post_smaa_lookup : NULL);
-#else
 	struct render_target_entry *target;
 	GLint corners[4];
 	int mode = anti_aliasing();
 
+#ifdef HALO_VULKAN
+	if (vulkan_ready)
+	{
+		unsigned surface;
+
+		if (mode != _anti_aliasing_fxaa && mode != _anti_aliasing_smaa) return;
+		surface = vulkan_screen_view(corners, x0, y0, x1, y1);
+		if (!surface) return;
+		vulkan_anti_alias(surface, corners, mode == _anti_aliasing_smaa ? xgpu_post_smaa_lookup : NULL);
+		return;
+	}
+#endif
 	if (!device.gl_ready || (mode != _anti_aliasing_fxaa && mode != _anti_aliasing_smaa))
 		return;
 	/* (the primary target's view: the back buffer's) */
@@ -9862,7 +9988,6 @@ void halo_screen_anti_alias(short x0, short y0, short x1, short y1)
 		target->target.format, target->target.gl_width, target->target.gl_height, corners);
 	glBindVertexArray(device.vertex_array);
 	xgpu_gl_state_invalidate();
-#endif
 }
 
 /* display.hdr's tone mapping of a window's 3D view, before the HUD and
@@ -9871,24 +9996,28 @@ then finds the edges the display shows); in place, into the multisampled
 renderbuffer with multisampling */
 void halo_screen_tone_map(short x0, short y0, short x1, short y1)
 {
-#ifdef HALO_VULKAN
-	int view[4];
-	float tone[4];
-	unsigned target;
-
-	if (!vulkan_ready || !hdr.active) return;
-	target = vulkan_screen_view(view, x0, y0, x1, y1);
-	if (!target) return;
-	tone[0] = (float)hdr.tone_mapping.curve;
-	tone[1] = hdr.tone_mapping.exposure;
-	tone[2] = hdr.tone_mapping.peak;
-	tone[3] = hdr.tone_mapping.paper;
-	vulkan_tone_map(target, view, bloom_active ? vulkan_bloom_gain : 0, tone);
-#else
 	struct render_target_entry *target;
 	GLuint source, destination;
 	GLint corners[4];
 
+#ifdef HALO_VULKAN
+	if (vulkan_ready)
+	{
+		int view[4];
+		float tone[4];
+		unsigned surface;
+
+		if (!hdr.active) return;
+		surface = vulkan_screen_view(view, x0, y0, x1, y1);
+		if (!surface) return;
+		tone[0] = (float)hdr.tone_mapping.curve;
+		tone[1] = hdr.tone_mapping.exposure;
+		tone[2] = hdr.tone_mapping.peak;
+		tone[3] = hdr.tone_mapping.paper;
+		vulkan_tone_map(surface, view, bloom_active ? vulkan_bloom_gain : 0, tone);
+		return;
+	}
+#endif
 	if (!device.gl_ready || !hdr.active)
 		return;
 	target = render_target_get(&device.back_buffer);
@@ -9909,7 +10038,6 @@ void halo_screen_tone_map(short x0, short y0, short x1, short y1)
 	}
 	glBindVertexArray(device.vertex_array);
 	xgpu_gl_state_invalidate();
-#endif
 }
 
 /* the blur of a shadow map larger than the Xbox's (rasterizer_shadow_convolve):
@@ -9920,16 +10048,20 @@ half size first, and blurred at that size. FALSE where it is not drawn so:
 the game's passes draw it. */
 int halo_shadow_map_blur(const void *source, const void *destination)
 {
-#ifdef HALO_VULKAN
-	if (!vulkan_ready || !source || !destination) return FALSE;
-	return vulkan_shadow_blur(vulkan_surface(source), vulkan_surface(destination));
-#elif defined(HALO_GLES)
+#ifdef HALO_GLES
 	(void)source;
 	(void)destination;
 	return FALSE;
 #else
 	struct render_target_entry *from, *to;
 	BOOL blurred;
+#ifdef HALO_VULKAN
+	if (vulkan_ready)
+	{
+		if (!source || !destination) return FALSE;
+		return vulkan_shadow_blur(vulkan_surface(source), vulkan_surface(destination));
+	}
+#endif
 
 	if (!device.gl_ready)
 		return FALSE;
@@ -10429,16 +10561,19 @@ static BOOL front_buffer_ready(void)
 		}
 	}
 #ifdef HALO_VULKAN
-	if (!device.front_buffer_taken || device.front_buffer_taken != device.frame ||
-		!vulkan_target_find(device.front_buffer.Data, 0, 0))
+	if (vulkan_ready)
 	{
-		const float black[4] = { 0, 0, 0, 1 };
+		if (!device.front_buffer_taken || device.front_buffer_taken != device.frame ||
+			!vulkan_target_find(device.front_buffer.Data, 0, 0))
+		{
+			const float black[4] = { 0, 0, 0, 1 };
 
-		vulkan_bind(vulkan_surface(&device.front_buffer), 0);
-		vulkan_clear(1, black, 0, 0, 0, 0, INT_MAX, INT_MAX);
+			vulkan_bind(vulkan_surface(&device.front_buffer), 0);
+			vulkan_clear(1, black, 0, 0, 0, 0, INT_MAX, INT_MAX);
+		}
+		device.front_buffer_asked = device.frame + 1;
+		return TRUE;
 	}
-	device.front_buffer_asked = device.frame + 1;
-	return TRUE;
 #endif
 	front = render_target_get(&device.front_buffer);
 	if (!front)
@@ -10475,10 +10610,13 @@ static void front_buffer_take(void)
 	if (!xgpu_texture_ready() || !device.front_buffer.Data || device.front_buffer_asked != device.frame + 1)
 		return;
 #ifdef HALO_VULKAN
-	vulkan_copy(vulkan_surface(&device.back_buffer), vulkan_surface(&device.front_buffer),
-		loading_widescreen_active() ? 0 : scaled_pixel(FRONT_BUFFER_WIDTH, screen_scale[0]));
-	device.front_buffer_taken = device.frame + 1;
-	return;
+	if (vulkan_ready)
+	{
+		vulkan_copy(vulkan_surface(&device.back_buffer), vulkan_surface(&device.front_buffer),
+			loading_widescreen_active() ? 0 : scaled_pixel(FRONT_BUFFER_WIDTH, screen_scale[0]));
+		device.front_buffer_taken = device.frame + 1;
+		return;
+	}
 #endif
 	back_buffer = render_target_get(&device.back_buffer);
 	front = render_target_get(&device.front_buffer);
@@ -10724,7 +10862,8 @@ void WINAPI D3DDevice_Present(CONST RECT *source_rectangle, CONST RECT *destinat
 			stats.mirrored_bytes / stats.presents / 1024, stats.streamed_bytes / stats.presents / 1024,
 			stats.texture_uploads, stats.texture_upload_bytes / 1024, stats.most_draws, stats.slowest_frame);
 		memset(&stats, 0, sizeof(stats));
-#if !defined(HALO_GLES) && !defined(HALO_VULKAN)
+#ifndef HALO_GLES
+		if (device.gl_ready)
 		{
 			static unsigned long shown = ~0UL;
 

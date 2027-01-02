@@ -60,6 +60,11 @@ static const char spot_shader[] =
 "#endif\n"
 "weight=0.;if(clip.w<=0.||q.z<=0.||q.z>=1.||dot(q.xy,q.xy)>=1.)return 0.;\n"
 "weight=(1.-smoothstep(.3,1.,length(q.xy)))*(1.-smoothstep(.25,1.,distance(p,spot_origins[i].xyz)/spot_colors[i].w));\n"
+/* Check the fixture after the projection derivatives. The flashlight
+   uses the depth result directly, without the fixture weight. */
+"#ifdef HALO_VULKAN\n"
+"if(i!=2 && (weight==0. || dot(normal,spot_origins[i].xyz-p)<=0.))return 0.;\n"
+"#endif\n"
 "%s"
 "float emitter=i==2?.012:clamp(sqrt(max(spot_origins[i].w,0.)/3.141593),.025,.25);\n"
 "float projection=.5*length(transpose(spot_frames[i])[0].xyz);\n"
@@ -99,25 +104,27 @@ static void spot_depth_resources(int size, int layers)
 {
     if (!spots.depth || spots.size != size || spots.layers != layers)
     {
-#ifdef HALO_VULKAN
-        vulkan_delete(spots.depth);
-        spots.depth = vulkan_shadow_spots(size, layers);
         spots.size = size;
         spots.layers = layers;
-        spots.valid_static = 0;
-#else
-        if (spots.depth) glDeleteTextures(1,&spots.depth);
-        spots.size=size; spots.layers=layers; spots.valid_static=spots.checked_layers=0;
-        glGenTextures(1,&spots.depth);
-        glActiveTexture(GL_TEXTURE13); glBindTexture(GL_TEXTURE_2D_ARRAY,spots.depth);
-        glTexImage3D(GL_TEXTURE_2D_ARRAY,0,GL_DEPTH_COMPONENT24,size,size,layers,0,GL_DEPTH_COMPONENT,GL_UNSIGNED_INT,NULL);
-        glTexParameteri(GL_TEXTURE_2D_ARRAY,GL_TEXTURE_MIN_FILTER,GL_NEAREST);
-        glTexParameteri(GL_TEXTURE_2D_ARRAY,GL_TEXTURE_MAG_FILTER,GL_NEAREST);
+        spots.valid_static = spots.checked_layers = 0;
+#ifdef HALO_VULKAN
+        if (xgpu_vulkan_ready())
+        {
+            vulkan_delete(spots.depth);
+            spots.depth = vulkan_shadow_spots(size, layers);
+        }
+        else
 #endif
+        {
+            if (spots.depth) glDeleteTextures(1,&spots.depth);
+            glGenTextures(1,&spots.depth);
+            glActiveTexture(GL_TEXTURE13); glBindTexture(GL_TEXTURE_2D_ARRAY,spots.depth);
+            glTexImage3D(GL_TEXTURE_2D_ARRAY,0,GL_DEPTH_COMPONENT24,size,size,layers,0,GL_DEPTH_COMPONENT,GL_UNSIGNED_INT,NULL);
+            glTexParameteri(GL_TEXTURE_2D_ARRAY,GL_TEXTURE_MIN_FILTER,GL_NEAREST);
+            glTexParameteri(GL_TEXTURE_2D_ARRAY,GL_TEXTURE_MAG_FILTER,GL_NEAREST);
+        }
     }
-#ifndef HALO_VULKAN
-    if (!spots.fbo) glGenFramebuffers(1,&spots.fbo);
-#endif
+    if (!spots.fbo && xgpu_gl_ready()) glGenFramebuffers(1,&spots.fbo);
 }
 
 int modern_spot_begin(int layer, const float frame[16], int cacheable)
@@ -129,50 +136,49 @@ int modern_spot_begin(int layer, const float frame[16], int cacheable)
     if (drawing || !xgpu_texture_ready()) return 0;
     if (cacheable && spots.size == size && fixture >= 0 && fixture < 2 &&
         (spots.valid_static & (1 << fixture)) && !memcmp(frame,spots.static_frames[fixture],64)) return 2;
-#ifdef HALO_VULKAN
+    if (xgpu_gl_ready() && !environment_resources_for(1)) goto failed_begin;
     spot_depth_resources(size, layers);
-    if (!spots.depth) return 0;
-#else
-    if (!environment_resources_for(1)) goto failed_begin;
-    spot_depth_resources(size, layers);
-    glBindFramebuffer(GL_FRAMEBUFFER,spots.fbo);
-    glFramebufferTextureLayer(GL_FRAMEBUFFER,GL_DEPTH_ATTACHMENT,spots.depth,0,layers==1?0:layer);
-    if (!(spots.checked_layers & (1<<layer)))
+    if (!spots.depth) goto failed_begin;
+    if (xgpu_gl_ready())
     {
-        GLenum none=GL_NONE;
-        glDrawBuffers(1,&none); glReadBuffer(GL_NONE);
-        if (glCheckFramebufferStatus(GL_FRAMEBUFFER)!=GL_FRAMEBUFFER_COMPLETE || glGetError()!=GL_NO_ERROR) goto failed_begin;
-        spots.checked_layers |= 1<<layer;
+        glBindFramebuffer(GL_FRAMEBUFFER,spots.fbo);
+        glFramebufferTextureLayer(GL_FRAMEBUFFER,GL_DEPTH_ATTACHMENT,spots.depth,0,layers==1?0:layer);
+        if (!(spots.checked_layers & (1<<layer)))
+        {
+            GLenum none=GL_NONE;
+            glDrawBuffers(1,&none); glReadBuffer(GL_NONE);
+            if (glCheckFramebufferStatus(GL_FRAMEBUFFER)!=GL_FRAMEBUFFER_COMPLETE || glGetError()!=GL_NO_ERROR) goto failed_begin;
+            spots.checked_layers |= 1<<layer;
+        }
     }
-#endif
     memcpy(environment.frame,frame,sizeof(environment.frame));
     environment.radius=-1.f;
     spots.layer=layer;
     drawing=environment_drawing=spots.rendering=1;
     draw_count=failed=0;
     return 1;
-#ifndef HALO_VULKAN
 failed_begin:
-    xgpu_gl_end_external_pass();
+    if (xgpu_gl_ready()) xgpu_gl_end_external_pass();
     return 0;
-#endif
 }
 
 static int spot_draw_depth(void)
 {
 #ifdef HALO_VULKAN
-    float light[4] = { 0, 0, 0, -1 };
-    int i, opaque;
+    if (xgpu_vulkan_ready())
+    {
+        float light[4] = { 0, 0, 0, -1 };
+        int i, opaque;
 
-    if (failed) return 0;
-    opaque = shadow_draw_order(environment.order, xgpu_texture_lookup_serial());
-    vulkan_shadow_project(spots.depth, environment.frame, spots.layers == 1 ? 0 : spots.layer, !spots.spot_partial);
-    for (i = 0; i < draw_count; i++) cast_shadow(environment.order[i], i < opaque, 0, light);
-    vulkan_shadow_end();
-    return 1;
-#else
-    return environment_draw_depth(spots.fbo);
+        if (failed) return 0;
+        opaque = shadow_draw_order(environment.order, xgpu_texture_lookup_serial());
+        vulkan_shadow_project(spots.depth, environment.frame, spots.layers == 1 ? 0 : spots.layer, !spots.spot_partial);
+        for (i = 0; i < draw_count; i++) cast_shadow(environment.order[i], i < opaque, 0, light);
+        vulkan_shadow_end();
+        return 1;
+    }
 #endif
+    return environment_draw_depth(spots.fbo);
 }
 
 /* A fixture or beam can span more parts than a single draw batch.
@@ -253,10 +259,11 @@ int modern_spot_end(int complete)
     spots.spot_partial=0;
     drawing=environment_drawing=spots.rendering=0;
     draw_count=0;
-#ifndef HALO_VULKAN
-    glClipControl(GL_UPPER_LEFT,GL_ZERO_TO_ONE);
-    xgpu_gl_end_external_pass();
-#endif
+    if (xgpu_gl_ready())
+    {
+        glClipControl(GL_UPPER_LEFT,GL_ZERO_TO_ONE);
+        xgpu_gl_end_external_pass();
+    }
     return ok;
 }
 
@@ -274,13 +281,18 @@ void modern_spot_publish(int slot, const float frame[16], const float origin[3],
 void modern_spot_camera(const float camera[16],const float projection[16])
 {
 #ifdef HALO_VULKAN
-    if (!vulkan_shadow_view(environment.viewport, environment.pixel_center)) spots.mask &= 4;
-#else
-    int size[2]; GLuint fbo,depth; GLenum format;
-    if (!xgpu_gl_scene_target(&fbo,size,&format,&depth,environment.viewport,environment.pixel_center))
-        spots.mask &= 4; /* Only the baked fixtures need scene depth. */
-    xgpu_gl_end_external_pass();
+    if (xgpu_vulkan_ready())
+    {
+        if (!vulkan_shadow_view(environment.viewport, environment.pixel_center)) spots.mask &= 4;
+    }
+    else
 #endif
+    {
+        int size[2]; GLuint fbo,depth; GLenum format;
+        if (!xgpu_gl_scene_target(&fbo,size,&format,&depth,environment.viewport,environment.pixel_center))
+            spots.mask &= 4; /* Only the baked fixtures need scene depth. */
+        xgpu_gl_end_external_pass();
+    }
     memcpy(spots.camera,camera,sizeof(spots.camera));
     memcpy(spots.projection,projection,sizeof(spots.projection));
 }
@@ -376,20 +388,24 @@ static int spot_receiver_prepare(void)
 void modern_spot_bsp(void)
 {
 #ifdef HALO_VULKAN
-    struct vulkan_projection receiver = {0};
-    int i;
+    if (xgpu_vulkan_ready())
+    {
+        struct vulkan_projection receiver = {0};
+        int i;
 
-    if (!(spots.mask & 3) || !vulkan_shadow_snapshot(&environment.scene_depth, environment.copied, xgpu_reversed_depth)) return;
-    environment.copied = 1;
-    spot_parameters(&receiver.spots);
-    memcpy(receiver.camera, spots.camera, sizeof(receiver.camera));
-    memcpy(receiver.projection, spots.projection, sizeof(receiver.projection));
-    receiver.reversed = xgpu_reversed_depth;
-    for (i = 0; i < 4; i++) receiver.viewport[i] = (float)environment.viewport[i];
-    receiver.viewport[0] += environment.pixel_center[0];
-    receiver.viewport[1] += environment.pixel_center[1];
-    vulkan_shadow_receive(environment.scene_depth, spots.depth, environment.viewport, &receiver);
-#else
+        if (!(spots.mask & 3) || !vulkan_shadow_snapshot(&environment.scene_depth, environment.copied, xgpu_reversed_depth)) return;
+        environment.copied = 1;
+        spot_parameters(&receiver.spots);
+        memcpy(receiver.camera, spots.camera, sizeof(receiver.camera));
+        memcpy(receiver.projection, spots.projection, sizeof(receiver.projection));
+        receiver.reversed = xgpu_reversed_depth;
+        for (i = 0; i < 4; i++) receiver.viewport[i] = (float)environment.viewport[i];
+        receiver.viewport[0] += environment.pixel_center[0];
+        receiver.viewport[1] += environment.pixel_center[1];
+        vulkan_shadow_receive(environment.scene_depth, spots.depth, environment.viewport, &receiver);
+        return;
+    }
+#endif
     if (!(spots.mask&3) || !spot_receiver_prepare()) return;
     if (environment_snapshot())
     {
@@ -403,5 +419,4 @@ void modern_spot_bsp(void)
         spot_bind(&spot_receiver_uniforms); glBindVertexArray(vao); glDrawArrays(GL_TRIANGLES,0,3);
     }
     xgpu_gl_end_external_pass();
-#endif
 }

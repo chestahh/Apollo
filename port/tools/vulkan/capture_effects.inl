@@ -36,7 +36,6 @@ int capture_post_path(char *path, const char *stage)
 	return 1;
 }
 
-#ifndef HALO_VULKAN
 static void capture_window_gl(int width, int height)
 {
 	char path[512], file[600];
@@ -87,7 +86,6 @@ void capture_post_gl(const char *stage, GLuint texture, unsigned width, unsigned
 	if (!out || fwrite(pixels, width * height * stride, 1, out) != 1 || fclose(out)) abort();
 	free(pixels);
 }
-#endif
 
 void capture_effect(const char *name, int target, int window)
 {
@@ -108,11 +106,13 @@ void capture_effect(const char *name, int target, int window)
 	snprintf(path, sizeof(path), "%s/p%03u-%d-%d-%s", config_string("debug.screenshot_directory"),
 		index++, target, window, name);
 #ifdef HALO_VULKAN
+	if (vulkan_ready)
 	{
 		extern void capture_effect_vk(unsigned id, const char *path);
 		capture_effect_vk(vulkan_surface(device.render_target), path);
+		return;
 	}
-#else
+#endif
 	{
 		struct render_target_entry *entry = render_target_get(device.render_target);
 		GLint read, draw;
@@ -143,7 +143,6 @@ void capture_effect(const char *name, int target, int window)
 		if (!out || fwrite(pixels, width * height * stride, 1, out) != 1 || fclose(out)) abort();
 		free(pixels);
 	}
-#endif
 }
 
 /* Use the same writes as the menu. Record the frame drawn with the

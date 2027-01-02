@@ -36,10 +36,7 @@ static void shadow_programs(void)
 	VkFormatProperties spot;
 	enum pipeline_kind kind;
 
-	if (shadow_vertex) return;
-	shadow_vertex = shader("shadow.vert.spv");
-	shadow_fragment = shader("shadow.frag.spv");
-	sky_fragment = shader("shadow.sky.frag.spv");
+	if (shadow_pipelines[shadow_opaque]) return;
 	entry.instructions[0] = driver_id == VK_DRIVER_ID_MESA_LLVMPIPE;
 	entry.instructions[1] = driver_id == VK_DRIVER_ID_NVIDIA_PROPRIETARY;
 	key->topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
@@ -69,8 +66,6 @@ static void shadow_programs(void)
 
 	/* Prepare the ground receiver with the casters during map loading. */
 	SDL_memset(&entry, 0, sizeof(entry));
-	projector_vertex = shader("projector.vert.spv");
-	projector_fragment = shader("projector.frag.spv");
 	receiver_programs(colour ? attachment_index(colour->format) : 0);
 }
 
@@ -128,6 +123,7 @@ static unsigned shadow_image(unsigned width, unsigned height, int cube, unsigned
 	{
 		view.subresourceRange.baseArrayLayer = i;
 		result = vkCreateImageView(device, &view, NULL, &image->faces[i]);
+		if (result == VK_ERROR_DEVICE_LOST) failure("vkCreateImageView for a shadow map", result);
 		if (result != VK_SUCCESS)
 		{
 			image->faces[i] = VK_NULL_HANDLE;
@@ -426,7 +422,6 @@ static int resolve_world_depth(unsigned *scene, int copied, int reversed)
 		view.subresourceRange.aspectMask = VK_IMAGE_ASPECT_STENCIL_BIT;
 		CHECK(vkCreateImageView(device, &view, NULL, &src->faces[1]));
 	}
-	if (!resolve_fragment) resolve_fragment = shader("resolve.frag.spv");
 	state.metrics[0] = reversed ? 0 : 1;
 	post_draw(post_resolve_depth, *scene, z->multisample, 0, 0, 0, 0, w, h, &state);
 	end_rendering();

@@ -26,6 +26,21 @@ def test_video_mouse_and_network_pages(platform):
         xml = (menus / "ce" / filename).read_text(encoding="utf-8")
         assert xml == "\n".join(screens[filename])
         widgets = {w.get("name"): w for w in ET.fromstring(xml).iter("widget")}
+        if folder == "video_settings/display":
+            label = widgets[base + "/renderer_label"]
+            assert label.get("string_list") == base + "/labels"
+            labels = ET.fromstring(xml).find(f"strings[@name='{base}/labels']")
+            assert labels[int(label.get("string_index"))].get("text") == "RENDERER:"
+            assert widgets[base + "/renderer_spinner"].get("values") == "auto|vulkan|opengl"
+            hint = widgets[base + "/help"]
+            rows = {row.get("widget"): row for row in widgets[base + "/options_menu"].findall("child")}
+            depth = base + "/op_color_depth"
+            top = int(hint.get("top"))
+            height = int(hint.get("height"))
+            assert int(hint.get("left")) == int(rows[base + "/op_renderer"].get("x")) + int(label.get("text_x"))
+            assert height >= 3 * int(label.get("height"))
+            assert top >= int(rows[depth].get("y")) + int(widgets[depth].get("height")) + 20
+            assert top + height + 20 <= int(rows[base + "/button_bar"].get("y"))
         if folder == "video_settings/extra_effects":
             looks = [w for w in widgets.values() if w.get("setting") == "display.shield_look"]
             assert [(w.get("strings"), w.get("values")) for w in looks] == [
@@ -82,7 +97,7 @@ def test_video_mouse_and_network_pages(platform):
         if platform == "desktop" and key != "hdr_output":
             expected.append("video_settings/hdr_calibration")
         assert locations.get("display." + key, []) == expected
-    for key in ("mode", "resolution", "window_size", "color_depth"):
+    for key in ("mode", "resolution", "window_size", "color_depth", "renderer"):
         expected = ["video_settings/display"] if platform == "desktop" else []
         assert locations.get("display." + key, []) == expected
     assert locations.get("display.dithering", []) == (["video_settings/screen_effects"] if platform == "desktop" else [])

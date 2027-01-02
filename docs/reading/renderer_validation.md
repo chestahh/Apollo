@@ -55,16 +55,40 @@ alongside those targets.
    cache. Record whether the driver cache was warm or unknown. Never clear
    a player's driver cache. Repeat the route with warm caches and after a
    process restart.
-5. For sustained comparisons use a moving first-person camera for at least
-   180 seconds per scene, with a marked continuous combat minute. Run at
-   least three paired repetitions alternating which backend runs first.
-   Measure reference against itself first. Keep the same warm-up period,
-   scene and settings. Report changed AI or event timing and repeat
-   mismatched runs. Record thermal drift and outliers.
+5. Check [visual parity before timing](#before-timing-a-windows-build).
+   Use the [paired runs](#paired-runs) below. Measure reference against
+   itself first. Keep the same warm-up period, scene and settings. Report
+   changed AI or event timing and repeat mismatched runs. Record thermal
+   drift and outliers.
 6. Retain run manifests, raw timings, summary, selected captures, failure
    logs and a command or input recording that reproduces each run. Remove
    disposable copies after each run, including interrupted runs. Check space
    before the next run. Do not commit map data or generated binaries.
+
+### Paired runs
+
+Keep the four Windows routes and all three shadow modes. Use the same
+camera for each pair, including the fixed firefight. Alternate which
+renderer starts first. Keep the twelve original M0 averages unchanged.
+
+* During iteration, check the affected scene first. Screen all twelve
+  cases with 30 seconds per renderer. Include the event that triggered
+  the change and use identical ticks on both sides. Check the workloads
+  as soon as each run ends. Preserve a failed recording and retry only
+  the invalid side when its partner is still valid.
+* For a final comparison, use three paired 30-second runs per case.
+  Rotate the windows across the opening, middle and late parts of the
+  route. Keep the window times with the results. Compare against the
+  corresponding reference windows as well as the frozen FPS target.
+  Label short windows separately. Don't infer minute statistics or
+  sustained performance from them. Keep valid full-length pairs already
+  measured on the same build. They cover all three windows in one pass.
+* Compare outliers with the observed spread of like-for-like reference
+  runs. Check the original intervals around firing, changes of view and
+  the first use of effects. Extend only the affected case when the FPS
+  or pacing difference exceeds run-to-run variation. Use a continuous
+  180-second route with a marked combat minute for extended runs. Keep
+  all valid results. Never drop a slow run just because it is slow.
 
 ### Frame measurements to add before comparing performance
 
@@ -134,7 +158,7 @@ Use the arithmetic mean of the repeat runs' average FPS as the retention
 target for **each route and shadow mode**. Keep the first combat minute
 as a separate comparison. Never pool scenes, filters or hardware.
 Report each run, the reference spread and the median paired change.
-Repeat ambiguous comparisons before claiming a gain or regression.
+Report differences within the reference spread as inconclusive.
 Use 240 FPS as a diagnostic threshold, including when the reference
 falls below it. Check lows, worst minute, time and longest stretch below 240,
 latency, stutters, memory and load times independently. A faster average

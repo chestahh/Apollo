@@ -9,6 +9,7 @@ Desktop Vulkan 1.3. Keep native driver structures out of the game's
 
 #define VK_NO_PROTOTYPES
 #include <stdlib.h>
+#include <setjmp.h>
 #include <stddef.h>
 #include <string.h>
 #ifdef _WIN32
@@ -20,6 +21,8 @@ Desktop Vulkan 1.3. Keep native driver structures out of the game's
 #include "vulkan_game.h"
 #include "../include/modern_shadows.h"
 #include "../game/map_loading.h"
+
+void platform_log(const char *format, ...) __attribute__((format(printf, 1, 2)));
 
 /* ---------- constants */
 
@@ -257,6 +260,8 @@ struct frame
 	struct recorded_draw window_draw[1 + 8 + 2];
 	unsigned window_count;
 	VkResult result;
+	const char *failed_call;
+	unsigned number;
 	struct stream *streams;
 	struct stream *retired_meshes;
 	struct geometry_cache geometry;
@@ -275,7 +280,7 @@ struct pipeline
 	VkPipeline handle;
 	SDL_Thread *compiler;
 	unsigned pixel_bytes, vertex_bytes;
-	int recorded, prepared;
+	int recorded, prepared, cache_only;
 	struct pipeline *next;
 };
 
@@ -344,6 +349,16 @@ static VkBool32 provoking_vertex_last;
 static int custom_border;
 static VkDriverId driver_id;
 static char device_name[VK_MAX_PHYSICAL_DEVICE_NAME_SIZE];
+static char driver_info[VK_MAX_DRIVER_INFO_SIZE];
+static uint32_t device_version;
+static struct
+{
+	VkPipelineCache handle;
+	VkPipelineCacheHeaderVersionOne header;
+	uint32_t driver_version;
+	VkBool32 cache_control;
+	char *path;
+} pipeline_cache;
 static VkPipeline bound_pipeline;
 static int statistics;
 static unsigned draws, allocated_sets, pipeline_binds, copies, presents;
@@ -449,6 +464,7 @@ static unsigned shadow_query;
 	X(vkDestroySwapchainKHR) \
 	X(vkDeviceWaitIdle) \
 	X(vkEndCommandBuffer) \
+	X(vkEnumerateDeviceExtensionProperties) \
 	X(vkEnumeratePhysicalDevices) \
 	X(vkFreeMemory) \
 	X(vkGetBufferMemoryRequirements) \
@@ -483,13 +499,126 @@ DECLARE(vkCreateInstance)
 
 /* ---------- private code */
 
-static void failure(const char *call, int result)
+/* Before the first present there are no workers or game resources.
+   Unwind device setup on the window thread before asking the player. */
+static jmp_buf *starting;
+static struct vulkan_error startup_error;
+
+const struct vulkan_error *vulkan_startup_error(void)
 {
-	SDL_Log("Vulkan: %s failed (%d)", call, result);
-	exit(EXIT_FAILURE);
+	return &startup_error;
 }
 
-#define CHECK(call) do { VkResult result_ = (call); if (result_ != VK_SUCCESS) failure(#call, result_); } while (0)
+static void describe_error(struct vulkan_error *error, const char *reason, const char *call, int result)
+{
+	const char *name = "VkResult";
+	char operation[512], display[256];
+
+	switch (result)
+	{
+	case VK_ERROR_DEVICE_LOST:
+		name = "VK_ERROR_DEVICE_LOST";
+		reason = "a lost connection to the graphics device";
+		break;
+	case VK_ERROR_OUT_OF_DEVICE_MEMORY:
+		name = "VK_ERROR_OUT_OF_DEVICE_MEMORY";
+		reason = "insufficient graphics memory";
+		break;
+	case VK_ERROR_OUT_OF_HOST_MEMORY:
+		name = "VK_ERROR_OUT_OF_HOST_MEMORY";
+		reason = "insufficient system memory";
+		break;
+	case VK_ERROR_SURFACE_LOST_KHR:
+		name = "VK_ERROR_SURFACE_LOST_KHR";
+		reason = "the loss of the display surface";
+		break;
+	case VK_ERROR_INITIALIZATION_FAILED: name = "VK_ERROR_INITIALIZATION_FAILED"; break;
+	case VK_ERROR_INCOMPATIBLE_DRIVER: name = "VK_ERROR_INCOMPATIBLE_DRIVER"; break;
+	case VK_ERROR_EXTENSION_NOT_PRESENT: name = "VK_ERROR_EXTENSION_NOT_PRESENT"; break;
+	case VK_ERROR_FEATURE_NOT_PRESENT: name = "VK_ERROR_FEATURE_NOT_PRESENT"; break;
+	case VK_ERROR_FORMAT_NOT_SUPPORTED: name = "VK_ERROR_FORMAT_NOT_SUPPORTED"; break;
+	case VK_ERROR_TOO_MANY_OBJECTS: name = "VK_ERROR_TOO_MANY_OBJECTS"; break;
+	case VK_ERROR_MEMORY_MAP_FAILED: name = "VK_ERROR_MEMORY_MAP_FAILED"; break;
+	case VK_ERROR_OUT_OF_POOL_MEMORY: name = "VK_ERROR_OUT_OF_POOL_MEMORY"; break;
+	case VK_ERROR_FRAGMENTED_POOL: name = "VK_ERROR_FRAGMENTED_POOL"; break;
+	case VK_ERROR_NATIVE_WINDOW_IN_USE_KHR: name = "VK_ERROR_NATIVE_WINDOW_IN_USE_KHR"; break;
+	case VK_ERROR_UNKNOWN: name = "VK_ERROR_UNKNOWN"; break;
+	case VK_INCOMPLETE: name = "VK_INCOMPLETE"; break;
+	case VK_TIMEOUT: name = "VK_TIMEOUT"; break;
+	}
+	SDL_strlcpy(error->reason, reason, sizeof(error->reason));
+	if (result)
+		SDL_snprintf(operation, sizeof(operation), "%s returned %s (%d).", call, name, result);
+	else
+		SDL_strlcpy(operation, call, sizeof(operation));
+	if (!device_version)
+	{
+		SDL_strlcpy(error->details, operation, sizeof(error->details));
+		return;
+	}
+	if (!device)
+		SDL_strlcpy(display, "Device creation did not finish.", sizeof(display));
+	else if (!image_count)
+		SDL_strlcpy(display, "The presentation images are not ready yet.", sizeof(display));
+	else
+		SDL_snprintf(display, sizeof(display),
+			"Window: %ux%u, %d bits per channel, %u images. Frames in flight: %u. "
+			"Frame being prepared: %u. Presentation thread: %s. Command thread: %s.",
+			extent.width, extent.height, window_bits, image_count, frame_count, presents,
+			present_thread ? "on" : "off", record_thread ? "on" : "off");
+	SDL_snprintf(error->details, sizeof(error->details),
+		"%s\nGPU: %s (%04x:%04x), Vulkan %u.%u.%u. Driver: %s.\n%s",
+		operation, device_name, pipeline_cache.header.vendorID, pipeline_cache.header.deviceID,
+		VK_API_VERSION_MAJOR(device_version), VK_API_VERSION_MINOR(device_version), VK_API_VERSION_PATCH(device_version),
+		driver_info, display);
+}
+
+static void fail_with_reason(const char *reason, const char *call, int result)
+{
+	struct vulkan_error error = {0};
+
+	if (starting)
+	{
+		describe_error(&startup_error, reason, call, result);
+		longjmp(*starting, 1);
+	}
+	describe_error(&error, reason, call, result);
+	vulkan_fatal_error(&error);
+	/* Do not wait for a failed submission or a lost device at exit. */
+	_Exit(EXIT_FAILURE);
+}
+
+static void failure(const char *call, VkResult result)
+{
+	fail_with_reason("a graphics driver error", call, result);
+}
+
+static void resource_failure(const char *resource, unsigned count)
+{
+	char detail[256];
+
+	SDL_snprintf(detail, sizeof(detail), "Could not allocate %s (%u).", resource, count);
+	fail_with_reason("insufficient system memory", detail, 0);
+}
+
+static void call_failed(const char *function, const char *expression, VkResult result)
+{
+	char detail[192];
+	const char *arguments = SDL_strchr(expression, '(');
+
+	SDL_snprintf(detail, sizeof(detail), "%s: %.*s", function,
+		arguments ? (int)(arguments - expression) : (int)SDL_strlen(expression), expression);
+	failure(detail, result);
+}
+
+#define CHECK(call) do { VkResult result_ = (call); if (result_ != VK_SUCCESS) call_failed(__func__, #call, result_); } while (0)
+
+/* A failed create can overwrite its output. Startup cleanup must only
+   destroy handles returned by successful calls. */
+#define CREATE(function, info, handle) do { \
+	VkResult result_ = function(device, &(info), NULL, &(handle)); \
+	if (result_ != VK_SUCCESS) { (handle) = VK_NULL_HANDLE; call_failed(__func__, #function, result_); } \
+} while (0)
 
 static void release_images(unsigned count);
 
@@ -516,6 +645,7 @@ static VkResult allocate(const VkMemoryRequirements *needs, VkMemoryPropertyFlag
 		release_images(unused_count);
 		result = vkAllocateMemory(device, &info, NULL, memory);
 	}
+	if (result != VK_SUCCESS) *memory = VK_NULL_HANDLE;
 	return result;
 }
 
@@ -525,6 +655,7 @@ static VkResult allocate_texture(struct image *image, VkMemoryRequirements needs
 {
 	struct texture_block *block;
 	VkDeviceSize stride = SDL_max(needs.alignment, 4096);
+	VkResult result;
 	unsigned slot;
 
 	/* Bound the number of partly filled blocks for odd texture sizes. */
@@ -537,9 +668,11 @@ static VkResult allocate_texture(struct image *image, VkMemoryRequirements needs
 		block = SDL_malloc(sizeof(*block));
 		if (!block) return VK_ERROR_OUT_OF_HOST_MEMORY;
 		needs.size = stride * 32;
-		if (allocate(&needs, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, VK_NULL_HANDLE, &block->memory) != VK_SUCCESS)
+		result = allocate(&needs, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, VK_NULL_HANDLE, &block->memory);
+		if (result != VK_SUCCESS)
 		{
 			SDL_free(block);
+			if (result == VK_ERROR_DEVICE_LOST) return result;
 			needs.size = image->allocation;
 			return allocate(&needs, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, VK_NULL_HANDLE, &image->memory);
 		}
@@ -675,6 +808,7 @@ static void begin_frame(void)
 	unsigned i;
 
 	frame = frame == &frames[frame_count - 1] || !frame ? frames : frame + 1;
+	frame->number = presents;
 	CHECK(vkWaitForFences(device, 1, &frame->done, VK_TRUE, UINT64_MAX));
 	/* A completed batch can outlive its slot. Never check a later
 	   submission's fence when reading these results after the swap. */
@@ -747,21 +881,25 @@ static unsigned char *reserve_stream(struct stream **list, unsigned bytes, VkBuf
 		VkBufferCreateInfo info = { VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO };
 		VkMemoryRequirements needs;
 		VkMemoryPropertyFlags mapped = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+		VkResult result = VK_ERROR_FEATURE_NOT_PRESENT;
 
 		stream = SDL_calloc(1, sizeof(*stream));
-		if (!stream) failure("stream", bytes);
+		if (!stream) resource_failure("a stream for this many bytes", bytes);
 		stream->next = *list;
 		*list = stream;
 		info.size = stream->size = SDL_max(local_block ? local_block : STREAM_SIZE, bytes);
 		info.usage = VK_BUFFER_USAGE_VERTEX_BUFFER_BIT | VK_BUFFER_USAGE_INDEX_BUFFER_BIT |
 			VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT;
-		CHECK(vkCreateBuffer(device, &info, NULL, &stream->buffer));
+		CREATE(vkCreateBuffer, info, stream->buffer);
 		vkGetBufferMemoryRequirements(device, stream->buffer, &needs);
 		/* The GPU reads cached geometry and caster meshes many times.
 		   Prefer mapped device memory for these blocks. Rewriting draw
 		   constants there every frame costs more CPU time. */
-		if (!local_block || allocate(&needs, mapped | VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, VK_NULL_HANDLE, &stream->memory) != VK_SUCCESS)
-			CHECK(allocate(&needs, mapped, VK_NULL_HANDLE, &stream->memory));
+		if (local_block)
+			result = allocate(&needs, mapped | VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, VK_NULL_HANDLE, &stream->memory);
+		if (result != VK_SUCCESS && result != VK_ERROR_DEVICE_LOST)
+			result = allocate(&needs, mapped, VK_NULL_HANDLE, &stream->memory);
+		if (result != VK_SUCCESS) failure("vkAllocateMemory for a vertex or upload buffer", result);
 		CHECK(vkBindBufferMemory(device, stream->buffer, stream->memory, 0));
 		CHECK(vkMapMemory(device, stream->memory, 0, VK_WHOLE_SIZE, 0, (void **)&stream->mapped));
 	}
@@ -1094,6 +1232,18 @@ static void begin_rendering(void)
 	rendering = 1;
 }
 
+static VkResult image_error(const char *call, VkResult result, const VkImageCreateInfo *info)
+{
+	char message[256];
+
+	SDL_snprintf(message, sizeof(message), "%s for a %ux%ux%u image (format %d, %u layers, %u levels, %u samples)",
+		call, info->extent.width, info->extent.height, info->extent.depth, info->format,
+		info->arrayLayers, info->mipLevels, info->samples);
+	if (result == VK_ERROR_DEVICE_LOST) failure(message, result);
+	platform_log("Vulkan: %s returned %d", message, result);
+	return result;
+}
+
 static VkResult try_create_image(unsigned id, VkFormat format, unsigned kind, unsigned levels,
 	unsigned width, unsigned height, unsigned slices, int target)
 {
@@ -1128,7 +1278,7 @@ static VkResult try_create_image(unsigned id, VkFormat format, unsigned kind, un
 
 		result = vkGetPhysicalDeviceImageFormatProperties(gpu, format, info.imageType, info.tiling,
 			info.usage, info.flags, &limits);
-		if (result != VK_SUCCESS) return result;
+		if (result != VK_SUCCESS) return image_error("vkGetPhysicalDeviceImageFormatProperties", result, &info);
 		if (width > limits.maxExtent.width || height > limits.maxExtent.height ||
 			info.arrayLayers > limits.maxArrayLayers) return VK_ERROR_FORMAT_NOT_SUPPORTED;
 	}
@@ -1136,7 +1286,7 @@ static VkResult try_create_image(unsigned id, VkFormat format, unsigned kind, un
 	if (result != VK_SUCCESS)
 	{
 		image->image = VK_NULL_HANDLE;
-		return result;
+		return image_error("vkCreateImage", result, &info);
 	}
 	request.image = image->image;
 	needs.pNext = &dedicated;
@@ -1152,10 +1302,10 @@ static VkResult try_create_image(unsigned id, VkFormat format, unsigned kind, un
 	if (result != VK_SUCCESS)
 	{
 		image->memory = VK_NULL_HANDLE;
-		return result;
+		return image_error("Allocating device memory", result, &info);
 	}
 	result = vkBindImageMemory(device, image->image, image->memory, image->slot * image->allocation);
-	if (result != VK_SUCCESS) return result;
+	if (result != VK_SUCCESS) return image_error("vkBindImageMemory", result, &info);
 	view.image = image->image;
 	view.components = image->channels;
 	if (!target && format == VK_FORMAT_R8_UNORM) view.components.a = VK_COMPONENT_SWIZZLE_R;
@@ -1164,8 +1314,12 @@ static VkResult try_create_image(unsigned id, VkFormat format, unsigned kind, un
 	view.subresourceRange = image->range;
 	if (!target && format == depth_format) view.subresourceRange.aspectMask = VK_IMAGE_ASPECT_DEPTH_BIT;
 	result = vkCreateImageView(device, &view, NULL, &image->view);
-	if (result != VK_SUCCESS) image->view = VK_NULL_HANDLE;
-	return result;
+	if (result != VK_SUCCESS)
+	{
+		image->view = VK_NULL_HANDLE;
+		return image_error("vkCreateImageView", result, &info);
+	}
+	return VK_SUCCESS;
 }
 
 static struct image *create_image(unsigned id, VkFormat format, unsigned kind, unsigned levels,
@@ -1185,7 +1339,7 @@ unsigned vulkan_limit(int volume)
 static void new_texture(unsigned id)
 {
 	images[id] = SDL_calloc(1, sizeof(struct image));
-	if (!images[id]) failure("texture", id);
+	if (!images[id]) resource_failure("a texture record for slot", id);
 }
 
 unsigned vulkan_texture(void)
@@ -1201,7 +1355,7 @@ unsigned vulkan_texture(void)
 			return next_image;
 		}
 	}
-	failure("texture limit", MAX_IMAGES);
+	fail_with_reason("too many textures", "No free Vulkan texture slots remain.", 0);
 	return 0;
 }
 
@@ -1378,7 +1532,7 @@ void vulkan_depth_mode(int reversed)
 		VK_IMAGE_TYPE_2D, VK_IMAGE_TILING_OPTIMAL, usage, 0, &limits) == VK_SUCCESS)
 		depth_format = VK_FORMAT_D24_UNORM_S8_UINT;
 	else if (!reversed)
-		SDL_Log("Vulkan: 24-bit depth unavailable, using 32-bit float");
+		platform_log("Vulkan: 24-bit depth unavailable, using 32-bit float");
 }
 
 static unsigned supported_sample_count(unsigned requested)
@@ -1410,7 +1564,7 @@ unsigned vulkan_prepare_samples(unsigned requested)
 	unsigned samples = supported_sample_count(requested);
 	unsigned i, id;
 
-	if (requested != samples) SDL_Log("Vulkan: %ux MSAA requested, using %u", requested, samples);
+	if (requested != samples) platform_log("Vulkan: %ux MSAA requested, using %u", requested, samples);
 	for (i = 0; i < SDL_arraysize(targets); i++)
 		for (id = targets[i]; id; id = images[id]->next_target)
 		{
@@ -1664,7 +1818,7 @@ unsigned vulkan_target_mips(const unsigned *ids, unsigned levels, unsigned width
 	if (!chain)
 	{
 		chain = SDL_calloc(1, sizeof(*chain));
-		if (!chain) failure("rendered mip levels", levels);
+		if (!chain) resource_failure("rendered mip levels", levels);
 		chain->next = base->mips;
 		base->mips = chain;
 		chain->texture = vulkan_texture();
@@ -1696,14 +1850,6 @@ unsigned vulkan_target_mips(const unsigned *ids, unsigned levels, unsigned width
 /* Keep driver data out of the GL program files. Reject a partial write
    or a different driver before handing the bytes back to Vulkan. */
 #define PIPELINE_CACHE_LIMIT (64u * 1024 * 1024)
-
-static struct
-{
-	VkPipelineCache handle;
-	VkPipelineCacheHeaderVersionOne header;
-	uint32_t driver_version;
-	char *path;
-} pipeline_cache;
 
 struct cache_file
 {
@@ -1760,26 +1906,28 @@ void vulkan_open_cache(const char *root)
 	}
 	result = vkCreatePipelineCache(device, &info, NULL, &pipeline_cache.handle);
 	SDL_free((void *)info.pInitialData);
+	if (result == VK_ERROR_DEVICE_LOST) failure("vkCreatePipelineCache", result);
 	if (result != VK_SUCCESS && info.initialDataSize)
 	{
 		info.initialDataSize = 0;
 		info.pInitialData = NULL;
 		result = vkCreatePipelineCache(device, &info, NULL, &pipeline_cache.handle);
+		if (result == VK_ERROR_DEVICE_LOST) failure("vkCreatePipelineCache", result);
 	}
 	if (result != VK_SUCCESS)
 	{
 		pipeline_cache.handle = VK_NULL_HANDLE;
-		SDL_Log("Vulkan: pipeline cache unavailable (%d)", result);
+		platform_log("Vulkan: pipeline cache unavailable (%d)", result);
 	}
-	else SDL_Log("Vulkan: opened pipeline cache with %u bytes", (unsigned)info.initialDataSize);
+	else platform_log("Vulkan: opened pipeline cache with %u bytes", (unsigned)info.initialDataSize);
 }
 
-static void write_cache_file(const char *path, unsigned version, const void *data, size_t bytes)
+static int write_cache_file(const char *path, unsigned version, const void *data, size_t bytes)
 {
 	struct cache_file file;
 	SDL_IOStream *stream;
 	char *temporary;
-	int saved;
+	int saved = 0;
 
 	if (SDL_asprintf(&temporary, "%s.%llu.tmp", path,
 			(unsigned long long)SDL_GetPerformanceCounter()) >= 0)
@@ -1793,14 +1941,13 @@ static void write_cache_file(const char *path, unsigned version, const void *dat
 		{
 			saved = SDL_WriteIO(stream, &file, sizeof(file)) == sizeof(file) &&
 				SDL_WriteIO(stream, data, bytes) == bytes;
-			if (!SDL_CloseIO(stream) || !saved || !SDL_RenamePath(temporary, path))
-			{
-				SDL_Log("Vulkan: cannot save pipeline cache: %s", SDL_GetError());
-				SDL_RemovePath(temporary);
-			}
+			saved = SDL_CloseIO(stream) && saved && SDL_RenamePath(temporary, path);
+			if (!saved) SDL_RemovePath(temporary);
 		}
 		SDL_free(temporary);
 	}
+	if (!saved) platform_log("Vulkan: cannot save %s: %s", path, SDL_GetError());
+	return saved;
 }
 
 static void write_pipeline_cache(void)
@@ -1989,6 +2136,8 @@ static VkResult create_pipeline(struct pipeline *entry, unsigned size, unsigned 
 	info.pDepthStencilState = &z;
 	info.pColorBlendState = &blend;
 	info.pDynamicState = &states;
+	if (kind == game_pipeline && entry->cache_only)
+		info.flags |= VK_PIPELINE_CREATE_FAIL_ON_PIPELINE_COMPILE_REQUIRED_BIT;
 	return vkCreateGraphicsPipelines(device, pipeline_cache.handle, 1, &info, NULL, &entry->handle);
 }
 
@@ -2033,7 +2182,7 @@ static struct pipeline *find_pipeline(const struct vulkan_pipeline *key, const s
 			!memcmp(program, entry->program + 1, size) && !memcmp(state->program, entry->instructions + 1, bytes))
 			return entry;
 	entry = SDL_calloc(1, sizeof(*entry));
-	if (!entry) failure("pipeline", 0);
+	if (!entry) resource_failure("pipeline", 1);
 	entry->key = *key;
 	entry->program[0] = features;
 	memcpy(entry->program + 1, program, size);
@@ -2049,18 +2198,29 @@ static struct pipeline *find_pipeline(const struct vulkan_pipeline *key, const s
 static int SDLCALL compile_game_pipeline(void *data)
 {
 	struct pipeline *entry = data;
+	VkResult result = create_pipeline(entry, entry->pixel_bytes, entry->vertex_bytes, game_pipeline);
 
-	/* On failure the first draw will retry on the game thread. */
-	if (create_pipeline(entry, entry->pixel_bytes, entry->vertex_bytes, game_pipeline) != VK_SUCCESS)
+	/* Compile only the misses while the loading screen is still up. */
+	if (entry->cache_only && result == VK_PIPELINE_COMPILE_REQUIRED)
+	{
+		entry->cache_only = 0;
+		result = create_pipeline(entry, entry->pixel_bytes, entry->vertex_bytes, game_pipeline);
+	}
+	if (result != VK_SUCCESS)
+	{
+		entry->cache_only = 0;
 		entry->handle = VK_NULL_HANDLE;
-	return 0;
+	}
+	return result;
 }
 
 static void finish_pipeline(struct pipeline *entry)
 {
 	unsigned i;
+	int result;
 
-	SDL_WaitThread(entry->compiler, NULL);
+	SDL_WaitThread(entry->compiler, &result);
+	if (result == VK_ERROR_DEVICE_LOST) failure("vkCreateGraphicsPipelines on the compiler thread", result);
 	entry->compiler = NULL;
 	for (i = 0; i < SDL_arraysize(pipeline_jobs); i++)
 		if (pipeline_jobs[i] == entry) pipeline_jobs[i] = NULL;
@@ -2084,7 +2244,8 @@ static void prepare_game_pipeline(struct pipeline *entry, int loading)
 		pipeline_jobs[i] = entry;
 		return;
 	}
-	if (loading) compile_game_pipeline(entry);
+	if (loading && compile_game_pipeline(entry) == VK_ERROR_DEVICE_LOST)
+		failure("vkCreateGraphicsPipelines during loading", VK_ERROR_DEVICE_LOST);
 }
 
 void vulkan_finish_preparation(void)
@@ -2174,12 +2335,12 @@ void vulkan_prepare_material(struct vulkan_draw *draw, const struct vulkan_state
 	struct vulkan_pipeline *key = &draw->pipeline;
 	struct pipeline *entry;
 
-	key->attached = 1;
 	key->format = screen_index(hdr ? HDR_COLOUR : deep ? DEEP_COLOUR : COLOUR);
 	key->samples = samples ? samples : 1;
 	key->coverage = use_coverage(key, state);
 	entry = select_pipeline(key, state, draw);
 	prepare_game_pipeline(entry, 1);
+	record_pipeline(entry);
 }
 
 static VkPipeline get_pipeline(const struct vulkan_pipeline *key, const struct vulkan_state *uniform,
@@ -2198,11 +2359,7 @@ static VkPipeline get_pipeline(const struct vulkan_pipeline *key, const struct v
 			prepare_decals(key, state, entry->instructions[0], entry->program[0]);
 	}
 	entry->prepared = 0;
-	if (prepare.path && !entry->recorded && prepare.count < SDL_arraysize(prepare.entries))
-	{
-		entry->recorded = 1;
-		prepare.entries[prepare.count++] = entry;
-	}
+	record_pipeline(entry);
 	return entry->handle;
 }
 
@@ -2223,7 +2380,7 @@ static VkSampler get_sampler(const struct vulkan_sampler *key)
 	for (entry = samplers[slot]; entry; entry = entry->next)
 		if (!memcmp(key, &entry->key, sizeof(*key))) return entry->handle;
 	entry = SDL_calloc(1, sizeof(*entry));
-	if (!entry) failure("sampler", 0);
+	if (!entry) resource_failure("sampler", 1);
 	entry->key = *key;
 	entry->next = samplers[slot];
 	samplers[slot] = entry;
@@ -2272,7 +2429,7 @@ static VkSampler get_sampler(const struct vulkan_sampler *key)
 		info.mipLodBias = (int)(bias + (bias < 0 ? -0.5f : 0.5f)) / 256.0f;
 	}
 	info.mipLodBias = SDL_clamp(info.mipLodBias, -max_lod_bias, max_lod_bias);
-	CHECK(vkCreateSampler(device, &info, NULL, &entry->handle));
+	CREATE(vkCreateSampler, info, entry->handle);
 	return entry->handle;
 }
 
@@ -2428,12 +2585,12 @@ static VkDescriptorSet draw_set(const struct vulkan_draw *draw, VkBuffer buffer,
 		VkDescriptorPoolCreateInfo info = { VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO };
 
 		sets = SDL_calloc(1, sizeof(*sets));
-		if (!sets) failure("descriptors", 0);
+		if (!sets) resource_failure("descriptors", 1);
 		*link = sets;
 		info.maxSets = SET_COUNT;
 		info.poolSizeCount = SDL_arraysize(counts);
 		info.pPoolSizes = counts;
-		CHECK(vkCreateDescriptorPool(device, &info, NULL, &sets->pool));
+		CREATE(vkCreateDescriptorPool, info, sets->pool);
 	}
 	set = sets->handles[sets->used];
 	if (!set)
@@ -2705,7 +2862,6 @@ static struct recorded_draw *queue_draw(VkPipeline pipeline, VkDescriptorSet set
 	return item;
 }
 
-static VkShaderModule shader(const char *name);
 /* The fence waits for the transfer. Make its writes visible to the
    CPU before reading the coherent mapping. */
 static void copy_to_host(VkCommandBuffer buffer, VkImage image, VkImageLayout layout,
@@ -2854,7 +3010,7 @@ int vulkan_shadow_blur(unsigned source, unsigned destination)
 static void present_blit(struct frame *slot, VkImage destination);
 static void present_draw(struct frame *slot, const struct present_image *destination);
 
-static VkResult submit_frame(struct frame *slot)
+static VkResult submit_frame(struct frame *slot, int clear_window)
 {
 	VkSubmitInfo submit = { VK_STRUCTURE_TYPE_SUBMIT_INFO };
 	VkPipelineStageFlags wait = VK_PIPELINE_STAGE_TRANSFER_BIT;
@@ -2863,24 +3019,32 @@ static VkResult submit_frame(struct frame *slot)
 	VkResult result, acquired = VK_SUCCESS;
 
 	record_commands(slot);
-	if (slot->back_buffer)
+	if (slot->back_buffer || clear_window)
 	{
 		acquired = vkAcquireNextImageKHR(device, chain, UINT64_MAX, slot->acquired, VK_NULL_HANDLE, &index);
 		if (acquired == VK_ERROR_OUT_OF_DATE_KHR)
 			index = UINT32_MAX;
 		else if (acquired == VK_SUCCESS || acquired == VK_SUBOPTIMAL_KHR)
 		{
-			if (slot->window_count)
+			if (slot->window_count || clear_window)
 			{
 				wait = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
 				present_draw(slot, &present_images[index]);
 			}
 			else present_blit(slot, present_images[index].image);
 		}
-		else return acquired;
+		else
+		{
+			slot->failed_call = "vkAcquireNextImageKHR";
+			return acquired;
+		}
 	}
 	result = vkEndCommandBuffer(slot->commands);
-	if (result != VK_SUCCESS) return result;
+	if (result != VK_SUCCESS)
+	{
+		slot->failed_call = "vkEndCommandBuffer";
+		return result;
+	}
 	if (index != UINT32_MAX)
 	{
 		submit.waitSemaphoreCount = submit.signalSemaphoreCount = 1;
@@ -2891,13 +3055,18 @@ static VkResult submit_frame(struct frame *slot)
 	submit.commandBufferCount = 1;
 	submit.pCommandBuffers = &slot->commands;
 	result = vkQueueSubmit(queue, 1, &submit, slot->done);
-	if (result != VK_SUCCESS) return result;
+	if (result != VK_SUCCESS)
+	{
+		slot->failed_call = "vkQueueSubmit";
+		return result;
+	}
 	if (index == UINT32_MAX) return acquired;
 	present.waitSemaphoreCount = present.swapchainCount = 1;
 	present.pWaitSemaphores = &present_images[index].ready;
 	present.pSwapchains = &chain;
 	present.pImageIndices = &index;
 	result = vkQueuePresentKHR(queue, &present);
+	if (result != VK_SUCCESS) slot->failed_call = "vkQueuePresentKHR";
 	return result == VK_SUCCESS ? acquired : result;
 }
 
@@ -2919,16 +3088,22 @@ static int SDLCALL present_loop(void *unused)
 		if (stop_present) return 0;
 		slot = present_queue[next];
 		next = (next + 1) % MAX_FRAMES;
-		slot->result = submit_frame(slot);
+		slot->result = submit_frame(slot, 0);
 		SDL_SignalSemaphore(present_done);
 	}
 }
 
-static void check_present(VkResult result)
+static void check_present(struct frame *slot, VkResult result)
 {
 	if (result == VK_ERROR_OUT_OF_DATE_KHR) recreate = 1;
 	else if (result == VK_SUBOPTIMAL_KHR) suboptimal = 1;
-	else CHECK(result);
+	else if (result != VK_SUCCESS)
+	{
+		char call[96];
+
+		SDL_snprintf(call, sizeof(call), "Frame %u: %s", slot->number, slot->failed_call);
+		failure(call, result);
+	}
 }
 
 static void finish_present(unsigned keep)
@@ -2942,7 +3117,7 @@ static void finish_present(unsigned keep)
 			while (!SDL_WaitSemaphoreTimeout(present_done, 2))
 				if (SDL_IsMainThread()) SDL_PumpEvents();
 		}
-		check_present(present_queue[present_first]->result);
+		check_present(present_queue[present_first], present_queue[present_first]->result);
 		present_first = (present_first + 1) % MAX_FRAMES;
 		presenting--;
 	}
@@ -3000,7 +3175,7 @@ static int read_queries(struct visibility_batch *batch)
 	{
 		VkResult status = vkGetFenceStatus(device, batch->frame->done);
 		if (status == VK_NOT_READY) return 0;
-		CHECK(status);
+		if (status != VK_SUCCESS) failure("vkGetFenceStatus for visibility queries", status);
 	}
 	if (batch->queries)
 		CHECK(vkGetQueryPoolResults(device, batch->pool, 0, batch->queries,
@@ -3100,6 +3275,15 @@ static int window_color(const VkSurfaceFormatKHR *format)
 	return format->format == VK_FORMAT_B8G8R8A8_UNORM || format->format == COLOUR ? 8 : 0;
 }
 
+static void check_window_result(VkResult result, const char *operation, void *storage)
+{
+	if (result != VK_SUCCESS)
+	{
+		SDL_free(storage);
+		failure(operation, result);
+	}
+}
+
 static int resize(void)
 {
 	VkSwapchainCreateInfoKHR info = { VK_STRUCTURE_TYPE_SWAPCHAIN_CREATE_INFO_KHR };
@@ -3133,19 +3317,25 @@ static int resize(void)
 	CHECK(vkDeviceWaitIdle(device));
 	release_chain();
 	CHECK(vkGetPhysicalDeviceSurfaceFormatsKHR(gpu, surface, &count, NULL));
+	if (!count) fail_with_reason("a display error", "The driver returned no surface formats.", 0);
 	formats = SDL_calloc(count, sizeof(*formats));
-	if (!formats || !count) failure("surface formats", count);
-	CHECK(vkGetPhysicalDeviceSurfaceFormatsKHR(gpu, surface, &count, formats));
+	if (!formats) resource_failure("surface formats", count);
+	check_window_result(vkGetPhysicalDeviceSurfaceFormatsKHR(gpu, surface, &count, formats),
+		"vkGetPhysicalDeviceSurfaceFormatsKHR", formats);
 	for (i = 0; i < count; i++)
 		if (window_color(&formats[i]) == requested_bits) break;
 	if (i == count && requested_bits != 8)
 	{
-		SDL_Log("Vulkan: no %d-bit window, using 8-bit SDR", requested_bits);
+		platform_log("Vulkan: no %d-bit window, using 8-bit SDR", requested_bits);
 		for (i = 0; i < count; i++)
 			if (window_color(&formats[i]) == 8) break;
 	}
-	if (i == count || !(caps.supportedUsageFlags & VK_IMAGE_USAGE_TRANSFER_DST_BIT))
-		failure("window transfer destination", count);
+	if (i == count || !(caps.supportedUsageFlags & VK_IMAGE_USAGE_TRANSFER_DST_BIT) ||
+		!(caps.supportedUsageFlags & VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT))
+	{
+		SDL_free(formats);
+		fail_with_reason("a display error", "No window format supports both image transfers and drawing.", 0);
+	}
 	window_bits = window_color(&formats[i]);
 	window_format = formats[i].format;
 	info.imageFormat = formats[i].format;
@@ -3156,8 +3346,9 @@ static int resize(void)
 	{
 		CHECK(vkGetPhysicalDeviceSurfacePresentModesKHR(gpu, surface, &count, NULL));
 		modes = SDL_calloc(count, sizeof(*modes));
-		if (!modes) failure("present modes", count);
-		CHECK(vkGetPhysicalDeviceSurfacePresentModesKHR(gpu, surface, &count, modes));
+		if (!modes) resource_failure("present modes", count);
+		check_window_result(vkGetPhysicalDeviceSurfacePresentModesKHR(gpu, surface, &count, modes),
+			"vkGetPhysicalDeviceSurfacePresentModesKHR", modes);
 		for (i = 0; i < count; i++)
 			if (modes[i] == VK_PRESENT_MODE_IMMEDIATE_KHR ||
 				(modes[i] == VK_PRESENT_MODE_MAILBOX_KHR && info.presentMode == VK_PRESENT_MODE_FIFO_KHR))
@@ -3173,33 +3364,36 @@ static int resize(void)
 	info.preTransform = caps.currentTransform;
 	info.compositeAlpha = caps.supportedCompositeAlpha & -caps.supportedCompositeAlpha;
 	info.clipped = VK_TRUE;
-	CHECK(vkCreateSwapchainKHR(device, &info, NULL, &chain));
-	CHECK(vkGetSwapchainImagesKHR(device, chain, &image_count, NULL));
-	handles = SDL_calloc(image_count, sizeof(*handles));
-	present_images = SDL_calloc(image_count, sizeof(*present_images));
-	if (!handles || !present_images) failure("swapchain images", image_count);
-	CHECK(vkGetSwapchainImagesKHR(device, chain, &image_count, handles));
+	CREATE(vkCreateSwapchainKHR, info, chain);
+	CHECK(vkGetSwapchainImagesKHR(device, chain, &count, NULL));
+	handles = SDL_calloc(count, sizeof(*handles));
+	present_images = SDL_calloc(count, sizeof(*present_images));
+	if (!handles || !present_images)
+	{
+		SDL_free(handles);
+		resource_failure("swapchain images", count);
+	}
+	check_window_result(vkGetSwapchainImagesKHR(device, chain, &count, handles),
+		"vkGetSwapchainImagesKHR", handles);
+	image_count = count;
+	for (i = 0; i < image_count; i++) present_images[i].image = handles[i];
+	SDL_free(handles);
 	for (i = 0; i < image_count; i++)
 	{
 		VkImageViewCreateInfo view = { VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO };
 
-		view.image = present_images[i].image = handles[i];
+		view.image = present_images[i].image;
 		view.viewType = VK_IMAGE_VIEW_TYPE_2D;
 		view.format = window_format;
 		view.subresourceRange = (VkImageSubresourceRange){VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
-		CHECK(vkCreateImageView(device, &view, NULL, &present_images[i].view));
-		CHECK(vkCreateSemaphore(device, &semaphore, NULL, &present_images[i].ready));
+		CREATE(vkCreateImageView, view, present_images[i].view);
+		CREATE(vkCreateSemaphore, semaphore, present_images[i].ready);
 	}
-	SDL_free(handles);
 	recreate = 0;
-	SDL_Log("Vulkan: %ux%u, %u images, presentation mode %d", extent.width, extent.height, image_count, info.presentMode);
+	platform_log("Vulkan: %ux%u, %d bits per channel, %u images, presentation mode %s (%d)",
+		extent.width, extent.height, window_bits, image_count, info.presentMode == VK_PRESENT_MODE_IMMEDIATE_KHR ?
+		"immediate" : info.presentMode == VK_PRESENT_MODE_MAILBOX_KHR ? "mailbox" : "FIFO", info.presentMode);
 	return 1;
-}
-
-void vulkan_window_color(int bits)
-{
-	requested_bits = bits;
-	if (bits != 8) resize();
 }
 
 int vulkan_window_bits(void)
@@ -3356,7 +3550,7 @@ void vulkan_present(void)
 	else
 	{
 		finish_present(0);
-		check_present(submit_frame(frame));
+		check_present(frame, submit_frame(frame, 0));
 	}
 	if (pixels)
 	{
@@ -3386,7 +3580,8 @@ void vulkan_present(void)
 		}
 		capture_path = NULL;
 	}
-	if (statistics && ++presents % 60 == 0)
+	presents++;
+	if (statistics && presents % 60 == 0)
 	{
 		SDL_Log("Vulkan: 60 frames, %u draws, %u sets, %u pipeline binds, %u feedback copies",
 			draws, allocated_sets, pipeline_binds, copies);
@@ -3420,19 +3615,95 @@ static int draw_thread_speed(int active)
 }
 #endif
 
-static VkShaderModule shader(const char *name)
+/* the build validates each module and writes its size and checksum
+into the executable. Check the complete set before creating any module */
+static void load_shaders(void)
 {
+	static const struct
+	{
+		const char *name;
+		VkShaderModule *module;
+		unsigned bytes;
+		uint32_t checksum;
+	} shaders[] =
+	{
+#include "vulkan_shaders.inc"
+	};
 	VkShaderModuleCreateInfo info = { VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO };
-	VkShaderModule module;
-	char *path;
+	const char *base = SDL_GetBasePath();
+	char *path, detail[512];
+	SDL_IOStream *file;
+	unsigned char *data;
+	unsigned i, offset, size = 0;
+	Sint64 length;
 
-	if (SDL_asprintf(&path, "%s%s", SDL_GetBasePath(), name) < 0) failure(name, 0);
-	info.pCode = SDL_LoadFile(path, &info.codeSize);
+	for (i = 0; i < SDL_arraysize(shaders); i++)
+		size += shaders[i].bytes;
+	if (!base) fail_with_reason("an unreadable installation folder", SDL_GetError(), 0);
+	if (SDL_asprintf(&path, "%svulkan-shaders.bin", base) < 0) resource_failure("a shader path", 1);
+	file = SDL_IOFromFile(path, "rb");
+	if (!file)
+	{
+		const char *message = SDL_GetError();
+		const char *name = SDL_strstr(message, path);
+
+		SDL_snprintf(detail, sizeof(detail), "Could not open vulkan-shaders.bin beside OpenCE%s",
+			name ? name + SDL_strlen(path) : ".");
+		SDL_free(path);
+		fail_with_reason("missing or unreadable shaders", detail, 0);
+	}
 	SDL_free(path);
-	if (!info.pCode || info.codeSize % 4) failure(name, 0);
-	CHECK(vkCreateShaderModule(device, &info, NULL, &module));
-	SDL_free((void *)info.pCode);
-	return module;
+	length = SDL_GetIOSize(file);
+	if (length != size)
+	{
+		SDL_snprintf(detail, sizeof(detail), "Expected %u bytes in vulkan-shaders.bin, found %lld.", size, (long long)length);
+		SDL_CloseIO(file);
+		fail_with_reason("an incomplete or mismatched shader file", detail, 0);
+	}
+	data = SDL_malloc(size);
+	if (!data)
+	{
+		SDL_CloseIO(file);
+		resource_failure("shader bytes", size);
+	}
+	if (SDL_ReadIO(file, data, size) != size)
+	{
+		SDL_snprintf(detail, sizeof(detail), "Could not read vulkan-shaders.bin. %s", SDL_GetError());
+		SDL_CloseIO(file);
+		SDL_free(data);
+		fail_with_reason("unreadable shaders", detail, 0);
+	}
+	SDL_CloseIO(file);
+	for (i = offset = 0; i < SDL_arraysize(shaders); i++)
+	{
+		uint32_t checksum = SDL_crc32(0, data + offset, shaders[i].bytes);
+
+		if (checksum != shaders[i].checksum)
+		{
+			SDL_snprintf(detail, sizeof(detail), "vulkan-shaders.bin: %s has CRC32 %08x, expected %08x.",
+				shaders[i].name, checksum, shaders[i].checksum);
+			SDL_free(data);
+			fail_with_reason("a damaged or mismatched shader", detail, 0);
+		}
+		offset += shaders[i].bytes;
+	}
+	for (i = offset = 0; i < SDL_arraysize(shaders); i++)
+	{
+		VkResult result;
+
+		info.codeSize = shaders[i].bytes;
+		info.pCode = (const uint32_t *)(data + offset);
+		result = vkCreateShaderModule(device, &info, NULL, shaders[i].module);
+		if (result != VK_SUCCESS)
+		{
+			*shaders[i].module = VK_NULL_HANDLE;
+			SDL_snprintf(detail, sizeof(detail), "vkCreateShaderModule for %s (%u bytes)", shaders[i].name, shaders[i].bytes);
+			SDL_free(data);
+			fail_with_reason("a shader creation error", detail, result);
+		}
+		offset += shaders[i].bytes;
+	}
+	SDL_free(data);
 }
 
 static void shutdown_device(void)
@@ -3566,8 +3837,51 @@ static void shutdown_device(void)
 #endif
 }
 
+/* a failed query leaves support unknown even if other GPUs lack a feature */
+static int probe_error(const char *call, VkResult result)
+{
+	describe_error(&startup_error, "a failed graphics driver check", call, result);
+	platform_log("Vulkan: %s", startup_error.details);
+	return -1;
+}
+
+static int device_extensions(VkPhysicalDevice candidate)
+{
+	VkExtensionProperties *list;
+	uint32_t count, i;
+	int swapchain = 0, cube = 0;
+	VkResult result;
+
+	result = vkEnumerateDeviceExtensionProperties(candidate, NULL, &count, NULL);
+	if (result != VK_SUCCESS) return probe_error("vkEnumerateDeviceExtensionProperties (count)", result);
+	if (!count)
+	{
+		platform_log("Vulkan: the driver reports no device extensions");
+		return 0;
+	}
+	list = SDL_calloc(count, sizeof(*list));
+	if (!list) return probe_error("Allocating the device extension list", VK_ERROR_OUT_OF_HOST_MEMORY);
+	result = vkEnumerateDeviceExtensionProperties(candidate, NULL, &count, list);
+	if (result != VK_SUCCESS)
+	{
+		SDL_free(list);
+		return probe_error("vkEnumerateDeviceExtensionProperties", result);
+	}
+	for (i = 0; i < count; i++)
+	{
+		if (!SDL_strcmp(list[i].extensionName, VK_KHR_SWAPCHAIN_EXTENSION_NAME)) swapchain = 1;
+		if (!SDL_strcmp(list[i].extensionName, VK_EXT_NON_SEAMLESS_CUBE_MAP_EXTENSION_NAME)) cube = 1;
+	}
+	SDL_free(list);
+	if (!swapchain) platform_log("Vulkan: missing %s", VK_KHR_SWAPCHAIN_EXTENSION_NAME);
+	if (!cube) platform_log("Vulkan: missing %s", VK_EXT_NON_SEAMLESS_CUBE_MAP_EXTENSION_NAME);
+	return swapchain && cube;
+}
+
 static int choose_gpu(VkPhysicalDevice candidate)
 {
+	VkPhysicalDevicePipelineCreationCacheControlFeatures control = {
+		VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PIPELINE_CREATION_CACHE_CONTROL_FEATURES };
 	VkPhysicalDeviceDriverProperties driver = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DRIVER_PROPERTIES };
 	VkPhysicalDeviceCustomBorderColorPropertiesEXT borders = {
 		VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_CUSTOM_BORDER_COLOR_PROPERTIES_EXT };
@@ -3581,42 +3895,72 @@ static int choose_gpu(VkPhysicalDevice candidate)
 	VkPhysicalDeviceDynamicRenderingFeatures dynamic = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DYNAMIC_RENDERING_FEATURES };
 	VkPhysicalDeviceFeatures2 features = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2 };
 	VkQueueFamilyProperties *queues;
+	int extensions;
 	uint32_t count, i;
 	VkBool32 supported;
+	VkResult result;
+	uint32_t version;
 
 	properties.pNext = &driver;
 	driver.pNext = &borders;
 	vkGetPhysicalDeviceProperties2(candidate, &properties);
-	if (properties.properties.apiVersion < VK_API_VERSION_1_3) return 0;
+	version = properties.properties.apiVersion;
+	platform_log("Vulkan: checking %s (%04x:%04x), driver 0x%x, Vulkan %u.%u.%u",
+		properties.properties.deviceName, properties.properties.vendorID, properties.properties.deviceID,
+		properties.properties.driverVersion, VK_API_VERSION_MAJOR(version), VK_API_VERSION_MINOR(version),
+		VK_API_VERSION_PATCH(version));
+	if (version < VK_API_VERSION_1_3)
+	{
+		platform_log("Vulkan: this GPU requires a driver supporting Vulkan 1.3 or later");
+		return 0;
+	}
+	extensions = device_extensions(candidate);
+	if (extensions <= 0) return extensions;
 	/* Projected model maps and the spot array use texelFetch without a sampler. */
 	if (limits->maxPerStageDescriptorSampledImages < 23 || limits->maxDescriptorSetSampledImages < 23)
 	{
-		SDL_Log("Vulkan: %s needs 23 sampled images for model shadows", properties.properties.deviceName);
+		platform_log("Vulkan: model shadows need 23 sampled images. Limits per stage and per set: %u and %u",
+			limits->maxPerStageDescriptorSampledImages, limits->maxDescriptorSetSampledImages);
 		return 0;
 	}
 	features.pNext = &dynamic;
 	dynamic.pNext = &cube;
 	cube.pNext = &provoking;
 	provoking.pNext = &border;
+	border.pNext = &control;
 	vkGetPhysicalDeviceFeatures2(candidate, &features);
 	if (!dynamic.dynamicRendering || !features.features.occlusionQueryPrecise || !features.features.textureCompressionBC ||
-		!features.features.shaderSampledImageArrayDynamicIndexing) return 0;
-	if (!cube.nonSeamlessCubeMap)
+		!features.features.shaderSampledImageArrayDynamicIndexing || !cube.nonSeamlessCubeMap)
 	{
-		SDL_Log("Vulkan: %s lacks %s", properties.properties.deviceName, VK_EXT_NON_SEAMLESS_CUBE_MAP_EXTENSION_NAME);
+		platform_log("Vulkan: missing required features:%s%s%s%s%s",
+			dynamic.dynamicRendering ? "" : " dynamicRendering",
+			features.features.occlusionQueryPrecise ? "" : " occlusionQueryPrecise",
+			features.features.textureCompressionBC ? "" : " textureCompressionBC",
+			features.features.shaderSampledImageArrayDynamicIndexing ? "" : " shaderSampledImageArrayDynamicIndexing",
+			cube.nonSeamlessCubeMap ? "" : " nonSeamlessCubeMap");
 		return 0;
 	}
 	vkGetPhysicalDeviceQueueFamilyProperties(candidate, &count, NULL);
 	queues = SDL_calloc(count, sizeof(*queues));
-	if (!queues) return 0;
+	if (!queues) return probe_error("Allocating the queue list", VK_ERROR_OUT_OF_HOST_MEMORY);
 	vkGetPhysicalDeviceQueueFamilyProperties(candidate, &count, queues);
 	for (i = 0; i < count; i++)
 	{
-		CHECK(vkGetPhysicalDeviceSurfaceSupportKHR(candidate, i, surface, &supported));
+		result = vkGetPhysicalDeviceSurfaceSupportKHR(candidate, i, surface, &supported);
+		if (result != VK_SUCCESS)
+		{
+			SDL_free(queues);
+			return probe_error("vkGetPhysicalDeviceSurfaceSupportKHR", result);
+		}
 		if (supported && (queues[i].queueFlags & VK_QUEUE_GRAPHICS_BIT)) break;
 	}
 	SDL_free(queues);
-	if (i == count) return 0;
+	if (i == count)
+	{
+		platform_log("Vulkan: no queue can both draw and present to this window");
+		return 0;
+	}
+	SDL_zero(startup_error);
 	family = i;
 	max_2d = limits->maxImageDimension2D;
 	supported_samples = limits->framebufferColorSampleCounts & limits->framebufferDepthSampleCounts &
@@ -3632,6 +3976,7 @@ static int choose_gpu(VkPhysicalDevice candidate)
 	mark_shadow_faces = driver_id == VK_DRIVER_ID_NVIDIA_PROPRIETARY && limits->timestampComputeAndGraphics;
 #endif
 	pipeline_cache.driver_version = properties.properties.driverVersion;
+	pipeline_cache.cache_control = control.pipelineCreationCacheControl;
 	pipeline_cache.header.headerSize = sizeof(pipeline_cache.header);
 	pipeline_cache.header.headerVersion = VK_PIPELINE_CACHE_HEADER_VERSION_ONE;
 	pipeline_cache.header.vendorID = properties.properties.vendorID;
@@ -3646,7 +3991,10 @@ static int choose_gpu(VkPhysicalDevice candidate)
 	depth_clamp = features.features.depthClamp;
 	alignment = SDL_max(16, limits->minUniformBufferOffsetAlignment);
 	SDL_strlcpy(device_name, properties.properties.deviceName, sizeof(device_name));
-	SDL_Log("Vulkan: %s", device_name);
+	SDL_snprintf(driver_info, sizeof(driver_info), "%s %s (0x%x)", driver.driverName, driver.driverInfo,
+		properties.properties.driverVersion);
+	device_version = properties.properties.apiVersion;
+	platform_log("Vulkan: %s, driver %s, graphics and presentation queue %u", device_name, driver_info, family);
 	return 1;
 }
 
@@ -3664,6 +4012,7 @@ unsigned vulkan_max_anisotropy(void)
    present the tone-mapped back buffer. */
 static int create_instance(PFN_vkGetInstanceProcAddr load, VkInstanceCreateInfo *info)
 {
+	PFN_vkEnumerateInstanceVersion version;
 	PFN_vkEnumerateInstanceExtensionProperties enumerate;
 	VkExtensionProperties *properties = NULL;
 	const char **names = NULL;
@@ -3671,10 +4020,36 @@ static int create_instance(PFN_vkGetInstanceProcAddr load, VkInstanceCreateInfo 
 	uint32_t i, count = 0;
 	VkResult result;
 
-	if (!load || !info->ppEnabledExtensionNames) return 0;
+	if (!load || !info->ppEnabledExtensionNames)
+	{
+		describe_error(&startup_error, "a Vulkan loader error", SDL_GetError(), 0);
+		return 0;
+	}
+	version = (PFN_vkEnumerateInstanceVersion)load(NULL, "vkEnumerateInstanceVersion");
+	i = VK_API_VERSION_1_0;
+	result = version ? version(&i) : VK_SUCCESS;
+	if (result != VK_SUCCESS)
+	{
+		probe_error("vkEnumerateInstanceVersion", result);
+		SDL_SetError("%s", startup_error.details);
+		return 0;
+	}
+	platform_log("Vulkan: loader %u.%u.%u, OpenCE requires 1.3", VK_API_VERSION_MAJOR(i),
+		VK_API_VERSION_MINOR(i), VK_API_VERSION_PATCH(i));
+	if (i < VK_API_VERSION_1_3)
+	{
+		startup_error.unsupported = 1;
+		SDL_SetError("The Vulkan loader does not support Vulkan 1.3");
+		return 0;
+	}
 	vkCreateInstance = (PFN_vkCreateInstance)load(NULL, "vkCreateInstance");
 	enumerate = (PFN_vkEnumerateInstanceExtensionProperties)load(NULL, "vkEnumerateInstanceExtensionProperties");
-	if (!vkCreateInstance || !enumerate) return 0;
+	if (!vkCreateInstance || !enumerate)
+	{
+		SDL_SetError("Missing Vulkan function %s", !vkCreateInstance ? "vkCreateInstance" :
+			"vkEnumerateInstanceExtensionProperties");
+		return 0;
+	}
 	if (enumerate(NULL, &count, NULL) == VK_SUCCESS) properties = SDL_calloc(count, sizeof(*properties));
 	if (properties && enumerate(NULL, &count, properties) == VK_SUCCESS)
 	{
@@ -3697,16 +4072,23 @@ static int create_instance(PFN_vkGetInstanceProcAddr load, VkInstanceCreateInfo 
 	SDL_free(properties);
 	result = vkCreateInstance(info, NULL, &instance);
 	SDL_free(names);
+	if (result != VK_SUCCESS)
+	{
+		describe_error(&startup_error, "a driver initialisation error", "vkCreateInstance", result);
+		SDL_SetError("%s", startup_error.details);
+	}
 	return result == VK_SUCCESS;
 }
 
-int vulkan_initialize(struct SDL_Window *owner, int frames_in_flight, int log_statistics)
+int vulkan_initialize(struct SDL_Window *owner, int frames_in_flight, int log_statistics, int bits, int interval)
 {
 	PFN_vkGetInstanceProcAddr load = (PFN_vkGetInstanceProcAddr)SDL_Vulkan_GetVkGetInstanceProcAddr();
 	VkApplicationInfo app = { VK_STRUCTURE_TYPE_APPLICATION_INFO };
 	VkInstanceCreateInfo create = { VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO };
 	VkDeviceQueueCreateInfo q = { VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO };
 	VkDeviceCreateInfo info = { VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO };
+	VkPhysicalDevicePipelineCreationCacheControlFeatures control = {
+		VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PIPELINE_CREATION_CACHE_CONTROL_FEATURES };
 	VkPhysicalDeviceFeatures features = {0};
 	VkPhysicalDeviceDynamicRenderingFeatures dynamic = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DYNAMIC_RENDERING_FEATURES };
 	VkDescriptorSetLayoutBinding slots[9] = {0};
@@ -3719,10 +4101,16 @@ int vulkan_initialize(struct SDL_Window *owner, int frames_in_flight, int log_st
 	VkPhysicalDeviceNonSeamlessCubeMapFeaturesEXT cube = {
 		VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_NON_SEAMLESS_CUBE_MAP_FEATURES_EXT };
 	VkPhysicalDevice *devices;
+	jmp_buf startup;
+	VkResult result;
+	int probe_failed = 0;
 	float priority = 1;
 	uint32_t count, i;
 
+	SDL_zero(startup_error);
 	window = owner;
+	requested_bits = bits;
+	vsync = interval;
 	statistics = log_statistics;
 	/* With the pacing limit off, still fence streaming storage before reuse. */
 	frame_count = frames_in_flight > 0 ? SDL_min(frames_in_flight, MAX_FRAMES) : 2;
@@ -3731,29 +4119,41 @@ int vulkan_initialize(struct SDL_Window *owner, int frames_in_flight, int log_st
 	create.pApplicationInfo = &app;
 	create.ppEnabledExtensionNames = SDL_Vulkan_GetInstanceExtensions(&create.enabledExtensionCount);
 	if (!create_instance(load, &create)) return 0;
-#define LOAD(name) name = (PFN_##name)load(instance, #name); if (!name) failure(#name, 0);
+	vkDestroyInstance = (PFN_vkDestroyInstance)load(instance, "vkDestroyInstance");
+#define LOAD(name) name = (PFN_##name)load(instance, #name); \
+	if (!name) { SDL_SetError("Missing Vulkan function %s", #name); goto no_instance; }
 	VULKAN_FUNCTIONS(LOAD)
 #undef LOAD
-	if (!SDL_Vulkan_CreateSurface(window, instance, NULL, &surface))
+	if (!SDL_Vulkan_CreateSurface(window, instance, NULL, &surface)) goto no_instance;
+	result = vkEnumeratePhysicalDevices(instance, &count, NULL);
+	if (result != VK_SUCCESS)
 	{
-		vkDestroyInstance(instance, NULL);
-		return 0;
+		probe_error("vkEnumeratePhysicalDevices (count)", result);
+		SDL_SetError("%s", startup_error.details);
+		goto no_device;
 	}
-	CHECK(vkEnumeratePhysicalDevices(instance, &count, NULL));
+	platform_log("Vulkan: the driver reports %u physical devices", count);
 	devices = SDL_calloc(count, sizeof(*devices));
-	if (count && devices)
+	if (count && !devices) probe_failed = probe_error("Allocating the GPU list", VK_ERROR_OUT_OF_HOST_MEMORY);
+	else if (count)
 	{
-		CHECK(vkEnumeratePhysicalDevices(instance, &count, devices));
-		for (i = 0; i < count; i++)
-			if (choose_gpu(devices[i])) break;
+		result = vkEnumeratePhysicalDevices(instance, &count, devices);
+		if (result != VK_SUCCESS) probe_failed = probe_error("vkEnumeratePhysicalDevices", result);
+		for (i = 0; result == VK_SUCCESS && i < count; i++)
+		{
+			int available = choose_gpu(devices[i]);
+
+			if (available > 0) break;
+			if (available < 0) probe_failed = 1;
+		}
 	}
 	SDL_free(devices);
 	if (!gpu)
 	{
-		SDL_Log("Vulkan: no compatible graphics and presentation queue");
-		SDL_Vulkan_DestroySurface(instance, surface, NULL);
-		vkDestroyInstance(instance, NULL);
-		return 0;
+		startup_error.unsupported = !probe_failed;
+		SDL_SetError("%s", probe_failed ? startup_error.details :
+			"No compatible Vulkan 1.3 device with a graphics and presentation queue");
+		goto no_device;
 	}
 	q.queueFamilyIndex = family;
 	q.queueCount = 1;
@@ -3776,6 +4176,12 @@ int vulkan_initialize(struct SDL_Window *owner, int frames_in_flight, int log_st
 		cube.pNext = &border;
 	}
 	cube.nonSeamlessCubeMap = VK_TRUE;
+	if (pipeline_cache.cache_control)
+	{
+		control.pipelineCreationCacheControl = VK_TRUE;
+		control.pNext = cube.pNext;
+		cube.pNext = &control;
+	}
 	dynamic.pNext = &cube;
 	dynamic.dynamicRendering = VK_TRUE;
 	info.pNext = &dynamic;
@@ -3784,17 +4190,27 @@ int vulkan_initialize(struct SDL_Window *owner, int frames_in_flight, int log_st
 	features.samplerAnisotropy = max_anisotropy > 1;
 	features.depthClamp = depth_clamp;
 	info.pEnabledFeatures = &features;
-	CHECK(vkCreateDevice(gpu, &info, NULL, &device));
-	atexit(shutdown_device);
+	platform_log("Vulkan: creating the device, %u frames in flight, %d bits per channel requested", frame_count, requested_bits);
+	result = vkCreateDevice(gpu, &info, NULL, &device);
+	if (result != VK_SUCCESS)
+	{
+		device = VK_NULL_HANDLE;
+		describe_error(&startup_error, "a device initialisation error", "vkCreateDevice", result);
+		SDL_SetError("%s", startup_error.details);
+		goto no_device;
+	}
+	if (setjmp(startup))
+	{
+		starting = NULL;
+		shutdown_device();
+		SDL_SetError("%s", startup_error.details);
+		return 0;
+	}
+	starting = &startup;
 	vkGetDeviceQueue(device, family, 0, &queue);
 	vkGetPhysicalDeviceMemoryProperties(gpu, &memory_types);
-	vertex = shader("draw.vert.spv");
-	fragment = shader("draw.frag.spv");
-	fragment_depth = shader("draw.depth.frag.spv");
-	coverage_fragment = shader("draw.mask.frag.spv");
-	coverage_depth = shader("draw.mask.depth.frag.spv");
-	coverage_surface = shader("draw.mask.surface.frag.spv");
-	surface_fragment = shader("draw.surface.frag.spv");
+	platform_log("Vulkan: loading shaders");
+	load_shaders();
 	for (i = 0; i < 4; i++)
 	{
 		slots[i].binding = i;
@@ -3821,10 +4237,10 @@ int vulkan_initialize(struct SDL_Window *owner, int frames_in_flight, int log_st
 	slots[4].stageFlags |= VK_SHADER_STAGE_VERTEX_BIT;
 	set.bindingCount = SDL_arraysize(slots);
 	set.pBindings = slots;
-	CHECK(vkCreateDescriptorSetLayout(device, &set, NULL, &bindings));
+	CREATE(vkCreateDescriptorSetLayout, set, bindings);
 	pipe.setLayoutCount = 1;
 	pipe.pSetLayouts = &bindings;
-	CHECK(vkCreatePipelineLayout(device, &pipe, NULL, &layout));
+	CREATE(vkCreatePipelineLayout, pipe, layout);
 	for (i = 0; i < frame_count; i++)
 	{
 		VkCommandPoolCreateInfo pool = { VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO };
@@ -3834,20 +4250,22 @@ int vulkan_initialize(struct SDL_Window *owner, int frames_in_flight, int log_st
 
 		pool.queueFamilyIndex = family;
 		fence.flags = VK_FENCE_CREATE_SIGNALED_BIT;
-		CHECK(vkCreateCommandPool(device, &pool, NULL, &frames[i].pool));
+		CREATE(vkCreateCommandPool, pool, frames[i].pool);
 		alloc.commandPool = frames[i].pool;
 		alloc.commandBufferCount = 1;
 		CHECK(vkAllocateCommandBuffers(device, &alloc, &frames[i].commands));
-		CHECK(vkCreateSemaphore(device, &semaphore, NULL, &frames[i].acquired));
-		CHECK(vkCreateFence(device, &fence, NULL, &frames[i].done));
+		CREATE(vkCreateSemaphore, semaphore, frames[i].acquired);
+		CREATE(vkCreateFence, fence, frames[i].done);
 		if (mark_shadow_faces)
 		{
 			VkQueryPoolCreateInfo markers = { VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO };
 
 			markers.queryType = VK_QUERY_TYPE_TIMESTAMP;
 			markers.queryCount = SHADOW_MARKERS;
-			if (vkCreateQueryPool(device, &markers, NULL, &frames[i].shadow_markers) != VK_SUCCESS)
+			result = vkCreateQueryPool(device, &markers, NULL, &frames[i].shadow_markers);
+			if (result != VK_SUCCESS)
 				frames[i].shadow_markers = VK_NULL_HANDLE;
+			if (result == VK_ERROR_DEVICE_LOST) failure("vkCreateQueryPool for shadow markers", result);
 		}
 	}
 	for (i = 0; i < SDL_arraysize(visibility); i++)
@@ -3856,27 +4274,16 @@ int vulkan_initialize(struct SDL_Window *owner, int frames_in_flight, int log_st
 
 		pool.queryType = VK_QUERY_TYPE_OCCLUSION;
 		pool.queryCount = VISIBILITY_QUERIES;
-		CHECK(vkCreateQueryPool(device, &pool, NULL, &visibility[i].pool));
+		CREATE(vkCreateQueryPool, pool, visibility[i].pool);
 	}
-	if (frame_count > 1)
-	{
-		present_start = SDL_CreateSemaphore(0);
-		present_done = SDL_CreateSemaphore(0);
-		if (present_start && present_done)
-			present_thread = SDL_CreateThread(present_loop, "Vulkan present", NULL);
-		record_start = SDL_CreateSemaphore(0);
-		for (i = 0; i < frame_count; i++)
-		{
-			frames[i].record_done = SDL_CreateSemaphore(0);
-			if (!frames[i].record_done) break;
-		}
-		if (record_start && i == frame_count)
-			record_thread = SDL_CreateThread(record_loop, "Vulkan commands", NULL);
-	}
-#if defined(THREAD_POWER_THROTTLING_EXECUTION_SPEED) && defined(PROCESS_POWER_THROTTLING_EXECUTION_SPEED)
-	if (draw_thread_speed(1)) draw_thread = GetCurrentThreadId();
-#endif
+	platform_log("Vulkan: checking presentation");
 	begin_frame();
+	if (resize())
+	{
+		CHECK(vkResetFences(device, 1, &frame->done));
+		check_present(frame, submit_frame(frame, 1));
+		begin_frame();
+	}
 	for (i = 0; i < 3; i++)
 	{
 		uint32_t pixel = 0xffffffff;
@@ -3895,7 +4302,33 @@ int vulkan_initialize(struct SDL_Window *owner, int frames_in_flight, int log_st
 		view.viewType = VK_IMAGE_VIEW_TYPE_2D_ARRAY;
 		view.format = COLOUR;
 		view.subresourceRange = image->range;
-		CHECK(vkCreateImageView(device, &view, NULL, &image->faces[0]));
+		CREATE(vkCreateImageView, view, image->faces[0]);
 	}
+	starting = NULL;
+	atexit(shutdown_device);
+	if (frame_count > 1)
+	{
+		present_start = SDL_CreateSemaphore(0);
+		present_done = SDL_CreateSemaphore(0);
+		if (present_start && present_done)
+			present_thread = SDL_CreateThread(present_loop, "Vulkan present", NULL);
+		record_start = SDL_CreateSemaphore(0);
+		for (i = 0; i < frame_count; i++)
+		{
+			frames[i].record_done = SDL_CreateSemaphore(0);
+			if (!frames[i].record_done) break;
+		}
+		if (record_start && i == frame_count)
+			record_thread = SDL_CreateThread(record_loop, "Vulkan commands", NULL);
+	}
+#if defined(THREAD_POWER_THROTTLING_EXECUTION_SPEED) && defined(PROCESS_POWER_THROTTLING_EXECUTION_SPEED)
+	if (draw_thread_speed(1)) draw_thread = GetCurrentThreadId();
+#endif
 	return 1;
+
+no_device:
+	SDL_Vulkan_DestroySurface(instance, surface, NULL);
+no_instance:
+	if (vkDestroyInstance) vkDestroyInstance(instance, NULL);
+	return 0;
 }

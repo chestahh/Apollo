@@ -657,13 +657,16 @@ boolean game_load(
 	{
 		game_globals->map_loaded = TRUE;
 		modern_shadows_map_loaded(!game_time_menu_scene()); /* port: next-map shadow preference */
-		render_prepare_map(options->map_name); /* port: optional map-scoped shader preparation */
+		/* port: keep the initial loading screen through shader preparation, even with Classic shadows */
+		if (!game_time_menu_scene())
+			map_loading_begin_programs();
+		render_prepare_map(options->map_name);
 		texture_prepare_map(); /* port: optional bounded Xbox/CE texture preparation */
 	}
 
 	mcc_loading_end(); /* port: MCC network pulses end with conversion */
-	/* port: an initial shadow pass keeps the same loading screen through object placement */
-	if (!game_globals->map_loaded || !modern_shadows_enabled())
+	/* port: only a loaded gameplay map has material work after object placement */
+	if (!game_globals->map_loaded || !map_loading_preparing_programs())
 		map_loading_end(game_globals->map_loaded);
 	return game_globals->map_loaded;
 }
@@ -741,7 +744,7 @@ void game_initialize_for_new_map(
 	from now on go elsewhere, port/linux/game/network_objects.c) */
 	network_objects_placed();
 	ui_widgets_safe_to_load(TRUE);
-	material_prepare_map(); /* port: select optional material shaders before gameplay */
+	material_prepare_map(); /* port: select material shaders before gameplay */
 	map_loading_end(TRUE); /* port: release initial loading feedback before players enter */
 
 	return;
@@ -805,7 +808,7 @@ void game_unload(
 void game_dispose(
 	void)
 {
-	render_prepare_end(); /* port: release optional preparation before renderer shutdown */
+	render_prepare_end(); /* port: release prepared programs before renderer shutdown */
 	recorded_animations_dispose();
 	cinematic_dispose();
 	hs_dispose();
@@ -846,9 +849,12 @@ void game_dispose(
 	return;
 }
 
-void game_precache_new_map(
+/* port: the menu also uses the blocking copy, but returning to it
+   doesn't start a gameplay loading screen. */
+static void game_precache_map(
 	char *map_name,
-	boolean blocking)
+	boolean blocking,
+	boolean show_progress)
 {
 	long map_status;
 
@@ -893,20 +899,25 @@ void game_precache_new_map(
 		if (blocking)
 		{
 			struct game_runtime_globals_prefix *globals = game_globals;
-			boolean shadow_loading; /* port: carry this copy's screen into the initial shadow pass */
+			boolean shader_loading = FALSE; /* port: carry the desktop copy screen into shader preparation */
 
-			globals->map_load_in_progress = TRUE;
+			globals->map_load_in_progress = show_progress; /* port: controls the pregame progress draw */
 			globals->loading_progress = 0.0f;
 			match_assert(
 				"c:\\halo\\SOURCE\\game\\game.c",
 				0x105,
 				cache_files_precache_in_progress() &&
 					cache_files_precache_is_copying_map(map_name));
-			ui_widget_load_progress_widget();
-			shadow_loading = modern_shadows_requested_mode() &&
-				map_loading_begin(global_scenario_index != NONE, TRUE);
-			if (!shadow_loading)
-				progress_bar_begin(global_scenario_index != NONE);
+			/* port: one loading screen across the copy and shader passes */
+			if (show_progress)
+			{
+				ui_widget_load_progress_widget();
+#ifndef HALO_GLES
+				shader_loading = map_loading_begin(global_scenario_index != NONE, modern_shadows_requested_mode());
+#endif
+				if (!shader_loading)
+					progress_bar_begin(global_scenario_index != NONE);
+			}
 			do
 			{
 				map_status = cache_files_precache_map_status(
@@ -917,9 +928,9 @@ void game_precache_new_map(
 			}
 			while (!map_status);
 
-			if (!shadow_loading)
+			if (show_progress && !shader_loading) /* port: only end a screen we opened */
 				progress_bar_end();
-			else if (map_status == _cached_map_file_failed)
+			else if (shader_loading && map_status == _cached_map_file_failed)
 				map_loading_end(FALSE);
 			ui_widgets_close_all();
 			if (map_status == _cached_map_file_failed)
@@ -950,6 +961,23 @@ void game_precache_new_map(
 	}
 
 	return;
+}
+
+/* port: preserve the normal copy for all game maps and the original
+   loading behaviour on platforms without desktop shader preparation. */
+void game_precache_new_map(char *map_name, boolean blocking)
+{
+	game_precache_map(map_name, blocking, TRUE);
+}
+
+/* port: the caller knows when the copy belongs to the main menu. */
+void game_precache_ui_map(char *map_name)
+{
+#ifdef HALO_GLES
+	game_precache_new_map(map_name, TRUE);
+#else
+	game_precache_map(map_name, TRUE, FALSE);
+#endif
 }
 
 void game_dispose_from_old_map(
