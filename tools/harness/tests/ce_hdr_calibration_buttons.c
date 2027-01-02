@@ -114,6 +114,7 @@ static void ui_widget_delete(struct widget_instance *widget)
 		widget->next->previous = widget->previous;
 	free(widget);
 }
+static wchar_t const *renderer_label;
 struct widget_instance *ui_widget_port_inject_row(struct widget_instance *source, struct widget_instance *before,
 	short vertical_offset, wchar_t const *label, wchar_t const *description, wchar_t const *const *values,
 	short value_count)
@@ -123,6 +124,8 @@ struct widget_instance *ui_widget_port_inject_row(struct widget_instance *source
 	if (!rows_left)
 		return NULL;
 	rows_left--;
+	if (value_count == 3 && !wcscmp(values[0], L"AUTO") && !wcscmp(values[1], L"VULKAN"))
+		renderer_label = label;
 	row = widget_new(source->parent, before, source->name, 0);
 	widget_new(row, NULL, "label", 1);
 	spinner = widget_new(row, NULL, "spinner", 2);
@@ -130,7 +133,6 @@ struct widget_instance *ui_widget_port_inject_row(struct widget_instance *source
 	return row;
 }
 #define HALO_VULKAN
-static int platform_vulkan_active(void) { return TRUE; }
 #include "video.inc"
 
 static struct widget_instance *screen, *list, *cancel, *ok, *defaults;
@@ -198,6 +200,7 @@ int main(int argc, char **argv)
 	if (!strncmp(case_name, "renderer", 8))
 	{
 		open_page(VIDEO_DISPLAY);
+		CHECK(renderer_label && !wcscmp(renderer_label, L"RENDERER:"), "unexpected renderer label");
 		CHECK(!strcmp(shown(V_RENDERER), "auto"), "replaced Auto with the active renderer");
 		choose(V_RENDERER, "vulkan");
 		choose(V_RENDERER, "opengl");

@@ -977,8 +977,7 @@ updates.
 ## Choosing a renderer
 
 In Windows and Linux builds with Vulkan, open Video Setup, then Display.
-The name in brackets beside Renderer shows what the game is using.
-Choose Auto, Vulkan or OpenGL and press OK. If a restart is needed,
+Set Renderer to Auto, Vulkan or OpenGL and press OK. If a restart is needed,
 Restart now leaves your game. Later keeps the current renderer until
 you start OpenCE again.
 

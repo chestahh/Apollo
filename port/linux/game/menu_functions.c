@@ -152,7 +152,6 @@ int config_default(char const *name, char *text, unsigned int size);
 char const *config_string(char const *name);
 void platform_display_apply(void);
 #ifdef HALO_VULKAN
-int platform_vulkan_active(void);
 int platform_renderer_save(char const *value);
 #endif
 int halo_hdr_calibration_available(void);
@@ -1918,16 +1917,6 @@ static void shadow_rows_show(struct widget_instance *list)
 	}
 }
 
-/* the renderer in use beside the one chosen for the next launch */
-static wchar_t const *renderer_label(void)
-{
-#ifdef HALO_VULKAN
-	return platform_vulkan_active() ? L"RENDERER (VULKAN):" : L"RENDERER (OPENGL):";
-#else
-	return NULL;
-#endif
-}
-
 /* Video Setup's Resolution and Window Size, in the one row's place
 (tools/port_settings.py): the one the display mode shown uses (Window Size
 the window's, Resolution fullscreen's and borderless's) is shown, and the
@@ -1943,13 +1932,11 @@ static void video_rows_show(struct widget_instance *list)
 
 	if (!setting || !resolution || !window_size)
 		return;
+#ifndef HALO_VULKAN
 	child = named(list, "op_renderer", 0);
 	if (child)
-	{
-		child->visible = renderer_label() != NULL;
-		if (child->visible)
-			text_set(named(child, "renderer_label", 0), renderer_label());
-	}
+		child->visible = FALSE;
+#endif
 	index = mode->parameters.list.selected_index;
 	shown = index >= 0 && index < setting->value_count && !strcmp(setting->values[index], "windowed") ?
 		window_size : resolution;

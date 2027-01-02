@@ -1696,11 +1696,6 @@ BOOL platform_video_initialize(unsigned long width, unsigned long height)
 }
 
 #ifdef HALO_VULKAN
-int platform_vulkan_active(void)
-{
-	return platform_vulkan;
-}
-
 int platform_renderer_save(const char *value)
 {
 	if (strcmp(value, "auto") && strcmp(value, "vulkan") && strcmp(value, "opengl"))

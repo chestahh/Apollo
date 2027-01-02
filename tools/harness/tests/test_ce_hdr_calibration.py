@@ -75,8 +75,7 @@ def screen(control=None):
     last = function(menu, "pc_menu_video_function")
     names = menu[menu.index("static wchar_t const *const settings_open_names"):]
     code = "\n".join(
-        [function(settings, name) for name in ("descendant", "named", "screen_of", "sibling_index", "text_is_number",
-                                                "renderer_label")]
+        [function(settings, name) for name in ("descendant", "named", "screen_of", "sibling_index", "text_is_number")]
         + [function(menu, name) for name in ("settings_list", "settings_button_bar", "settings_focus_row",
                                              "settings_discard_rows", "settings_replace_rows", "row_spinner")]
         + [structure(menu, "settings_row"), names[:names.index(";") + 1],

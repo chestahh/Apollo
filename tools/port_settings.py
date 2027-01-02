@@ -912,9 +912,9 @@ def _setting_screen(folder: str, spec: dict) -> list:
         label_width = 300
         if key in spec.get("long_labels", ()):
             label_width, spinner_x = 346, 350
-        # A string list would overwrite the player number or active renderer
+        # A string list would overwrite the player number
         # during the engine's text update. Keep the index for the help text.
-        dynamic_label = setting.startswith("display.hud_button_style") or setting == "display.renderer"
+        dynamic_label = setting.startswith("display.hud_button_style")
         extra += _widget(row, [("width", 512), ("height", row_height), ("flags", "pass_unhandled_to_focused_child"),
                                ("bitmap", background), ("color", "#FF2896FF"), ("platform", platform)],
                          [f'<child{attributes([("widget", f"{base}/{key}_label")])}/>',

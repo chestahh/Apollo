@@ -28,8 +28,9 @@ def test_video_mouse_and_network_pages(platform):
         widgets = {w.get("name"): w for w in ET.fromstring(xml).iter("widget")}
         if folder == "video_settings/display":
             label = widgets[base + "/renderer_label"]
-            assert label.get("string_list") is None
-            assert label.get("string_index") is not None
+            assert label.get("string_list") == base + "/labels"
+            labels = ET.fromstring(xml).find(f"strings[@name='{base}/labels']")
+            assert labels[int(label.get("string_index"))].get("text") == "RENDERER:"
             assert widgets[base + "/renderer_spinner"].get("values") == "auto|vulkan|opengl"
             hint = widgets[base + "/help"]
             rows = {row.get("widget"): row for row in widgets[base + "/options_menu"].findall("child")}

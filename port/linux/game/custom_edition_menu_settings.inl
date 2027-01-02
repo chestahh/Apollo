@@ -1118,11 +1118,13 @@ static boolean video_build(struct widget_instance *list, short page, short focus
 #endif
 		if (choice == V_DEPTH && !video_choices[V_DEPTH].value && !platform_ten_bit_color_offered())
 			continue;
-		if (choice == V_RENDERER && !renderer_label())
+#ifndef HALO_VULKAN
+		if (choice == V_RENDERER)
 			continue;
+#endif
 		places[choice] = nth;
 		row = ui_widget_port_inject_row(&video_template, bar, (short)(73 + (page == VIDEO_DISPLAY ? 23 : 30) * nth),
-			choice == V_RENDERER ? renderer_label() : video_rows[choice].label, video_rows[choice].help,
+			video_rows[choice].label, video_rows[choice].help,
 			video_choices[choice].pointers, video_choices[choice].count);
 		if (!row)
 			goto failed;
