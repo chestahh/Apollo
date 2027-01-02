@@ -519,24 +519,44 @@ def settings_frames(directory):
             for frame, row in changes}
 
 
+def check_map_visits(directory, vulkan):
+    """Blood Gulch, pause-menu reset, menu, refused map, Blood Gulch, menu."""
+    log = (directory / "run.log").read_bytes()
+    first, reset, menu, refused, reload, leave, _ = re.split(rb"transition \d+ menu \d+", log)
+    for section in (reset, menu, refused, leave):
+        if any(marker in section for marker in (b"preparing map ", b"shader preparation:", b"reused the map list")):
+            raise RuntimeError(f"Prepared shaders outside the gameplay map load in {directory}")
+    if any(b"capture bar" in section for section in (reset, menu, leave)):
+        raise RuntimeError(f"Restart or return to menu opened the loading screen in {directory}")
+    for section in (first, reload):
+        progress = [float(n) for n in re.findall(rb"capture bar (\d+\.\d+)", section)]
+        if (not progress or progress[-1] != 1 or section.count(b"capture bar begin") != section.count(b"capture bar end")
+                or section.count(b"capture bar begin") != 1 or progress != sorted(progress)):
+            raise RuntimeError(f"Expected one continuous loading screen per visit in {directory}")
+    if first.count(b"shader preparation: selected") != 1 or b"shader preparation: selected" in reload:
+        raise RuntimeError(f"Expected the material scan on the first visit only in {directory}")
+    hit = rb"reused the map list" if vulkan else rb"shader preparation: [1-9]\d* recipes"
+    if not re.search(hit, reload):
+        raise RuntimeError(f"Lost the shader list on returning from the menu in {directory}")
+
+
 def check_cache(args, output):
-    def run(name, saved, enabled=True, expected=0, prepare=False, reuse=False):
+    def run(name, saved, enabled=True, expected=0, reuse=False, samples_mode="off"):
         directory = output / name
         capture(args.vulkan, args.maps, directory, True, True, scene="bloodgulch", fire=True, lighting="hard",
                 display=dict(bloom="default", surface_bloom="true", shader_cache=str(enabled).lower(),
-                             shader_prepare=str(prepare).lower()), save=saved)
+                             anti_aliasing=samples_mode), save=saved)
         log = (directory / "run.log").read_bytes()
         loaded = re.findall(rb"opened pipeline cache with (\d+) bytes", log)
         if loaded != ([str(expected).encode()] if enabled else []):
             raise RuntimeError(f"Unexpected cache read in {directory}")
-        prepared = [int(n) for n in re.findall(rb"Vulkan: prepared (\d+) recorded pipelines", log)]
-        if bool(prepared) != prepare or bool(sum(prepared)) != reuse:
-            raise RuntimeError(f"Unexpected shader preparation in {directory}: {prepared}")
-        restored = [int(n) for n in re.findall(rb"Vulkan: restored (\d+) cached pipelines", log)]
-        if restored and (not enabled or prepare):
-            raise RuntimeError(f"Unexpected cache-only lookup in {directory}")
-        if name == "warm" and restored and not sum(restored):
-            raise RuntimeError("No cached pipeline restored during loading")
+        prepared = re.findall(rb"selected (\d+) materials in (\d+) draw variants", log)
+        restored = re.findall(rb"reused the map list \((\d+) pipelines, (\d+) cache-only hits\)", log)
+        if reuse:
+            if prepared or len(restored) != 1 or not int(restored[0][0]):
+                raise RuntimeError(f"Expected one map list and no material scan in {directory}: {restored}, {prepared}")
+        elif restored or len(prepared) != 1 or not all(map(int, prepared[0])):
+            raise RuntimeError(f"Expected one automatic material pass in {directory}: {restored}, {prepared}")
         print(name, loaded, prepared, restored, flush=True)
         return [(seed, sha256(b"".join(rgb(path))).digest())
                 for seed, path in samples(directory, loading=False).values()]
@@ -549,7 +569,8 @@ def check_cache(args, output):
         # The application header precedes the driver's version-one header.
         if len(data) <= 48 or zlib.crc32(data[16:]) != struct.unpack_from("<I", data, 12)[0]:
             raise RuntimeError("No usable pipeline cache from the first launch")
-        if run("warm", saved, expected=len(data) - 16) != reference:
+        recipes, = cache.parent.glob("vulkan-*.recipes")
+        if run("warm", saved, expected=len(data) - 16, reuse=True) != reference:
             raise RuntimeError("Loading cached pipelines changed the picture")
         written = cache.stat().st_mtime_ns
         records = {p: p.stat().st_mtime_ns for p in cache.parent.glob("vulkan-*.recipes")}
@@ -558,16 +579,13 @@ def check_cache(args, output):
         for path, stamp in records.items():
             if path.stat().st_mtime_ns != stamp:
                 raise RuntimeError("Disabling the cache rewrote the map list")
-            path.unlink()
-        for name, reuse in (("record", False), ("prepare", True)):
-            if run(name, saved, enabled=False, prepare=True, reuse=reuse) != reference or cache.stat().st_mtime_ns != written:
-                raise RuntimeError("Shader preparation changed the picture or wrote the disabled driver cache")
-        recipes = list(cache.parent.glob("vulkan-*.recipes"))
-        if not recipes:
-            raise RuntimeError("No map pipelines recorded")
-        for path in recipes:
-            path.write_bytes(path.read_bytes()[:-1])
-        if run("incomplete", saved, enabled=False, prepare=True) != reference:
+        run("msaa", saved, expected=cache.stat().st_size - 16, samples_mode="msaa2x")
+        if len(list(cache.parent.glob("vulkan-*.recipes"))) != 2:
+            raise RuntimeError("Different sample counts shared a map list")
+        if run("return", saved, expected=cache.stat().st_size - 16, reuse=True) != reference:
+            raise RuntimeError("Changing back to the original settings lost the map list")
+        recipes.write_bytes(recipes.read_bytes()[:-1])
+        if run("incomplete", saved, expected=cache.stat().st_size - 16) != reference:
             raise RuntimeError("An incomplete map recipe changed the picture")
         for name, offset in (("checksum", -1), ("uuid", 32), ("driver", 4), ("short", None)):
             invalid = bytearray(data)
@@ -578,7 +596,7 @@ def check_cache(args, output):
             if name == "uuid":
                 struct.pack_into("<I", invalid, 12, zlib.crc32(invalid[16:]))
             cache.write_bytes(invalid)
-            if run(name, saved) != reference or cache.read_bytes() == invalid or list(cache.parent.glob("*.tmp")):
+            if run(name, saved, reuse=True) != reference or cache.read_bytes() == invalid or list(cache.parent.glob("*.tmp")):
                 raise RuntimeError(f"Cache recovery failed for {name}")
 
 
@@ -648,7 +666,7 @@ def check_post(args, output):
             directory = output / api
             capture(exe, args.maps, directory, api == "vk", True, transitions=True, scene="b30",
                     settings=b'[display]\nbloom = "default"\nsurface_bloom = true\n',
-                    display=dict(anti_aliasing="msaa2x", shader_prepare="true"))
+                    display=dict(anti_aliasing="msaa2x"))
             visits = re.findall(rb"visit (\d+) frame (\d+) bloom (\w+) selected (\d) mask (\d)",
                                 (directory / "run.log").read_bytes())
             states = [(step, bloom, selected, mask) for step, _, bloom, selected, mask in visits]
@@ -797,6 +815,7 @@ def main():
     if args.transitions:
         for api, exe in (("gl", args.opengl), ("vk", args.vulkan)):
             capture(exe, args.maps, output / api, api == "vk", True, transitions=True)
+            check_map_visits(output / api, api == "vk")
             print(f"{api} restarted Blood Gulch, recovered from a refused map and returned to the menu")
         return
     different = False

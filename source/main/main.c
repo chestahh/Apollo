@@ -1999,13 +1999,13 @@ void main_load_ui_scenario(
 {
 	struct game_options options;
 
-	game_precache_new_map("levels\\ui\\ui", TRUE);
+	game_precache_ui_map("levels\\ui\\ui"); /* port: menu copy without a gameplay loading screen */
 	match_assert("c:\\halo\\SOURCE\\main\\main.c", 1092,
 		!main_globals.main_menu_scenario_loaded);
 	game_options_new(&options);
 	csstrncpy(options.map_name, "levels\\ui\\ui", NUMBEROF(options.map_name) - 1);
 	options.map_name[NUMBEROF(options.map_name) - 1] = 0;
-	game_precache_new_map(options.map_name, TRUE);
+	game_precache_ui_map(options.map_name); /* port: same menu copy */
 	game_dispose_from_old_map();
 	game_unload();
 	game_engine_dispose();

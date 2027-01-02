@@ -1,4 +1,4 @@
-/* Map-scoped shader recipes. Only observed pairs are retained; unused prepared
+/* Map-scoped shader recipes. Keep prepared and observed pairs. Unused prepared
  * programs are released at the next map boundary. The normal renderer owns
  * programs transferred by shader_prepare_take. Recording performs no file I/O. */
 #include "shader_prepare.h"
@@ -30,15 +30,15 @@ struct prepare_entry {
     char *vertex, *fragment;
     GLuint program;
     GLuint vertex_shader, fragment_shader;
-    int linked;
+    int linked, live;
     unsigned next;
 };
 static struct {
     struct prepare_entry entries[PREPARE_COUNT];
     unsigned buckets[PREPARE_COUNT];
-    unsigned count, bytes;
+    unsigned count, bytes, saved;
     uint64_t map;
-    int active;
+    int active, materials_cached, incomplete;
     char path[512];
     PFNGLGETSHADERSOURCEPROC source;
     PFNGLDETACHSHADERPROC detach;
@@ -96,7 +96,8 @@ static void prepare_save(void)
     struct prepare_header header;
     unsigned i;
     header.magic = PREPARE_MAGIC; header.count = prepare.count; header.map = prepare.map;
-    if (prepare.active && header.count && (file = fopen(prepare.path, "wb")) != NULL) {
+    if (prepare.active && prepare.materials_cached && prepare.saved != header.count &&
+        (file = fopen(prepare.path, "wb")) != NULL) {
         int good = fwrite(&header, sizeof(header), 1, file) == 1;
         for (i = 0; good && i < prepare.count; i++) {
             struct prepare_entry *entry = &prepare.entries[i];
@@ -105,7 +106,8 @@ static void prepare_save(void)
                 fwrite(entry->fragment, entry->pair.fragment_bytes, 1, file) == 1;
         }
         if (fclose(file)) good = 0;
-        if (!good) platform_log("shader preparation: could not save all recipes");
+        if (good) prepare.saved = header.count;
+        else platform_log("shader preparation: could not save all recipes");
     }
 }
 
@@ -154,7 +156,7 @@ void shader_prepare_begin(char const *map, shader_prepare_load_fn load, shader_p
     int parallel;
     Uint64 started;
     shader_prepare_end();
-    if (!map || !*map || !config_boolean("display.shader_prepare")) return;
+    if (!map || !*map || !config_boolean("display.shader_cache")) return;
     prepare.source = (PFNGLGETSHADERSOURCEPROC)SDL_GL_GetProcAddress("glGetShaderSource");
     prepare.detach = (PFNGLDETACHSHADERPROC)SDL_GL_GetProcAddress("glDetachShader");
     if (!prepare.source || !prepare.detach) return;
@@ -181,9 +183,9 @@ void shader_prepare_begin(char const *map, shader_prepare_load_fn load, shader_p
     for (i = 0; i < prepare.count; i++) {
         struct prepare_entry *entry = &prepare.entries[i];
         GLuint vertex, fragment;
-        map_loading_pulse();
-        entry->program = load ? load(entry->pair.vertex, entry->pair.fragment) : 0;
-        if (entry->program) { loaded++; continue; }
+        map_loading_cached_programs(i, 2 * prepare.count);
+        entry->program = load ? load(entry->pair.vertex, entry->pair.fragment, &entry->live) : 0;
+        if (entry->live || entry->program) { loaded++; continue; }
         vertex = glCreateShader(GL_VERTEX_SHADER);
         fragment = glCreateShader(GL_FRAGMENT_SHADER);
         entry->program = glCreateProgram();
@@ -209,7 +211,7 @@ void shader_prepare_begin(char const *map, shader_prepare_load_fn load, shader_p
         struct prepare_entry *entry = &prepare.entries[i];
         GLint ready = 0, status = 0;
         if (!entry->program) continue;
-        map_loading_pulse();
+        map_loading_cached_programs(prepare.count + i, 2 * prepare.count);
         if (parallel) {
             do {
                 glGetProgramiv(entry->program, PREPARE_COMPLETION, &ready);
@@ -230,9 +232,25 @@ void shader_prepare_begin(char const *map, shader_prepare_load_fn load, shader_p
     }
     /* The loading effect draws too. It must not take an unverified
        program or append a recipe while we are iterating over the list. */
+    if (prepare.count) map_loading_cached_programs(1, 1);
+    prepare.materials_cached = prepare.count != 0;
+    prepare.saved = prepare.count;
+    for (i = 0; i < prepare.count; i++)
+        if (!prepare.entries[i].live && !prepare.entries[i].program) prepare.materials_cached = 0;
     prepare.active = 1;
     platform_log("shader preparation: %u recipes, %u cached, %u linked in %.1f ms",
         prepare.count, loaded, linked, (SDL_GetTicksNS() - started) / 1e6);
+}
+
+void shader_prepare_save_materials(void)
+{
+    prepare.materials_cached = prepare.count && !prepare.incomplete;
+    prepare_save();
+}
+
+int shader_prepare_materials_cached(void)
+{
+    return prepare.materials_cached;
 }
 
 unsigned int shader_prepare_take(shader_prepare_hash vertex, shader_prepare_hash fragment)
@@ -248,27 +266,26 @@ unsigned int shader_prepare_take(shader_prepare_hash vertex, shader_prepare_hash
     return 0;
 }
 
-int shader_prepare_needs_pair(shader_prepare_hash vertex, shader_prepare_hash fragment)
-{
-    return prepare.active && prepare.count < PREPARE_COUNT && !prepare_find(vertex, fragment);
-}
-
-void shader_prepare_record(unsigned int vertex, unsigned int fragment,
+void shader_prepare_record(unsigned int vertex, unsigned int fragment, char const *vertex_text, char const *fragment_text,
     shader_prepare_hash vertex_hash, shader_prepare_hash fragment_hash)
 {
     struct prepare_entry entry;
     GLint vertex_bytes = 0, fragment_bytes = 0;
-    if (!prepare.active || !vertex || !fragment ||
-        prepare_find(vertex_hash, fragment_hash)) return;
-    glGetShaderiv(vertex, GL_SHADER_SOURCE_LENGTH, &vertex_bytes);
-    glGetShaderiv(fragment, GL_SHADER_SOURCE_LENGTH, &fragment_bytes);
+    if (!prepare.active || prepare.incomplete || prepare_find(vertex_hash, fragment_hash)) return;
+    prepare.incomplete = 1;
+    if (vertex_text) vertex_bytes = (GLint)strlen(vertex_text) + 1;
+    else if (vertex) glGetShaderiv(vertex, GL_SHADER_SOURCE_LENGTH, &vertex_bytes);
+    if (fragment_text) fragment_bytes = (GLint)strlen(fragment_text) + 1;
+    else if (fragment) glGetShaderiv(fragment, GL_SHADER_SOURCE_LENGTH, &fragment_bytes);
     if (vertex_bytes < 2 || fragment_bytes < 2 || vertex_bytes > PREPARE_SOURCE || fragment_bytes > PREPARE_SOURCE ||
         (unsigned)(vertex_bytes + fragment_bytes) > PREPARE_BYTES - prepare.bytes || prepare.count == PREPARE_COUNT) return;
     memset(&entry, 0, sizeof(entry));
     entry.vertex = calloc(vertex_bytes, 1); entry.fragment = calloc(fragment_bytes, 1);
     if (!entry.vertex || !entry.fragment) { free(entry.vertex); free(entry.fragment); return; }
-    prepare.source(vertex, vertex_bytes, NULL, entry.vertex);
-    prepare.source(fragment, fragment_bytes, NULL, entry.fragment);
+    if (vertex_text) memcpy(entry.vertex, vertex_text, vertex_bytes);
+    else prepare.source(vertex, vertex_bytes, NULL, entry.vertex);
+    if (fragment_text) memcpy(entry.fragment, fragment_text, fragment_bytes);
+    else prepare.source(fragment, fragment_bytes, NULL, entry.fragment);
     entry.pair.vertex = prepare_hash(entry.vertex); entry.pair.fragment = prepare_hash(entry.fragment);
     if (entry.pair.vertex != vertex_hash || entry.pair.fragment != fragment_hash) {
         free(entry.vertex); free(entry.fragment); return;
@@ -278,13 +295,13 @@ void shader_prepare_record(unsigned int vertex, unsigned int fragment,
     prepare.bytes += entry.pair.vertex_bytes + entry.pair.fragment_bytes;
     prepare.entries[prepare.count++] = entry;
     prepare_index(prepare.count - 1);
+    prepare.incomplete = 0;
 }
 #else
-int shader_prepare_needs_pair(shader_prepare_hash vertex, shader_prepare_hash fragment) {(void)vertex;(void)fragment;return 0;}
 void shader_prepare_begin(char const *map, shader_prepare_load_fn load, shader_prepare_store_fn store) {(void)map;(void)load;(void)store;}
 void shader_prepare_end(void) {}
-void shader_prepare_record(unsigned int vertex, unsigned int fragment,
+void shader_prepare_record(unsigned int vertex, unsigned int fragment, char const *vertex_text, char const *fragment_text,
     shader_prepare_hash vertex_hash, shader_prepare_hash fragment_hash)
-{(void)vertex;(void)fragment;(void)vertex_hash;(void)fragment_hash;}
+{(void)vertex;(void)fragment;(void)vertex_text;(void)fragment_text;(void)vertex_hash;(void)fragment_hash;}
 unsigned int shader_prepare_take(shader_prepare_hash vertex, shader_prepare_hash fragment) {(void)vertex;(void)fragment;return 0;}
 #endif

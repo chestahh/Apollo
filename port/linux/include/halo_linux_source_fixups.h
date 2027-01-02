@@ -188,7 +188,7 @@ void render_prepare_end(void);
 /* port/linux/game/texture_prepare.c: bounded Xbox/CE preparation, default off. */
 void texture_prepare_map(void);
 int render_prepare_texture(void const *header);
-/* port/linux/game/material_prepare.c: optional loading-only shader selection. */
+/* port/linux/game/material_prepare.c: loading-only shader selection. */
 #include "../game/material_prepare.h"
 /* Read-only Forge sidecar runtime playback (port/linux/game/forge_sidecar.c). */
 struct tag_block;

@@ -16,7 +16,7 @@ static int active, presenting;
 static long long frame_interval, next_frame, last_sweep;
 static float sweep;
 static float progress, conversion_end;
-static int finishing;
+static int finishing, preparing_programs;
 
 static long long loading_time(void)
 {
@@ -89,7 +89,11 @@ int map_loading_begin(int skip_capture, int reserve_shadows)
     finishing = 0;
     sweep = 0.f;
     progress = .001f;
-    conversion_end = reserve_shadows ? .65f : 1.f;
+#ifdef HALO_GLES
+    conversion_end = 1.f;
+#else
+    conversion_end = reserve_shadows ? .65f : .75f;
+#endif
     progress_bar_eachframe();
     progress_bar_begin(skip_capture);
     present(progress, 1);
@@ -119,6 +123,23 @@ void map_loading_cached_programs(long index, long count)
     present(start + (conversion_end - start) * ((float)index / count), 0);
 }
 
+/* game_load runs once per map. A mission restart places objects again
+   without loading a new scenario or needing its shaders again. */
+void map_loading_begin_programs(void)
+{
+#ifndef HALO_GLES
+    if (config_server_mode_enabled() || config_boolean("debug.null_renderer")) return;
+    preparing_programs = 1;
+    if (!active && map_loading_begin(1, 0)) conversion_end = 0.f;
+    conversion_end += (1.f - conversion_end) * .3f;
+#endif
+}
+
+int map_loading_preparing_programs(void)
+{
+    return preparing_programs;
+}
+
 void map_loading_begin_shadows(void)
 {
     /* An already cached Xbox map can arrive without a copy screen. */
@@ -133,6 +154,7 @@ void map_loading_shadows(float fraction)
 
 void map_loading_end(int success)
 {
+    preparing_programs = 0;
     if (!active) return;
     finishing = success;
     if (success) present(1.f, 1);

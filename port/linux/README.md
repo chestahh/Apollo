@@ -204,17 +204,18 @@ the save root is `$XDG_DATA_HOME/halo-linux` (usually
 The game makes the folders when it needs them. Names of files and folders
 are not case-sensitive, as on the Xbox.
 
-On Windows and Linux, `display.shader_cache` saves OpenGL programs or
-Vulkan pipeline cache data in `shader_cache/` under the save root. This
-can reduce stalls the first time an effect appears. On drivers that
-support cache-only lookups, Vulkan reloads the map's cached pipelines
-during loading. Vulkan also prepares the sun glow during loading so
-looking towards the sun for the first time doesn't interrupt play.
-Turn on `display.shader_prepare` to compile missing
-pipelines from previous visits during loading too. A different driver
-may need to prepare the effect again. Delete the folder to clear the
-cache. Keep `vulkan-shaders.bin` beside the executable. It's part of the
-game and the driver can't rebuild it.
+On Windows and Linux the game prepares shaders automatically while the
+map loads. The same progress bar covers both. Restarting a mission,
+reverting to a checkpoint or entering another section of the level keeps
+the shaders in use.
+
+By default, `display.shader_cache` saves the map's shader list and
+OpenGL programs or Vulkan pipeline data in `shader_cache/` under the save
+root. Loading the map again with the same settings reuses a valid list
+and skips the material scan. A driver change can require recompilation.
+Effects the game couldn't anticipate can still compile on first use.
+Delete the folder to clear the cache. Keep `vulkan-shaders.bin` beside
+the executable. It's part of the game and the driver can't rebuild it.
 
 These files are in the data root:
 
@@ -640,7 +641,6 @@ the setting for one start of the game. It has priority over the file.
 | `display.widescreen_loading` | `true` | `HALO_WIDESCREEN_LOADING` | Widen the original loading screen, keeping its stock mask, sweep, blur and glow trails. Off keeps the central 4:3 framing. PC Settings > Video > Graphics, including from the PC-style pause menu. See [loading presentation](../../docs/loading_presentation.md). |
 | `display.shadow_resolution` | `128` | `HALO_SHADOW_RESOLUTION` | Modern shadow map size in pixels per side. The menu offers 128, 256, 512, 1024 and 2048. A saved value of 4096 or higher still renders at 4096 and appears as 2048 in the menu. Classic sizes each object up to 1024. |
 | `display.shadow_map_reuse` | `false` | `HALO_SHADOW_MAP_REUSE` | `true`: a shadow smaller than 160 pixels on the screen (in the game's 480 lines) has its map drawn every other frame, the objects taking turns; the frame between projects the map kept from the frame before where the object is now. A map is drawn again when its size, the light's direction or the object's size changes. The kept maps are in at most 64 MB of the GPU's memory: as many objects' as fit at `display.shadow_resolution` (128 up to 256; at 512, 113 on desktop OpenGL and 48 on OpenGL ES; at 1024, 40 and 12), the others' drawn each frame. Less GPU time with many shadows in view. `false`: each shadow's map is drawn each frame, as on the Xbox. |
-| `display.shader_prepare` | `false` | `HALO_SHADER_PREPARE` | On Windows and Linux, prepare previously used shaders and a limited set of opaque and transparent materials during loading. OpenGL records shader pairs and Vulkan records pipeline descriptions in `shader_cache/` even when the driver cache is off. Other effects still compile on first use. |
 | `display.texture_prepare_mb` | `0` | `HALO_TEXTURE_PREPARE_MB` | Windows and Linux, Xbox/CE maps: load non-paletted textures through the existing cache before gameplay. Conservative budget in MiB, at most 128; zero disables. Does not change texture quality. |
 | `display.modern_shadows` | `"off"` | `HALO_MODERN_SHADOWS` | Classic, Hard or Soft. On AMD GPUs, Soft is temporarily unavailable because it can cause grainy shadows. The game uses Hard for a saved Soft preference and keeps the preference in the file. Hard and Soft shadow up to eight local lights per view. Changes take effect on map load. See the [renderer guide](../../docs/reading/modern_dynamic_shadows.md). |
 | `display.soft_shadow_filter` | `"pcss"` | `HALO_SOFT_SHADOW_FILTER` | Choose Soft Shadow Filter under Graphics > Shadows when Modern Soft is selected. Shadows stay sharp at contact and soften with distance from the caster. `"pcss"` samples a wider area. `"fast"` uses fewer samples and limits the blur. Applies on the next map load. |

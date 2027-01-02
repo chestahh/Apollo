@@ -1037,15 +1037,15 @@ int modern_shadow_end(int view_receiver)
 #ifdef HALO_VULKAN
 						if (xgpu_vulkan_ready())
 						{
-								vulkan_shadow_copy(map->depth_cube[0], map->depth_cube[1], first, face - first,
-									0, 0, shadow_size, shadow_size);
+							vulkan_shadow_copy(map->depth_cube[0], map->depth_cube[1], first, face - first,
+								0, 0, shadow_size, shadow_size);
 						}
 						else
 #endif
 						{
-								glCopyImageSubData(map->depth_cube[0], GL_TEXTURE_CUBE_MAP, 0, 0, 0, first,
-									map->depth_cube[1], GL_TEXTURE_CUBE_MAP, 0, 0, 0, first,
-									shadow_size, shadow_size, face - first);
+							glCopyImageSubData(map->depth_cube[0], GL_TEXTURE_CUBE_MAP, 0, 0, 0, first,
+								map->depth_cube[1], GL_TEXTURE_CUBE_MAP, 0, 0, 0, first,
+								shadow_size, shadow_size, face - first);
 						}
 					}
 					else face++;

@@ -43,3 +43,21 @@ def test_renderer_start(case):
 def test_negative_control(case, before, after):
     status, output = run(renderer((before, after)), case)
     assert status == CHECK_FAILED, output
+
+
+@pytest.mark.parametrize("prefix", ["halo-linux: ", ""])
+def test_windows_log(tmp_path, prefix):
+    code = function(read("port/windows/src/win32_posix.c"), "open_game_log")
+    exe = build("windows_log", (("log.inc", code),))
+    log = tmp_path / "halo.log"
+    report = "Vulkan startup failure: missing shaders.\nGPU details"
+    end = "\nEnd of Vulkan report.\n"
+    log.write_text(prefix + "Vulkan fatal error: earlier session." + end + prefix + report + end)
+    assert run(exe, log.name, cwd=tmp_path)[0] == 0
+    assert log.read_text() == f"Previous launch:\n{report}\nCurrent launch:\ngame started\n"
+    assert run(exe, log.name, cwd=tmp_path)[0] == 0
+    assert log.read_text() == "game started\n"
+    log.unlink()
+    log.mkdir()
+    assert run(exe, log.name, cwd=tmp_path)[0] == 0
+    assert log.is_dir()

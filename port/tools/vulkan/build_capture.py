@@ -384,8 +384,14 @@ def main():
                            ("perform_filesystem_initialization();",
                             "perform_filesystem_initialization();\n\t\tui_widget_port_wait_for_profiles();", 1))
         graph = instrument(graph, build, scratch, "source/interface/progress_bar.c",
+                           ("loading_widescreen_begin();", 'platform_log("capture bar begin");\n\tloading_widescreen_begin();', 1),
+                           ("progress_bar_mode.active= FALSE;\n\tSetThreadPriority",
+                            'platform_log("capture bar end");\n\tprogress_bar_mode.active= FALSE;\n\tSetThreadPriority', 1),
+                           ("if (!global_d3d_device) return 0;",
+                            'if (!global_d3d_device) return 0;\n    platform_log("capture bar %.5f", progress);', 1),
                            ("last_t= progress;", "progress= 0.5f;\n\tlast_t= progress;", 1),
-                           ("current_time= GetTickCount();", "current_time= 10000;", 1))
+                           ("current_time= GetTickCount();", "current_time= 10000;", 1),
+                           prefix="extern void platform_log(const char *, ...);\n")
         # Finish profile enumeration before the first menu tick. Keep the
         # Xbox menu shortcut visible when the two drivers load at different speeds.
         graph = instrument(graph, build, scratch, "port/linux/game/menu_switch.c",

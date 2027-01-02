@@ -1216,6 +1216,16 @@ static void program_map_drawn(struct program_entry *entry)
 	entry->map_drawn = program_cache.map;
 	if (program_cache.enabled && entry->vertex_hash && entry->fragment_hash)
 		program_cache_map_list(program_cache_find(entry->vertex_hash, entry->fragment_hash));
+	/* A binary hit may still have uncompiled sources. Recording a pair
+	   must never force the driver to compile them. */
+	if (entry->vertex_shader && entry->vertex_shader <= deferred_shader_count &&
+		entry->fragment_shader && entry->fragment_shader <= deferred_shader_count)
+	{
+		struct deferred_shader *vertex = &deferred_shaders[entry->vertex_shader - 1];
+		struct deferred_shader *fragment = &deferred_shaders[entry->fragment_shader - 1];
+		shader_prepare_record(vertex->shader, fragment->shader, vertex->source, fragment->source,
+			entry->vertex_hash, entry->fragment_hash);
+	}
 }
 
 /* the cached program of these shaders: loaded with the map's
@@ -1327,7 +1337,7 @@ void program_cache_map_loaded(const char *map_name)
 	Uint64 start = SDL_GetPerformanceCounter();
 	struct program_cache_entry *entry;
 
-	if (!program_cache.enabled || !map_name || config_boolean("display.shader_prepare"))
+	if (!program_cache.enabled || !map_name)
 		return;
 	if (program_cache.map_file)
 		fclose(program_cache.map_file);
@@ -1783,6 +1793,7 @@ struct gl_device
 static struct gl_device device;
 static int material_preparing;
 #ifndef HALO_GLES
+static int materials_cached;
 /* Owned only by the loading pass. Gameplay targets and vertex streams are
    never used for preparatory draws. */
 static GLuint prepare_fbo, prepare_color, prepare_array;
@@ -1818,7 +1829,25 @@ int render_material_prepare_set_draw_flags(int flags)
 	material_preparing = flags;
 	return previous;
 }
+
+/* OpenGL finishes the queued shadow programs after material selection.
+   Vulkan prepares them during selection and can use the rest of the bar. */
+void render_material_prepare_progress(float fraction, int shadows)
+{
+	if (shadows)
+		fraction = .25f + (prepare_array ? .10f : .75f) * fraction;
+	map_loading_shadows(fraction);
+}
 #endif
+
+int render_materials_cached(void)
+{
+#ifndef HALO_GLES
+	return materials_cached;
+#else
+	return 0;
+#endif
+}
 
 int render_material_prepare_mode(int enabled)
 {
@@ -1827,7 +1856,7 @@ int render_material_prepare_mode(int enabled)
 	if (vulkan_ready)
 	{
 		render_material_prepare_set_draw_flags(enabled);
-		if (!enabled) vulkan_finish_preparation();
+		if (!enabled) vulkan_finish_materials();
 		return 1;
 	}
 #endif
@@ -1871,6 +1900,7 @@ int render_material_prepare_mode(int enabled)
 		if (prepare_color) glDeleteRenderbuffers(1, &prepare_color);
 		prepare_array = prepare_fbo = prepare_color = 0;
 		memset(device.textures, 0, sizeof(device.textures));
+		shader_prepare_save_materials();
 	}
 	return 1;
 #else
@@ -1883,24 +1913,66 @@ int render_material_prepare_mode(int enabled)
 static void vulkan_prepare_sun_glow(void);
 #endif
 
+#ifndef HALO_GLES
+static struct program_entry **program_hash_bucket(unsigned long long vertex_hash, unsigned long long fragment_hash);
+
+/* A live program stays with the renderer across map changes. Only a
+   newly loaded binary belongs to the temporary list. */
+static unsigned program_prepare_load(shader_prepare_hash vertex, shader_prepare_hash fragment, int *live)
+{
+	struct program_entry *entry;
+
+	for (entry = *program_hash_bucket(vertex, fragment); entry; entry = entry->next_by_hash)
+	{
+		if (entry->vertex_hash == vertex && entry->fragment_hash == fragment && entry->program)
+		{
+			*live = TRUE;
+			return 0;
+		}
+	}
+	return program_cache_load(vertex, fragment);
+}
+
+static unsigned material_settings(void)
+{
+	unsigned settings[] = {
+		material_map_checksum(), anti_aliasing_samples, hdr.active, hdr.dithering || hdr.ten_bit_window,
+		xgpu_reversed_depth, modern_shadows_enabled(), modern_shadows_filter(),
+		config_boolean("display.per_pixel_lighting"), config_boolean("display.environment_fixtures"),
+		config_boolean("display.flashlight_shadows"), config_boolean("display.surface_bloom")
+	};
+	return SDL_crc32(0, settings, sizeof(settings));
+}
+#endif
+
 /* Prepare the active renderer when the game changes maps. */
 void render_prepare_map(char const *name)
 {
+#ifndef HALO_GLES
+	unsigned variant;
+
+#ifdef HALO_VULKAN
+	if (vulkan_ready) vulkan_reset_targets();
+#endif
+	if (!map_loading_preparing_programs()) return;
+	variant = material_settings();
 #ifdef HALO_VULKAN
 	if (vulkan_ready)
 	{
 		platform_log("Vulkan: preparing map %.128s", name ? name : "(none)");
-		vulkan_reset_targets();
-		vulkan_prepare_map(platform_cache_root(), name, config_boolean("display.shader_prepare"));
-		vulkan_prepare_sun_glow();
+		materials_cached = vulkan_prepare_map(platform_cache_root(), name, variant);
+		if (!materials_cached) vulkan_prepare_sun_glow();
 	}
 #endif
-#ifndef HALO_GLES
 	prepare_spot_models = FALSE;
 	if (device.gl_ready)
 	{
-		shader_prepare_begin(name, program_cache_load, program_cache_store);
-		if (config_boolean("display.shader_prepare")) xgpu_texture_names_prepare();
+		char map[512];
+
+		SDL_snprintf(map, sizeof(map), "%s-%08x", name, variant);
+		shader_prepare_begin(map, program_prepare_load, program_cache_store);
+		materials_cached = shader_prepare_materials_cached();
+		xgpu_texture_names_prepare();
 	}
 #else
 	(void)name;
@@ -1909,6 +1981,9 @@ void render_prepare_map(char const *name)
 
 void render_prepare_end(void)
 {
+#ifndef HALO_GLES
+	materials_cached = FALSE;
+#endif
 #ifdef HALO_VULKAN
 	if (vulkan_ready) vulkan_prepare_end();
 #endif
@@ -5351,10 +5426,6 @@ static struct program_entry *program_get(GLuint vertex_shader, GLuint fragment_s
 	unsigned long long vertex_hash, fragment_hash;
 	struct program_entry **hash_bucket;
 
-#ifndef HALO_GLES
-	if (!pending && !material_preparing && shader_prepare_needs_pair(shader_hash(vertex_shader), shader_hash(fragment_shader)))
-		shader_prepare_record(shader_compiled(vertex_shader), shader_compiled(fragment_shader), shader_hash(vertex_shader), shader_hash(fragment_shader));
-#endif
 	if (last && last_vertex_shader == vertex_shader && last_fragment_shader == fragment_shader)
 	{
 		program_map_drawn(last);
@@ -5540,6 +5611,7 @@ static void program_initialize(struct program_entry *entry, BOOL plasma_model, B
 		entry->fragment_hash = fragment_hash;
 		entry->next_by_hash = *hash_bucket;
 		*hash_bucket = entry;
+		program_map_drawn(entry);
 	}
 }
 

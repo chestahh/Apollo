@@ -1704,23 +1704,38 @@ directory and compares three gameplay frames across cold, warm, disabled,
 damaged, mismatched and truncated cache runs. Loading can finish before
 the feedback effect starts, so this check compares gameplay only.
 
-`display.shader_prepare` works with either cache setting. On the first
-visit, the game's material scan supplies shader variants during loading.
+Preparation runs automatically during gameplay map loading. A first
+visit scans materials for shader variants while the loading bar is up.
+Save the list before play and append newly observed combinations on
+unload. A valid list for the map and settings skips the material scan
+on later loads. Returning to the menu ends the map's ownership of unused
+pipelines. A restart, checkpoint revert or BSP change keeps that ownership
+and never starts the loading bar or repeats the scan.
 The renderer can infer the packed model layout from the declaration.
 It must leave the placeholder bitmap addresses and vertex buffers
 alone. Stencil operations can change between a first-person draw and
 the world without changing the pipeline. Record them with the masks
 and reference value on the command buffer.
 
-Vulkan records up to 512 game pipelines per map under
-`shader_cache/vulkan-<map checksum>.recipes`. The records describe
+Vulkan records up to 1,024 pipelines per map and settings combination
+under `shader_cache/vulkan-<name hash>-<variant>.recipes`. The records describe
 render states, declarations and shader instructions. Validate the file
 and each description before preparing it. At draw time the entire key
 and program must match. Two compiler slots are shared with decal
 preparation. Join the jobs before releasing unused pipelines. The
-cache check repeats a map with the driver cache off, verifies that
-recorded pipelines are prepared, then truncates the records and checks
-the fallback to normal compilation.
+cache check verifies that disabling disk storage still prepares shaders,
+switching sample counts preserves the original list and an incomplete
+list causes a new scan. Losing just the driver cache keeps the list usable.
+
+The Windows transition check uses the same reset request as the pause
+menu. It records the start, progress and end of the loading effect. On
+Blood Gulch and Two Betrayals with Hard shadows, both renderers opened
+one bar on each visit and none on reset or return to the menu. Classic
+shadows on Blood Gulch gave the same result. The first Hard visits
+selected 166 and 265 materials respectively. Reloading reused 122 and
+168 Vulkan pipeline descriptions or 105 and 146 OpenGL pairs without
+another material scan. Counts include combinations observed during play
+and can change with the scene and settings.
 
 #### Display checks by caller
 
@@ -1746,7 +1761,7 @@ The following table describes what to observe. Record the results separately.
 | `hud_button_style` and its Xbox, PlayStation and Switch choices, `hud_bumper_style`, the Duke, Slim and 360 bumper and Start/Back choices, `keyboard_glyphs`, `menu_button_glyphs`, `menu_glyph_style` | Switch input devices. Check prompt text, glyphs and placement in the HUD and menus. |
 | `player_names`, `player_name_scale`, `match_timer`, `time_remaining`, `kill_feed`, `text_chat`, `chat_style`, `scoreboard_team_layout`, `scoreboard_stats`, `scoreboard_background`, `scoreboard_background_color` | Check name placement, timers, messages, scoreboard columns, tint and pointer coordinates. |
 | `anisotropic_filtering`, `per_pixel_lighting`, `structure_culling`, `model_detail`, `draw_distance`, `reversed_depth` | Compare oblique surfaces, moving models, distant geometry, cutouts, depth ordering and visibility counts. Record the device limit. |
-| `shader_cache`, `shader_prepare`, `texture_prepare_mb`, `mcc_texture_prepare_mb` | Compare a cold map load, first draw, reload and a fresh process. Keep the MCC and Xbox or Custom Edition budgets separate. Check the programs and bytes actually prepared. |
+| `shader_cache`, `texture_prepare_mb`, `mcc_texture_prepare_mb` | Compare a cold map load, first draw, reload and a fresh process. Keep the MCC and Xbox or Custom Edition budgets separate. Check the programs and bytes actually prepared. |
 | `shadow_resolution`, `shadow_map_reuse`, `modern_shadows`, `soft_shadow_filter`, `environment_fixtures`, `emissive_shader_shadows`, `flashlight_shadows`, `flashlight_extra_slot`, `environment_sun`, `environment_distant_sun`, `sun_colour_tint`, `near_shadow_filter`, `sun_shadow_detail_range` | Repeat M5–M7 on a fresh map. Check Hard and both Soft filters under the same post-processing and sample counts as the performance run. |
 | `plasma_occlusion`, `jackal_shield_lighting`, `weapon_glow`, `vehicle_lighting`, `world_lighting`, `needler_lighting`, `ammo_counter_lighting`, `fuel_rod_lighting`, `covenant_shield_lighting`, `muzzle_lighting`, `plasma_lighting` | Isolate the M6 emitters, compare occlusion and receivers, then combine them in the firefight. |
 | `viewmodel_shield`, `first_person_legs`, `overshield_effect`, `shield_glow`, `shield_glow_intensity`, `shield_look` | Check the first-person model, recharge, damage and shield loss. Verify the effect disappears when the state ends. |
@@ -2163,9 +2178,8 @@ On Tropical Standard with Hard shadows and an empty application cache,
 the first turn towards the sun compiled five pipelines together. Moving
 those passes to map loading reduced the longest interval at tick 468
 from 755 ms to 3.06 ms. The driver cache was left intact. On subsequent
-visits Vulkan can restore the map's pipelines without compiling misses
-when the device supports cache control. Full shader preparation remains
-optional.
+visits, drivers with cache control can report which pipelines need
+compilation during loading.
 
 ### M11 main menu version and renderer
 

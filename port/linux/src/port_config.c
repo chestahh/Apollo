@@ -352,10 +352,6 @@ static const struct config_setting config_settings[] =
 	{ "display.shader_cache", _config_boolean, "true", "HALO_SHADER_CACHE", _environment_value, _platform_desktop,
 		"Keep OpenGL programs or Vulkan pipeline cache data in shader_cache\n"
 		"under the save root to reduce stalls when an effect first appears." },
-	{ "display.shader_prepare", _config_boolean, "false", "HALO_SHADER_PREPARE", _environment_value, _platform_desktop,
-		"Prepare observed shader pairs and bounded opaque/transparent material\n"
-		"variants while loading. Uses recipe files in shader_cache and can\n"
-		"extend loading. Effects outside this pass still prepare on first use." },
 	{ "display.mcc_texture_prepare_mb", _config_integer, "0", "HALO_MCC_TEXTURE_PREPARE_MB", _environment_value, _platform_desktop,
 		"MCC only: prepare large non-paletted textures during loading, within\n"
 		"this estimated GPU memory budget in MiB (0 disables, maximum 512).\n"

@@ -5,14 +5,15 @@ Remember the game pipelines a map used. The driver cache can speed up
 compilation, but it cannot tell us which combinations to ask for at load.
 */
 
-#define PREPARE_VERSION 1
+#define PREPARE_VERSION 2
 #define PREPARE_BYTES offsetof(struct pipeline, handle)
 
 static struct
 {
 	char *path;
-	unsigned count;
-	struct pipeline *entries[512];
+	unsigned count, saved;
+	int complete, overflow;
+	struct pipeline *entries[1024];
 } prepare;
 
 /* A recipe ends before the first handle. Never restore pointers, byte
@@ -84,14 +85,60 @@ static struct pipeline *prepare_pipeline(const unsigned char *data, int cache_on
 	return entry;
 }
 
-void vulkan_prepare_end(void)
+/* Keep the map's material variants even when the player never saw
+   them. A second visit then needs no synthetic material draws. */
+static void record_pipeline(struct pipeline *entry)
+{
+	if (!prepare.path || entry->recorded) return;
+	if (prepare.count == SDL_arraysize(prepare.entries))
+	{
+		prepare.overflow = 1;
+		return;
+	}
+	entry->recorded = 1;
+	prepare.entries[prepare.count++] = entry;
+}
+
+static void save_recipes(void)
 {
 	unsigned char *data;
 	unsigned i;
 
-	/* A real draw takes ownership of a prepared pipeline. Only those
-	   never referenced by a command buffer can be freed immediately. */
+	if (!prepare.complete || prepare.saved == prepare.count) return;
+	data = SDL_malloc(prepare.count * PREPARE_BYTES);
+	if (!data) return;
+	for (i = 0; i < prepare.count; i++)
+		memcpy(data + i * PREPARE_BYTES, prepare.entries[i], PREPARE_BYTES);
+	if (write_cache_file(prepare.path, PREPARE_VERSION, data, prepare.count * PREPARE_BYTES))
+		prepare.saved = prepare.count;
+	SDL_free(data);
+}
+
+void vulkan_finish_materials(void)
+{
+	unsigned i;
+
 	vulkan_finish_preparation();
+	if (!prepare.path || !prepare.count || prepare.overflow) return;
+	for (i = 0; i < prepare.count; i++)
+		if (!prepare.entries[i]->handle) return;
+	prepare.complete = 1;
+	save_recipes();
+	if (pipeline_cache.handle) write_pipeline_cache();
+	platform_log("Vulkan: prepared %u map pipelines", prepare.count);
+}
+
+void vulkan_prepare_end(void)
+{
+	unsigned i;
+
+	vulkan_finish_preparation();
+	save_recipes();
+	for (i = 0; i < prepare.count; i++) prepare.entries[i]->recorded = 0;
+	SDL_free(prepare.path);
+	SDL_zero(prepare);
+
+	/* Only pipelines never used by a command buffer can be freed here. */
 	for (i = 0; i < SDL_arraysize(pipelines); i++)
 	{
 		struct pipeline **link = &pipelines[i];
@@ -109,57 +156,52 @@ void vulkan_prepare_end(void)
 			else link = &entry->next;
 		}
 	}
-	if (!prepare.path) return;
-	data = prepare.count ? SDL_malloc(prepare.count * PREPARE_BYTES) : NULL;
-	for (i = 0; i < prepare.count; i++)
-	{
-		if (data) memcpy(data + i * PREPARE_BYTES, prepare.entries[i], PREPARE_BYTES);
-		prepare.entries[i]->recorded = 0;
-	}
-	if (data)
-	{
-		write_cache_file(prepare.path, PREPARE_VERSION, data, prepare.count * PREPARE_BYTES);
-		SDL_free(data);
-	}
-	SDL_free(prepare.path);
-	SDL_zero(prepare);
 }
 
-void vulkan_prepare_map(const char *root, const char *name, int compile)
+int vulkan_prepare_map(const char *root, const char *name, unsigned variant)
 {
 	char *directory;
 	unsigned char *data;
-	struct pipeline *entries[SDL_arraysize(prepare.entries)];
-	unsigned count = 0, loaded = 0;
+	unsigned count, restored = 0, live = 0;
 	size_t bytes = 0, i;
 
 	vulkan_prepare_end();
-	/* As with OpenGL's map list, load cached programs before the first
-	   view that needs them. Only shader preparation may compile misses. */
-	if (!compile && (!pipeline_cache.handle || !pipeline_cache.cache_control)) return;
-	if (!root || !*root || !name || !*name) return;
-	if (SDL_asprintf(&directory, "%s/shader_cache", root) < 0) return;
+	if (!pipeline_cache.handle || !root || !*root || !name || !*name) return 0;
+	if (SDL_asprintf(&directory, "%s/shader_cache", root) < 0) return 0;
 	if (SDL_CreateDirectory(directory))
-		SDL_asprintf(&prepare.path, "%s/vulkan-%08x.recipes", directory, SDL_crc32(0, name, SDL_strlen(name)));
+		SDL_asprintf(&prepare.path, "%s/vulkan-%08x-%08x.recipes", directory, SDL_crc32(0, name, SDL_strlen(name)), variant);
 	SDL_free(directory);
-	if (!prepare.path) return;
+	if (!prepare.path) return 0;
 	data = read_cache_file(prepare.path, PREPARE_VERSION, SDL_arraysize(prepare.entries) * PREPARE_BYTES, &bytes);
-	if (data && !(bytes % PREPARE_BYTES))
+	if (!data || bytes % PREPARE_BYTES)
 	{
-		for (i = 0; i < bytes; i += PREPARE_BYTES)
-		{
-			struct pipeline *entry;
+		SDL_free(data);
+		return 0;
+	}
+	count = bytes / PREPARE_BYTES;
+	for (i = 0; i < count; i++)
+	{
+		struct pipeline *entry = prepare_pipeline(data + i * PREPARE_BYTES, pipeline_cache.cache_control);
 
-			map_loading_cached_programs(i / PREPARE_BYTES, bytes / PREPARE_BYTES);
-			entry = prepare_pipeline(data + i, !compile);
-			if (entry) entries[count++] = entry;
-		}
-		vulkan_finish_preparation();
-		for (i = 0; i < count; i++)
-			if (entries[i]->handle) loaded++;
-		map_loading_cached_programs(count, count);
+		if (!entry) break;
+		if (!entry->prepared) live++;
+		record_pipeline(entry);
+		map_loading_cached_programs(i, count);
 	}
 	SDL_free(data);
-	if (compile) SDL_Log("Vulkan: prepared %u recorded pipelines", loaded);
-	else SDL_Log("Vulkan: restored %u cached pipelines", loaded);
+	vulkan_finish_preparation();
+	if (i != count || prepare.overflow) return 0;
+	for (i = 0; i < prepare.count; i++)
+	{
+		struct pipeline *entry = prepare.entries[i];
+
+		if (!entry->handle) return 0;
+		if (entry->prepared && entry->cache_only) restored++;
+	}
+	prepare.complete = 1;
+	prepare.saved = count;
+	if (live + restored < count) write_pipeline_cache();
+	map_loading_cached_programs(count, count);
+	platform_log("Vulkan: reused the map list (%u pipelines, %u cache-only hits)", count, restored);
+	return 1;
 }

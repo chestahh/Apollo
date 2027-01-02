@@ -71,6 +71,8 @@ int main(void)
     now+=17;
     map_loading_cached_programs(3,4);
     CHECK(shown>.585f && shown<.65f, "cached programs entered the shadow range");
+    map_loading_begin_programs();
+    CHECK(map_loading_preparing_programs() && begins==1, "shader preparation opened another bar");
     prepare_pending=1;
     CHECK(modern_shadows_prepare_loaded_map(), "initial shadow work");
     now+=60;
@@ -90,7 +92,7 @@ int main(void)
     CHECK(shown==1.f && visible==1.f && begins==ends, "finished");
     CHECK(!map_loading_active() && !map_loading_advance_sweep(&shown), "another screen inherited the map clock");
     previous=frames;
-    CHECK(!modern_shadows_prepare_loaded_map(), "restart reentered the initial pass");
+    CHECK(!map_loading_preparing_programs() && !modern_shadows_prepare_loaded_map(), "restart reentered the initial pass");
     map_loading_shadows(.4f);
     map_loading_end(1);
     CHECK(previous==frames && begins==1 && ends==1, "gameplay reopened the bar");
@@ -107,7 +109,12 @@ int main(void)
     now+=60;
     map_loading_conversion(.5f);
     map_loading_end(0);
-    CHECK(shown==.5f && begins==ends, "failed load claimed completion");
+    CHECK(shown==.375f && begins==ends && !map_loading_preparing_programs(), "failed load claimed completion");
+    shown=visible=0;
+    map_loading_begin_programs();
+    CHECK(bar && map_loading_preparing_programs(), "cached Classic map missed initial preparation");
+    map_loading_end(1);
+    CHECK(!bar && !map_loading_preparing_programs() && shown==1.f, "Classic restart inherited preparation");
     {
         float once;
         shown=visible=0;
@@ -134,6 +141,8 @@ int main(void)
     prepare_pending=1; allow=0;
     CHECK(!modern_shadows_prepare_loaded_map() && !bar, "disabled by game policy");
     headless=1;
+    map_loading_begin_programs();
+    CHECK(!map_loading_preparing_programs(), "headless shader preparation");
     CHECK(!map_loading_begin(0,1), "null renderer");
     headless=0; server=1;
     CHECK(!map_loading_begin(0,1), "dedicated server");

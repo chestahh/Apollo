@@ -44,6 +44,7 @@ static int SDL_GL_ExtensionSupported(char const *name) {(void)name;return 1;}
 static Uint64 SDL_GetTicksNS(void) {static Uint64 now;return ++now;}
 static unsigned pulses,waiting;
 static void map_loading_pulse(void);
+static void map_loading_cached_programs(long index,long count) {assert(index<=count);map_loading_pulse();}
 static void SDL_Delay(unsigned ms) {(void)ms;waiting=pulses;}
 static GLuint glCreateShader(unsigned type) {(void)type;return no_shader ? 0 : ++next_id;}
 static GLuint glCreateProgram(void) {return ++next_id;}
@@ -69,7 +70,12 @@ static void map_loading_pulse(void) {
     assert(!prepare.active);
     pulses++;
 }
-static unsigned load(shader_prepare_hash a,shader_prepare_hash b) {(void)a;(void)b;if(cached){loaded++;return glCreateProgram();}return 0;}
+static unsigned load(shader_prepare_hash a,shader_prepare_hash b,int *live) {
+    (void)a;(void)b;
+    if(cached==2) *live=1;
+    else if(cached){loaded++;return glCreateProgram();}
+    return 0;
+}
 static void store(unsigned p,shader_prepare_hash a,shader_prepare_hash b) {(void)p;(void)a;(void)b;stored++;}
 int main(int argc,char **argv) {
     shader_prepare_hash a,b;
@@ -80,18 +86,23 @@ int main(int argc,char **argv) {
     a=prepare_hash(sources[1]);b=prepare_hash(sources[2]);
     if(!strcmp(argv[1],"disabled")) {
         enabled=0;shader_prepare_begin("custom_maps/a",load,store);
-        shader_prepare_record(1,2,a,b);assert(!prepare.active && !prepare.count && !compiled);
+        shader_prepare_record(1,2,NULL,NULL,a,b);assert(!prepare.active && !prepare.count && !compiled);
         shader_prepare_end();return 0;
     }
     shader_prepare_begin("custom_maps/a",load,store);
-    shader_prepare_record(1,2,a,b);shader_prepare_record(1,2,a,b);
+    shader_prepare_record(0,2,sources[1],NULL,a,b);shader_prepare_record(1,2,NULL,NULL,a,b);
     assert(prepare.count==1 && !compiled);
-    strcpy(path,prepare.path);shader_prepare_end();
+    strcpy(path,prepare.path);
+    assert(!shader_prepare_materials_cached());
+    shader_prepare_save_materials();
+    assert(shader_prepare_materials_cached() && prepare.saved==1);
+    shader_prepare_end();
     if(!strcmp(argv[1],"invalid")) {
         FILE *file=fopen(path,"wb");fputs("truncated",file);fclose(file);
         shader_prepare_begin("custom_maps/a",load,store);
         assert(prepare.active && !prepare.count && !compiled);
-        shader_prepare_record(1,2,a,b);shader_prepare_end();
+        assert(!shader_prepare_materials_cached());
+        shader_prepare_record(1,2,NULL,NULL,a,b);shader_prepare_save_materials();shader_prepare_end();
         shader_prepare_begin("custom_maps/a",load,store);assert(prepare.count==1 && linked==1);
     } else if(!strncmp(argv[1],"malformed_",10)) {
         FILE *file=fopen(path,"r+b");
@@ -125,6 +136,10 @@ int main(int argc,char **argv) {
         program=shader_prepare_take(a,b);assert(program && !shader_prepare_take(a,b));
         shader_prepare_end();assert(!deleted);glDeleteProgram(program);
         shader_prepare_begin("mcc_maps/a",load,store);assert(!prepare.count);
+    } else if(!strcmp(argv[1],"live")) {
+        cached=2;shader_prepare_begin("custom_maps/a",load,store);
+        assert(shader_prepare_materials_cached() && !loaded && !linked && !shader_prepare_take(a,b));
+        shader_prepare_end();assert(!deleted);
     } else if(!strcmp(argv[1],"cached")) {
         cached=1;shader_prepare_begin("custom_maps/a",load,store);
         assert(loaded==1 && !compiled && !linked && !stored);
@@ -140,7 +155,8 @@ int main(int argc,char **argv) {
         FILE *file=fopen(path,"wb");struct prepare_header header={PREPARE_MAGIC,PREPARE_COUNT+1,prepare_hash("custom_maps/a")};
         fwrite(&header,sizeof(header),1,file);fclose(file);
         shader_prepare_begin("custom_maps/a",load,store);assert(!prepare.count && !compiled);
-        prepare.bytes=PREPARE_BYTES;shader_prepare_record(1,2,a,b);assert(!prepare.count);
+        prepare.bytes=PREPARE_BYTES;shader_prepare_record(1,2,NULL,NULL,a,b);assert(!prepare.count);
+        shader_prepare_save_materials();assert(!shader_prepare_materials_cached());
     } else if(!strcmp(argv[1],"toggle")) {
         shader_prepare_begin("custom_maps/a",load,store);
         enabled=0;shader_prepare_begin("custom_maps/b",load,store);

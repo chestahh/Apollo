@@ -50,7 +50,8 @@ complete report for one more launch, apart from this run's messages */
 static void open_game_log(const char *path)
 {
 #ifdef HALO_VULKAN
-	char tail[16384], *report = NULL, *end;
+	static const char fatal[] = "Vulkan fatal error: ", startup[] = "Vulkan startup failure: ";
+	char tail[16384], *report = NULL, *line, *end;
 	FILE *previous = fopen(path, "rb");
 
 	if (previous)
@@ -59,12 +60,13 @@ static void open_game_log(const char *path)
 			rewind(previous);
 		tail[fread(tail, 1, sizeof(tail) - 1, previous)] = 0;
 		fclose(previous);
-		report = strstr(tail, "halo-linux: Vulkan fatal error: ");
-		if (!report)
-			report = strstr(tail, "halo-linux: Vulkan startup failure: ");
+		/* (when a launcher takes stderr, the game appends reports
+		directly, without platform_log's prefix) */
+		for (line = tail; (line = strstr(line, "Vulkan ")) != NULL; line++)
+			if (!strncmp(line, fatal, sizeof(fatal) - 1) || !strncmp(line, startup, sizeof(startup) - 1))
+				report = line;
 		if (report)
 		{
-			report += strlen("halo-linux: ");
 			end = strstr(report, "\nEnd of Vulkan report.");
 			if (end && end - report < 3072)
 				*end = 0;
@@ -72,16 +74,19 @@ static void open_game_log(const char *path)
 				report = NULL;
 		}
 	}
-	log_open = freopen(path, "w", stderr) != NULL;
-	if (log_open)
+#endif
+	if (!freopen(path, "wb", stderr))
 	{
-		setvbuf(stderr, NULL, _IONBF, 0);
-		if (report)
-			fprintf(stderr, "Previous launch:\n%s\nCurrent launch:\n", report);
+		/* (freopen closed stderr. Writing to a closed stream raises
+		the runtime's invalid parameter exception before the menu) */
+		freopen("NUL", "w", stderr);
+		return;
 	}
-#else
-	if (freopen(path, "w", stderr))
-		setvbuf(stderr, NULL, _IONBF, 0);
+	setvbuf(stderr, NULL, _IONBF, 0);
+#ifdef HALO_VULKAN
+	log_open = 1;
+	if (report)
+		fprintf(stderr, "Previous launch:\n%s\nCurrent launch:\n", report);
 #endif
 }
 

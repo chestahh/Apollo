@@ -681,9 +681,6 @@ static BOOL vulkan_streams(struct vulkan_draw *draw, struct vulkan_state *state,
 	return TRUE;
 }
 
-/* Material preparation supplies a model declaration but no geometry.
-   Prepare the packed strip layout and leave any other stride or topology
-   to the recorded pipelines or the first real draw. */
 /* The first visible sun needs all five passes in one frame. Prepare the
    stock combiners from rasterizer_xbox_lights.c without drawing a flare
    or changing the device. A different shader or layout still has its own key. */
@@ -704,6 +701,7 @@ static void vulkan_prepare_sun_glow(void)
 	unsigned i, registers[DRAW_ATTRIBUTES];
 
 	if (!material_sun_glow_shaders(&billboard, &blur)) return;
+	map_loading_cached_programs(0, SDL_arraysize(passes));
 	for (i = 0; i < SDL_arraysize(passes); i++)
 	{
 		struct vulkan_draw draw = {0};
@@ -732,10 +730,14 @@ static void vulkan_prepare_sun_glow(void)
 		key->destination = i == 3 ? VK_BLEND_FACTOR_ZERO : VK_BLEND_FACTOR_ONE;
 		vulkan_prepare_material(&draw, &state, screen && hdr.active, screen && (hdr.dithering || hdr.ten_bit_window),
 			screen ? anti_aliasing_samples : 1);
+		map_loading_cached_programs(i + 1, SDL_arraysize(passes));
 	}
 	vulkan_finish_preparation();
 }
 
+/* Material preparation supplies a model declaration but no geometry.
+   Prepare the packed strip layout and leave any other stride or topology
+   to the recorded pipelines or the first real draw. */
 static void vulkan_material_draw(void)
 {
 	const struct vertex_shader_object *program = current_program();
