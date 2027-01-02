@@ -249,6 +249,8 @@ ninja windows
 
 Use `ninja linux`, `ninja android_apk` or `ninja web` for the other platforms. Add `--portable` when configuring native builds intended for other computers. The Xbox SDK is not required.
 
+Windows and Linux releases use Vulkan by default on supported devices and also include OpenGL. To build both locally, add `--vulkan` to the configure command. Install the Vulkan headers, put `glslc` and `spirv-val` on PATH and keep `vulkan-shaders.bin` beside the executable. See [Choosing a renderer](port/linux/README.md#choosing-a-renderer).
+
 Start with the [code reader's guide](docs/reading/README.md), [repository requirements](AGENTS.md) and [coding standards](CODINGSTANDARDS.md). Platform guides cover build options; the repository requirements list the regression checks.
 
 Release downloads include `SHA256SUMS` for verification. Where signing is configured, verify `SHA256SUMS.sig` with `tools/release_sign.sh verify SHA256SUMS` using OpenSSL 3 and the [release key](deploy/release-key.pub).

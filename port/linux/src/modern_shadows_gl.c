@@ -79,10 +79,8 @@ static struct shadow_map
 static struct shadow_map *map = &maps[0];
 static GLuint framebuffer, program, vao, alpha_sampler;
 static GLuint opaque_program;
-#ifndef HALO_VULKAN
 static GLint light_uniform, face_uniform, bones_uniform, alpha_uniform, uv_uniform;
 static GLint opaque_light, opaque_face, opaque_bones;
-#endif
 static int drawing;
 static int environment_drawing;
 static int shadow_size;
@@ -201,15 +199,20 @@ static void release_maps(void)
 	for (i = 0; i < MODERN_SHADOW_LIGHTS; i++)
 	{
 #ifdef HALO_VULKAN
-		vulkan_delete(maps[i].depth_cube[0]);
-		vulkan_delete(maps[i].depth_cube[1]);
-#else
-		int face;
-		if (maps[i].enclosure.query) glDeleteQueries(1, &maps[i].enclosure.query);
-		if (maps[i].depth_cube[0] || maps[i].depth_cube[1]) glDeleteTextures(2, maps[i].depth_cube);
-		for (face = 0; face < 6; face++)
-			if (maps[i].faces[face].query) glDeleteQueries(1, &maps[i].faces[face].query);
+		if (xgpu_vulkan_ready())
+		{
+			vulkan_delete(maps[i].depth_cube[0]);
+			vulkan_delete(maps[i].depth_cube[1]);
+		}
+		else
 #endif
+		{
+			int face;
+			if (maps[i].enclosure.query) glDeleteQueries(1, &maps[i].enclosure.query);
+			if (maps[i].depth_cube[0] || maps[i].depth_cube[1]) glDeleteTextures(2, maps[i].depth_cube);
+			for (face = 0; face < 6; face++)
+				if (maps[i].faces[face].query) glDeleteQueries(1, &maps[i].faces[face].query);
+		}
 	}
 	memset(maps, 0, sizeof(maps));
 }
@@ -365,19 +368,22 @@ static void cast_shadow(int draw, int opaque, int probe, const float light[4])
 		opaque ? 0 : draws[draw].alpha, draws[draw].uv_transform, opaque ? 0 : draws[draw].camouflage, probe);
 }
 
-static void test_shadow_cutouts(struct shadow_face *saved, const int *order, int count)
-{
-	int i;
+#endif
 
-	vulkan_visibility_begin();
-	for (i = 0; i < count; i++) cast_shadow(order[i], 1, 1, map->light);
-	saved->query = vulkan_shadow_query_end();
-	saved->cutouts = saved->query ? SHADOW_QUERY_PENDING : SHADOW_QUERY_VISIBLE;
-}
-#else
 static void test_shadow_cutouts(struct shadow_face *saved, const int *order, int count)
 {
 	int i, previous = -1;
+
+#ifdef HALO_VULKAN
+	if (xgpu_vulkan_ready())
+	{
+		vulkan_visibility_begin();
+		for (i = 0; i < count; i++) cast_shadow(order[i], 1, 1, map->light);
+		saved->query = vulkan_shadow_query_end();
+		saved->cutouts = saved->query ? SHADOW_QUERY_PENDING : SHADOW_QUERY_VISIBLE;
+		return;
+	}
+#endif
 	saved->cutouts = SHADOW_QUERY_VISIBLE;
 	if (!saved->query)
 	{
@@ -397,21 +403,26 @@ static void test_shadow_cutouts(struct shadow_face *saved, const int *order, int
 	glDepthMask(GL_TRUE);
 	if (glGetError() == GL_NO_ERROR) saved->cutouts = SHADOW_QUERY_PENDING;
 }
-#endif
 
 static int shadow_query_hidden(GLuint query, int *state)
 {
 	if (*state == SHADOW_QUERY_PENDING)
 	{
+		GLuint visible = 1;
 #ifdef HALO_VULKAN
-		int visible = vulkan_shadow_result(query);
-		if (visible == 2) return 0;
-#else
-		GLuint ready = 0, visible = 1;
-		glGetQueryObjectuiv(query, GL_QUERY_RESULT_AVAILABLE, &ready);
-		if (!ready) return 0;
-		glGetQueryObjectuiv(query, GL_QUERY_RESULT, &visible);
+		if (xgpu_vulkan_ready())
+		{
+			visible = vulkan_shadow_result(query);
+			if (visible == 2) return 0;
+		}
+		else
 #endif
+		{
+			GLuint ready = 0;
+			glGetQueryObjectuiv(query, GL_QUERY_RESULT_AVAILABLE, &ready);
+			if (!ready) return 0;
+			glGetQueryObjectuiv(query, GL_QUERY_RESULT, &visible);
+		}
 		*state = visible ? SHADOW_QUERY_VISIBLE : SHADOW_QUERY_HIDDEN;
 	}
 	return *state == SHADOW_QUERY_HIDDEN;
@@ -460,20 +471,23 @@ invalidate:
    six faces. Even one hole prevents reuse. Leave the cube untouched. */
 static void test_light_enclosure(void)
 {
-#ifdef HALO_VULKAN
-	int face;
-
-	vulkan_visibility_begin();
-	for (face = 0; face < 6; face++)
-	{
-		vulkan_shadow_face(map->depth_cube[0], face, 0);
-		vulkan_shadow_cast(NULL, NULL, NULL, 0, 0, NULL, 0, 1);
-	}
-	map->enclosure.query = vulkan_shadow_query_end();
-	map->enclosure.state = map->enclosure.query ? SHADOW_QUERY_PENDING : SHADOW_QUERY_VISIBLE;
-#else
 	struct shadow_enclosure *nearby = &map->enclosure;
 	int face;
+
+#ifdef HALO_VULKAN
+	if (xgpu_vulkan_ready())
+	{
+		vulkan_visibility_begin();
+		for (face = 0; face < 6; face++)
+		{
+			vulkan_shadow_face(map->depth_cube[0], face, 0);
+			vulkan_shadow_cast(NULL, NULL, NULL, 0, 0, NULL, 0, 1);
+		}
+		map->enclosure.query = vulkan_shadow_query_end();
+		map->enclosure.state = map->enclosure.query ? SHADOW_QUERY_PENDING : SHADOW_QUERY_VISIBLE;
+		return;
+	}
+#endif
 	nearby->state = SHADOW_QUERY_VISIBLE;
 	if (!nearby->query)
 	{
@@ -494,11 +508,9 @@ static void test_light_enclosure(void)
 	glEndQuery(GL_ANY_SAMPLES_PASSED);
 	glDepthMask(GL_TRUE);
 	if (glGetError() == GL_NO_ERROR) nearby->state = SHADOW_QUERY_PENDING;
-#endif
 }
 
 
-#ifndef HALO_VULKAN
 static void create_depth_cube(GLuint *texture)
 {
 	int face;
@@ -514,7 +526,6 @@ static void create_depth_cube(GLuint *texture)
 	glTexParameteri(GL_TEXTURE_CUBE_MAP, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
 	glTexParameteri(GL_TEXTURE_CUBE_MAP, GL_TEXTURE_WRAP_R, GL_CLAMP_TO_EDGE);
 }
-#endif
 
 /* A shared depth map has no per-object colour. An ordered 8x8 mask in
    light texels keeps all surfaces of the same caster in step as it fades. */
@@ -533,10 +544,6 @@ static const char shadow_caster_fragment[] =
 
 static int create_resources(void)
 {
-#ifdef HALO_VULKAN
-	/* Environmental passes still require a GL context. */
-	return 0;
-#else
 	/* Keep the perspective near plane below the receiver tolerance. A 0.005
 	   plane clipped valid close casters (stuck projectiles and held geometry).
 	   Reversed 32-bit floating depth retains relative precision at distance;
@@ -608,18 +615,20 @@ static int create_resources(void)
 	glUseProgram(program);
 	glUniform1i(glGetUniformLocation(program, "alpha_map"), 9);
 	return 1;
-#endif
 }
 
 /* Keep the same lazy and load-time validation for a complete depth cube. */
 static int prepare_depth_cube(GLuint *cube)
 {
-#ifdef HALO_VULKAN
-	if (!*cube) *cube = vulkan_shadow_cube(shadow_size);
-	return *cube != 0;
-#else
 	GLenum status, error;
 	if (*cube) return 1;
+#ifdef HALO_VULKAN
+	if (xgpu_vulkan_ready())
+	{
+		*cube = vulkan_shadow_cube(shadow_size);
+		return *cube != 0;
+	}
+#endif
 	create_depth_cube(cube);
 	glBindFramebuffer(GL_FRAMEBUFFER, framebuffer);
 	glFramebufferTexture2D(GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, GL_TEXTURE_CUBE_MAP_POSITIVE_X, *cube, 0);
@@ -630,7 +639,6 @@ static int prepare_depth_cube(GLuint *cube)
 	glDeleteTextures(1, cube);
 	*cube = 0;
 	return 0;
-#endif
 }
 
 int modern_shadow_begin(int slot, const float position[3], float radius, int soft)
@@ -643,11 +651,7 @@ int modern_shadow_begin(int slot, const float position[3], float radius, int sof
 	draw_count = 0;
 	if (resource_failed) return 0;
 	drawing = 1;
-#ifdef HALO_VULKAN
-	failed = !prepare_depth_cube(&map->depth_cube[0]);
-#else
-	failed = !create_resources() || !prepare_depth_cube(&map->depth_cube[0]);
-#endif
+	failed = (xgpu_gl_ready() && !create_resources()) || !prepare_depth_cube(&map->depth_cube[0]);
 	if (map->light[3] != radius || memcmp(map->light, position, 3 * sizeof(float)))
 		map->tracked_faces = map->enclosure.count = 0;
 	memcpy(map->light, position, 3 * sizeof(float));
@@ -667,7 +671,7 @@ int modern_shadow_begin(int slot, const float position[3], float radius, int sof
 int modern_shadow_mesh_create(const struct modern_shadow_vertex *vertices, int vertex_count,
 	const unsigned short *indices, int index_count, int model)
 {
-	int size, index;
+	int size, index, uploaded;
 	if (!drawing || vertex_count < 1 || vertex_count > 65536 || index_count < 1 || index_count > 196608 ||
 		mesh_count == SHADOW_MESHES) return 0;
 	size = vertex_count * sizeof(*vertices) + index_count * sizeof(*indices);
@@ -677,30 +681,38 @@ int modern_shadow_mesh_create(const struct modern_shadow_vertex *vertices, int v
 	meshes[mesh_count].handoff_nodes = 0;
 	mesh_bounds(&meshes[mesh_count], vertices, vertex_count);
 #ifdef HALO_VULKAN
-	meshes[mesh_count].caster = vulkan_shadow_mesh(vertices, vertex_count, indices, index_count);
-	if (!meshes[mesh_count].caster)
+	if (xgpu_vulkan_ready())
 	{
-#else
-	glGenVertexArrays(1, &meshes[mesh_count].array);
-	glBindVertexArray(meshes[mesh_count].array);
-	glGenBuffers(1, &meshes[mesh_count].vertices);
-	glBindBuffer(GL_ARRAY_BUFFER, meshes[mesh_count].vertices);
-	glBufferData(GL_ARRAY_BUFFER, vertex_count * sizeof(*vertices), vertices, GL_STATIC_DRAW);
-	glGenBuffers(1, &meshes[mesh_count].indices);
-	glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, meshes[mesh_count].indices);
-	glBufferData(GL_ELEMENT_ARRAY_BUFFER, index_count * sizeof(*indices), indices, GL_STATIC_DRAW);
-	glEnableVertexAttribArray(0); glEnableVertexAttribArray(1);
-	glEnableVertexAttribArray(2); glEnableVertexAttribArray(3);
-	glVertexAttribPointer(0, 3, GL_FLOAT, GL_FALSE, sizeof(struct modern_shadow_vertex), (void *)offsetof(struct modern_shadow_vertex, position));
-	glVertexAttribPointer(1, 2, GL_FLOAT, GL_FALSE, sizeof(struct modern_shadow_vertex), (void *)offsetof(struct modern_shadow_vertex, nodes));
-	glVertexAttribPointer(2, 1, GL_FLOAT, GL_FALSE, sizeof(struct modern_shadow_vertex), (void *)offsetof(struct modern_shadow_vertex, weight));
-	glVertexAttribPointer(3, 2, GL_FLOAT, GL_FALSE, sizeof(struct modern_shadow_vertex), (void *)offsetof(struct modern_shadow_vertex, uv));
-	if (glGetError() != GL_NO_ERROR)
-	{
-		glDeleteVertexArrays(1, &meshes[mesh_count].array);
-		glDeleteBuffers(1, &meshes[mesh_count].vertices);
-		glDeleteBuffers(1, &meshes[mesh_count].indices);
+		meshes[mesh_count].caster = vulkan_shadow_mesh(vertices, vertex_count, indices, index_count);
+		uploaded = meshes[mesh_count].caster != NULL;
+	}
+	else
 #endif
+	{
+		glGenVertexArrays(1, &meshes[mesh_count].array);
+		glBindVertexArray(meshes[mesh_count].array);
+		glGenBuffers(1, &meshes[mesh_count].vertices);
+		glBindBuffer(GL_ARRAY_BUFFER, meshes[mesh_count].vertices);
+		glBufferData(GL_ARRAY_BUFFER, vertex_count * sizeof(*vertices), vertices, GL_STATIC_DRAW);
+		glGenBuffers(1, &meshes[mesh_count].indices);
+		glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, meshes[mesh_count].indices);
+		glBufferData(GL_ELEMENT_ARRAY_BUFFER, index_count * sizeof(*indices), indices, GL_STATIC_DRAW);
+		glEnableVertexAttribArray(0); glEnableVertexAttribArray(1);
+		glEnableVertexAttribArray(2); glEnableVertexAttribArray(3);
+		glVertexAttribPointer(0, 3, GL_FLOAT, GL_FALSE, sizeof(struct modern_shadow_vertex), (void *)offsetof(struct modern_shadow_vertex, position));
+		glVertexAttribPointer(1, 2, GL_FLOAT, GL_FALSE, sizeof(struct modern_shadow_vertex), (void *)offsetof(struct modern_shadow_vertex, nodes));
+		glVertexAttribPointer(2, 1, GL_FLOAT, GL_FALSE, sizeof(struct modern_shadow_vertex), (void *)offsetof(struct modern_shadow_vertex, weight));
+		glVertexAttribPointer(3, 2, GL_FLOAT, GL_FALSE, sizeof(struct modern_shadow_vertex), (void *)offsetof(struct modern_shadow_vertex, uv));
+		uploaded = glGetError() == GL_NO_ERROR;
+		if (!uploaded)
+		{
+			glDeleteVertexArrays(1, &meshes[mesh_count].array);
+			glDeleteBuffers(1, &meshes[mesh_count].vertices);
+			glDeleteBuffers(1, &meshes[mesh_count].indices);
+		}
+	}
+	if (!uploaded)
+	{
 		memset(&meshes[mesh_count], 0, sizeof(meshes[mesh_count]));
 		failed = resource_failed = 1;
 		platform_log("GPU: modern shadow mesh upload failed; retaining existing lighting until reset");
@@ -733,9 +745,7 @@ int modern_shadow_draw(int mesh, const float *matrices, int node_count,
 	if (!faces) return 1;
 	if (alpha_texture)
 	{
-#ifndef HALO_VULKAN
-		glActiveTexture(GL_TEXTURE0 + 9);
-#endif
+		if (xgpu_gl_ready()) glActiveTexture(GL_TEXTURE0 + 9);
 		alpha = xgpu_texture_get(alpha_texture, NULL, &target, &description);
 		if (!alpha || target != GL_TEXTURE_2D) { failed = 1; return 0; }
 	}
@@ -874,11 +884,16 @@ static int copy_view_regions(int common, unsigned long serial)
 		full &= ~(1 << face);
 		if (!width || !height) continue;
 #ifdef HALO_VULKAN
-		vulkan_shadow_copy(map->depth_cube[0], map->depth_cube[1], face, 1, r->left, r->bottom, width, height);
-#else
-		glCopyImageSubData(map->depth_cube[0], GL_TEXTURE_CUBE_MAP, 0, r->left, r->bottom, face,
-			map->depth_cube[1], GL_TEXTURE_CUBE_MAP, 0, r->left, r->bottom, face, width, height, 1);
+		if (xgpu_vulkan_ready())
+		{
+			vulkan_shadow_copy(map->depth_cube[0], map->depth_cube[1], face, 1, r->left, r->bottom, width, height);
+		}
+		else
 #endif
+		{
+			glCopyImageSubData(map->depth_cube[0], GL_TEXTURE_CUBE_MAP, 0, r->left, r->bottom, face,
+				map->depth_cube[1], GL_TEXTURE_CUBE_MAP, 0, r->left, r->bottom, face, width, height, 1);
+		}
 	}
 	return full;
 }
@@ -933,12 +948,8 @@ static void reuse_view_cube(void)
 
 int modern_shadow_end(int view_receiver)
 {
-#ifdef HALO_VULKAN
-	unsigned long serial = xgpu_texture_lookup_serial();
-#else
 	int previous = -1, using_opaque = -1, light_set[2] = {0, 0};
-	unsigned long serial = opaque_program ? xgpu_texture_lookup_serial() : 0;
-#endif
+	unsigned long serial = !xgpu_gl_ready() || opaque_program ? xgpu_texture_lookup_serial() : 0;
 	struct shadow_face_draws order;
 	int redraw_faces = 0;
 	int solid_faces = 0, cutout_faces = 0, tracked_faces, test_enclosure = 0;
@@ -972,7 +983,7 @@ int modern_shadow_end(int view_receiver)
 		else test_enclosure = map->enclosure.state == SHADOW_QUERY_UNKNOWN;
 	}
 #ifdef HALO_VULKAN
-	if (!failed && map->view_map && !map->depth_cube[1]) reuse_view_cube();
+	if (!failed && map->view_map && !map->depth_cube[1] && xgpu_vulkan_ready()) reuse_view_cube();
 #endif
 	if (!failed && map->view_map && !prepare_depth_cube(&map->depth_cube[1]))
 	{
@@ -984,26 +995,27 @@ int modern_shadow_end(int view_receiver)
 		/* Private world depth cannot supply the next shared copy. Test
 		   cutouts only on faces with solids and no private casters. */
 		tracked_faces = solid_faces & ~(unique_faces[0] | (cutout_faces & unique_faces[1]));
-#ifndef HALO_VULKAN
-		glBindFramebuffer(GL_FRAMEBUFFER, framebuffer);
-		glViewport(0, 0, shadow_size, shadow_size);
-		/* Reversed floating-point depth keeps distant precision and permits
-		   early depth rejection without a fragment-depth override. */
-		glClipControl(GL_LOWER_LEFT, GL_ZERO_TO_ONE);
-		glDepthRange(0, 1);
-		glClearDepth(0);
-		glEnable(GL_DEPTH_TEST);
-		glDepthFunc(GL_GREATER);
-		glDepthMask(GL_TRUE);
-		glColorMask(GL_FALSE, GL_FALSE, GL_FALSE, GL_FALSE);
-		glDisable(GL_SCISSOR_TEST);
-		glDisable(GL_STENCIL_TEST);
-		glDisable(GL_BLEND);
-		glDisable(GL_CULL_FACE);
-		glDisable(GL_POLYGON_OFFSET_FILL);
-		glDisable(GL_POLYGON_OFFSET_LINE);
-		glPolygonMode(GL_FRONT_AND_BACK, GL_FILL);
-#endif
+		if (xgpu_gl_ready())
+		{
+			glBindFramebuffer(GL_FRAMEBUFFER, framebuffer);
+			glViewport(0, 0, shadow_size, shadow_size);
+			/* Reversed floating-point depth keeps distant precision and permits
+			   early depth rejection without a fragment-depth override. */
+			glClipControl(GL_LOWER_LEFT, GL_ZERO_TO_ONE);
+			glDepthRange(0, 1);
+			glClearDepth(0);
+			glEnable(GL_DEPTH_TEST);
+			glDepthFunc(GL_GREATER);
+			glDepthMask(GL_TRUE);
+			glColorMask(GL_FALSE, GL_FALSE, GL_FALSE, GL_FALSE);
+			glDisable(GL_SCISSOR_TEST);
+			glDisable(GL_STENCIL_TEST);
+			glDisable(GL_BLEND);
+			glDisable(GL_CULL_FACE);
+			glDisable(GL_POLYGON_OFFSET_FILL);
+			glDisable(GL_POLYGON_OFFSET_LINE);
+			glPolygonMode(GL_FRONT_AND_BACK, GL_FILL);
+		}
 		/* Update the view cube before the world pass adds the hidden body.
 		   A face rebuilt in the view pass starts clear and includes both
 		   common geometry and the hands. Other faces need only the hands. */
@@ -1021,14 +1033,21 @@ int modern_shadow_end(int view_receiver)
 					int first = face;
 					while (face < 6 && (full & (1 << face))) face++;
 					if (face > first)
+					{
 #ifdef HALO_VULKAN
-						vulkan_shadow_copy(map->depth_cube[0], map->depth_cube[1], first, face - first,
-							0, 0, shadow_size, shadow_size);
-#else
-						glCopyImageSubData(map->depth_cube[0], GL_TEXTURE_CUBE_MAP, 0, 0, 0, first,
-							map->depth_cube[1], GL_TEXTURE_CUBE_MAP, 0, 0, 0, first,
-							shadow_size, shadow_size, face - first);
+						if (xgpu_vulkan_ready())
+						{
+								vulkan_shadow_copy(map->depth_cube[0], map->depth_cube[1], first, face - first,
+									0, 0, shadow_size, shadow_size);
+						}
+						else
 #endif
+						{
+								glCopyImageSubData(map->depth_cube[0], GL_TEXTURE_CUBE_MAP, 0, 0, 0, first,
+									map->depth_cube[1], GL_TEXTURE_CUBE_MAP, 0, 0, 0, first,
+									shadow_size, shadow_size, face - first);
+						}
+					}
 					else face++;
 				}
 			}
@@ -1052,21 +1071,30 @@ int modern_shadow_end(int view_receiver)
 				if (!pass && (map->clear_faces & bit) &&
 					!((common_faces | (shared ? 0 : unique_faces[0])) & bit)) continue;
 #ifdef HALO_VULKAN
-				vulkan_shadow_face(map->depth_cube[pass == 2], face, clear_view || (!pass && !(map->clear_faces & bit)));
-#else
-				glFramebufferTexture2D(GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, GL_TEXTURE_CUBE_MAP_POSITIVE_X + face,
-					map->depth_cube[pass == 2], 0);
-				if (clear_view || (!pass && !(map->clear_faces & bit))) glClear(GL_DEPTH_BUFFER_BIT);
+				if (xgpu_vulkan_ready())
+				{
+					vulkan_shadow_face(map->depth_cube[pass == 2], face, clear_view || (!pass && !(map->clear_faces & bit)));
+				}
+				else
 #endif
+				{
+					glFramebufferTexture2D(GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, GL_TEXTURE_CUBE_MAP_POSITIVE_X + face,
+						map->depth_cube[pass == 2], 0);
+					if (clear_view || (!pass && !(map->clear_faces & bit))) glClear(GL_DEPTH_BUFFER_BIT);
+				}
 				shadow_face_order(&order, bit, views, shared && !redraw, serial);
 				for (opaque = 1; opaque >= 0; opaque--)
 				{
 					int i;
 					if (!order.count[opaque]) continue;
 #ifdef HALO_VULKAN
-					if (probe && !opaque) test_shadow_cutouts(saved, order.index[0], order.count[0]);
-					for (i = 0; i < order.count[opaque]; i++) cast_shadow(order.index[opaque][i], opaque, 0, map->light);
-#else
+					if (xgpu_vulkan_ready())
+					{
+						if (probe && !opaque) test_shadow_cutouts(saved, order.index[0], order.count[0]);
+						for (i = 0; i < order.count[opaque]; i++) cast_shadow(order.index[opaque][i], opaque, 0, map->light);
+						continue;
+					}
+#endif
 					if (opaque != using_opaque)
 					{
 						using_opaque = opaque;
@@ -1096,7 +1124,6 @@ int modern_shadow_end(int view_receiver)
 						else bind_caster_draw(draw, &previous, bones_uniform, uv_uniform, alpha_uniform);
 						glDrawElements(GL_TRIANGLES, meshes[draws[draw].mesh].count, GL_UNSIGNED_SHORT, NULL);
 					}
-#endif
 				}
 			}
 		}
@@ -1110,15 +1137,20 @@ int modern_shadow_end(int view_receiver)
 	   resource failure. Receivers fall back until reset or a size change. */
 	if (resource_failed) release_maps();
 #ifdef HALO_VULKAN
-	vulkan_shadow_end();
-#else
-	/* Match the renderer's external-pass handoff. Draws and clears bind
-	   their own targets; invalidation reapplies the untouched D3D viewport,
-	   depth range and render state. Only clip convention is context-global. */
-	glBindFramebuffer(GL_FRAMEBUFFER, 0);
-	glClipControl(GL_UPPER_LEFT, GL_ZERO_TO_ONE);
-	xgpu_gl_end_external_pass();
+	if (xgpu_vulkan_ready())
+	{
+		vulkan_shadow_end();
+	}
+	else
 #endif
+	{
+		/* Match the renderer's external-pass handoff. Draws and clears bind
+		   their own targets; invalidation reapplies the untouched D3D viewport,
+		   depth range and render state. Only clip convention is context-global. */
+		glBindFramebuffer(GL_FRAMEBUFFER, 0);
+		glClipControl(GL_UPPER_LEFT, GL_ZERO_TO_ONE);
+		xgpu_gl_end_external_pass();
+	}
 	drawing = 0;
 	return map->valid;
 }
@@ -1150,26 +1182,28 @@ void modern_shadow_preload(int sunlight, int distant_sun, int fixtures, long sun
 {
 	GLint read_fbo, draw_fbo;
 #ifdef HALO_VULKAN
-	int slot, sun_ready;
-
-	if (!xgpu_texture_ready()) return;
-	resize_maps(128 * (int)halo_shadow_resolution_scale());
-	if (shadow_size <= 1024)
-		for (slot = 0; slot < MODERN_SHADOW_LIGHTS; slot++)
-			if (!prepare_depth_cube(&maps[slot].depth_cube[0])) break;
-	sun.requested_detail_range = sun_detail_range;
-	if (!environment_resources()) return;
-	if (shadow_size <= 1024) environment_model_resources();
-	sun_ready = sunlight && sun_depth_resources(4);
-	if (sun_ready && distant_sun) sun_prepare_far();
-	if (fixtures) spot_depth_resources(shadow_size, SPOT_LAYERS);
-	if (sun_ready)
+	if (xgpu_vulkan_ready())
 	{
-		sun_prepare_detail_range(sun_detail_range);
-		sun_prepare_static_detail();
-		sun_prepare_contact(cheaper_filter);
+		int slot, sun_ready;
+
+		resize_maps(128 * (int)halo_shadow_resolution_scale());
+		if (shadow_size <= 1024)
+			for (slot = 0; slot < MODERN_SHADOW_LIGHTS; slot++)
+				if (!prepare_depth_cube(&maps[slot].depth_cube[0])) break;
+		sun.requested_detail_range = sun_detail_range;
+		if (!environment_resources()) return;
+		if (shadow_size <= 1024) environment_model_resources();
+		sun_ready = sunlight && sun_depth_resources(4);
+		if (sun_ready && distant_sun) sun_prepare_far();
+		if (fixtures) spot_depth_resources(shadow_size, SPOT_LAYERS);
+		if (sun_ready)
+		{
+			sun_prepare_detail_range(sun_detail_range);
+			sun_prepare_static_detail();
+			sun_prepare_contact(cheaper_filter);
+		}
+		return;
 	}
-	return;
 #endif
 	if (!xgpu_gl_ready()) return;
 	glGetIntegerv(GL_READ_FRAMEBUFFER_BINDING, &read_fbo);
@@ -1220,15 +1254,20 @@ static void dispose_shadow_meshes(void)
 {
 	int i;
 #ifdef HALO_VULKAN
-	vulkan_shadow_release_meshes();
-#else
-	for (i = 0; i < mesh_count; i++)
+	if (xgpu_vulkan_ready())
 	{
-		glDeleteBuffers(1, &meshes[i].vertices);
-		glDeleteBuffers(1, &meshes[i].indices);
-		glDeleteVertexArrays(1, &meshes[i].array);
+		vulkan_shadow_release_meshes();
 	}
+	else
 #endif
+	{
+		for (i = 0; i < mesh_count; i++)
+		{
+			glDeleteBuffers(1, &meshes[i].vertices);
+			glDeleteBuffers(1, &meshes[i].indices);
+			glDeleteVertexArrays(1, &meshes[i].array);
+		}
+	}
 	for (i = 0; i < MODERN_SHADOW_LIGHTS; i++)
 	{
 		maps[i].tracked_faces = maps[i].enclosure.count = 0;

@@ -6,6 +6,8 @@ images with different constants. Copy the centre of the result before
 retiring the targets and check both colours after submission.
 */
 
+#include <stdarg.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <SDL3/SDL.h>
 #include <vulkan/vulkan_core.h>
@@ -15,6 +17,21 @@ retiring the targets and check both colours after submission.
 
 static SDL_Window *window;
 static unsigned mask, cube;
+
+void platform_log(const char *format, ...)
+{
+	va_list arguments;
+
+	va_start(arguments, format);
+	vfprintf(stderr, format, arguments);
+	va_end(arguments);
+	fputc('\n', stderr);
+}
+
+void vulkan_fatal_error(const struct vulkan_error *error)
+{
+	SDL_Log("%s", error->details);
+}
 
 /* The standalone device has no map or loading screen. */
 void map_loading_cached_programs(long index, long count)
@@ -503,7 +520,7 @@ int main(int argc, char **argv)
 	window = SDL_CreateWindow("Vulkan presentation", 320, 240, SDL_WINDOW_VULKAN | SDL_WINDOW_HIDDEN);
 	if (!window) return 1;
 	atexit(close_window);
-	if (!vulkan_initialize(window, SDL_atoi(argv[1]), 1)) return 1;
+	if (!vulkan_initialize(window, SDL_atoi(argv[1]), 1, 8, 0)) return 1;
 	if (!SDL_strcmp(argv[1], "--local")) return local_shadows();
 	if (!SDL_strcmp(argv[1], "--textures")) return texture_slots();
 	if (!SDL_strcmp(argv[1], "--soft"))

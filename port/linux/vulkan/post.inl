@@ -89,13 +89,6 @@ static VkPipeline post_program(enum post_pass pass)
 	unsigned format = attachment_index(colour ? colour->format : window_format);
 
 	if (post_pipelines[format][pass]) return post_pipelines[format][pass];
-	if (!post_vertex)
-	{
-		post_vertex = shader("post.vert.spv");
-		post_fragment = shader("post.frag.spv");
-	}
-	if ((pass == post_average || pass == post_average_present) && !average_fragment)
-		average_fragment = shader("average.frag.spv");
 	entry.key.topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
 	entry.key.format = format / 4;
 	entry.key.samples = sample_count(colour);

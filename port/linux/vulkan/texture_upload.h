@@ -1,8 +1,8 @@
 /*
 TEXTURE_UPLOAD.H
 
-Keep the existing texture owners and CPU conversions. Translate only
-their upload operations, without loading any GL function pointers.
+Keep the existing texture owners and CPU conversions. Route only their
+upload operations. A Vulkan window has no GL function pointers.
 */
 
 #include "vulkan_game.h"
@@ -43,30 +43,35 @@ static inline void texture_upload(GLenum target, unsigned level, unsigned w, uns
 }
 
 #undef glGenTextures
-#define glGenTextures(n,ids) texture_names_new(n,ids)
+#define glGenTextures(n,ids) (xgpu_vulkan_ready() ? texture_names_new(n,ids) : halo_glGenTextures(n,ids))
 #undef glDeleteTextures
-#define glDeleteTextures(n,ids) texture_names_delete(n,ids)
+#define glDeleteTextures(n,ids) (xgpu_vulkan_ready() ? texture_names_delete(n,ids) : halo_glDeleteTextures(n,ids))
 #undef glBindTexture
-#define glBindTexture(t,id) texture_select(id)
+#define glBindTexture(t,id) (xgpu_vulkan_ready() ? texture_select(id) : halo_glBindTexture(t,id))
 #undef glPixelStorei
-#define glPixelStorei(p,v) ((void)0)
+#define glPixelStorei(p,v) (xgpu_vulkan_ready() ? (void)0 : halo_glPixelStorei(p,v))
 #undef glTexParameteri
-#define glTexParameteri(t,p,v) texture_parameter(p,v)
+#define glTexParameteri(t,p,v) (xgpu_vulkan_ready() ? texture_parameter(p,v) : halo_glTexParameteri(t,p,v))
 #undef glFlush
-#define glFlush() ((void)0)
+#define glFlush() (xgpu_vulkan_ready() ? (void)0 : halo_glFlush())
 #undef glGenerateMipmap
-#define glGenerateMipmap(t) vulkan_mipmap(upload_id)
+#define glGenerateMipmap(t) (xgpu_vulkan_ready() ? vulkan_mipmap(upload_id) : halo_glGenerateMipmap(t))
 #undef glGetError
-#define glGetError() GL_NO_ERROR
+#define glGetError() (xgpu_vulkan_ready() ? GL_NO_ERROR : halo_glGetError())
 #undef glGetIntegerv
-#define glGetIntegerv(p,v) (*(v) = vulkan_limit((p) == GL_MAX_3D_TEXTURE_SIZE))
+#define glGetIntegerv(p,v) (xgpu_vulkan_ready() ? (void)(*(v) = vulkan_limit((p) == GL_MAX_3D_TEXTURE_SIZE)) : halo_glGetIntegerv(p,v))
 #undef glTexImage2D
-#define glTexImage2D(t,l,f,w,h,b,p,u,d) texture_upload(t,l,w,h,1,p,0,0,d)
+#define glTexImage2D(t,l,f,w,h,b,p,u,d) \
+	(xgpu_vulkan_ready() ? texture_upload(t,l,w,h,1,p,0,0,d) : halo_glTexImage2D(t,l,f,w,h,b,p,u,d))
 #undef glTexImage3D
-#define glTexImage3D(t,l,f,w,h,z,b,p,u,d) texture_upload(t,l,w,h,z,p,0,0,d)
+#define glTexImage3D(t,l,f,w,h,z,b,p,u,d) \
+	(xgpu_vulkan_ready() ? texture_upload(t,l,w,h,z,p,0,0,d) : halo_glTexImage3D(t,l,f,w,h,z,b,p,u,d))
 #undef glTexSubImage2D
-#define glTexSubImage2D(t,l,x,y,w,h,p,u,d) texture_upload(t,l,w,h,1,p,x,y,d)
+#define glTexSubImage2D(t,l,x,y,w,h,p,u,d) \
+	(xgpu_vulkan_ready() ? texture_upload(t,l,w,h,1,p,x,y,d) : halo_glTexSubImage2D(t,l,x,y,w,h,p,u,d))
 #undef glCompressedTexImage2D
-#define glCompressedTexImage2D(t,l,f,w,h,b,n,d) texture_upload(t,l,w,h,1,f,0,0,d)
+#define glCompressedTexImage2D(t,l,f,w,h,b,n,d) \
+	(xgpu_vulkan_ready() ? texture_upload(t,l,w,h,1,f,0,0,d) : halo_glCompressedTexImage2D(t,l,f,w,h,b,n,d))
 #undef glCompressedTexImage3D
-#define glCompressedTexImage3D(t,l,f,w,h,z,b,n,d) texture_upload(t,l,w,h,z,f,0,0,d)
+#define glCompressedTexImage3D(t,l,f,w,h,z,b,n,d) \
+	(xgpu_vulkan_ready() ? texture_upload(t,l,w,h,z,f,0,0,d) : halo_glCompressedTexImage3D(t,l,f,w,h,z,b,n,d))

@@ -7,8 +7,9 @@ The [standalone 32-bit probe](#running-the-desktop-probe) checks indexed
 draws, depth, stencil, multisampling and resizing offscreen. It also
 checks a [synthetic Soft receiver](#m2-textured-draw-and-soft-receiver)
 and [compares NV2A draws](#m3-offscreen-draw-comparisons) with the GL
-translators. The game defaults to OpenGL. See [M4 desktop integration](#m4-desktop-integration)
-for the experimental desktop build, comparisons and open checks.
+translators. Desktop releases default to [Auto](#renderer-selection-after-m8)
+from M9. See [M4 desktop integration](#m4-desktop-integration) for build
+instructions, comparisons and open checks.
 The [delivery order](#delivery-order) ends with a single integration
 branch for OpenCE in [M12](#m12-integrate-the-vulkan-milestones-for-opence).
 
@@ -339,22 +340,20 @@ game integration. The twelve Windows OpenGL averages remain the targets.
 
 ### M4 desktop integration
 
-OpenGL is the default. The experimental build selects Vulkan at compile
-time. Do not distribute it as a replacement for a normal build. It has
-no runtime switch or automatic GL fallback. The GLES builds keep their
-existing device. The dedicated server requires no display or Vulkan ICD.
+M4 selected the renderer at compile time. From M9 the desktop Vulkan
+build includes both renderers. The GLES builds keep their existing
+device. The dedicated server requires no display or Vulkan ICD.
 
 For the desktop build, put `glslc` and `spirv-val` on PATH and install
 Vulkan development headers. Set `VULKAN_SDK` if the compiler cannot find
-them. Keep the seven compiled shaders beside the game executable when
-staging a build. These are `draw.vert.spv`, `draw.frag.spv`,
-`draw.depth.frag.spv`, `shadow.vert.spv`, `shadow.frag.spv`,
-`projector.vert.spv` and `projector.frag.spv`.
+them. The build compiles and validates 16 SPIR-V modules. Keep the
+resulting `vulkan-shaders.bin` beside its matching executable. The
+game checks each module against the size and checksum from that build.
 Use the usual desktop toolchain and SDL3 dependencies. On Windows use
 the SDK's 32-bit layer directory for diagnostics. On Linux use an i386
 loader, driver and layers for the 32-bit game. The current device needs
 Vulkan 1.3, dynamic rendering, precise occlusion queries, sampled image array indexing, BC textures,
-D32 float with stencil, 18 sampled images per stage and descriptor set,
+D32 float with stencil, 23 sampled images per stage and descriptor set,
 an SDR transfer destination and one queue that
 supports graphics and presentation. The prototype also requires
 `VK_EXT_non_seamless_cube_map` with `nonSeamlessCubeMap`. Without it
@@ -369,12 +368,13 @@ python3 configure.py --release --lto=off --pgo=off --android=off --vulkan
 ninja linux
 ```
 
-The executable paths are unchanged. Rerun the original configure command
-without `--vulkan` and rebuild to restore the default.
+The executable paths are unchanged. Set `HALO_RENDERER=vulkan` or
+`HALO_RENDERER=opengl` to test a particular renderer. Omit `--vulkan`
+and rebuild for an OpenGL-only executable.
 
 #### M4.1 Reproduce the same scene
 
-After building each renderer, run
+After building the desktop game with both renderers, run
 [build_capture.py](../../port/tools/vulkan/build_capture.py) with the
 corresponding configuration still active. It uses the build's flags,
 compiles private copies of the affected translation units and links a
@@ -382,21 +382,17 @@ separate diagnostic executable. No clock, seed or capture overrides enter
 the regular build. Do not distribute or benchmark the diagnostic binaries.
 
 ```sh
-python configure.py --release --portable
-ninja windows
-python port/tools/vulkan/build_capture.py
 python configure.py --release --portable --vulkan
 ninja windows
 python port/tools/vulkan/build_capture.py
-python configure.py --release --portable
-ninja windows
-python port/tools/vulkan/check_game.py build/vulkan/windows-gl-capture/OpenCE.exe build/vulkan/windows-vk-capture/OpenCE.exe assets/maps build/m4-comparison
+python port/tools/vulkan/check_game.py build/vulkan/windows-vk-capture/OpenCE.exe build/vulkan/windows-vk-capture/OpenCE.exe assets/maps build/m4-comparison
 ```
 
-On Linux use the Linux configuration above, with and without `--vulkan`,
-and `ninja linux`. Run under Xvfb with GLX, with
-`build/vulkan/linux-gl-capture/opence` and
-`build/vulkan/linux-vk-capture/opence`. Install the matching 32-bit
+The comparison requests each renderer explicitly. Give the same executable
+for both runs, or use a separate OpenGL-only reference for the first.
+On Linux use the Vulkan configuration above and `ninja linux`. Run under
+Xvfb with GLX using `build/vulkan/linux-vk-capture/opence` for both
+runs. Install the matching 32-bit
 validation layer. On Windows the executable name keeps the NVIDIA
 OpenGL profile applicable. Check the driver log for its startup state.
 
@@ -483,12 +479,12 @@ chain or swap interval change still forces replacement.
 
 [The presentation test](../../port/tools/vulkan/present_test.c) uses the
 live device without maps. Build it with the desktop SDL3 and Vulkan
-headers and the game's two SPIR-V files beside the executable. Run in a
+headers and the game's `vulkan-shaders.bin` beside the executable. Run in a
 scratch directory because the test writes `feedback.bmp`. For example,
 on Linux under Xvfb after a Vulkan build, from the repository root:
 
 ```sh
-clang -m32 -std=gnu89 -O2 -Iport/linux/vulkan -Iport/tools/vulkan port/linux/vulkan/vulkan.c port/tools/vulkan/present_test.c -lSDL3 -o build/linux/present
+clang -m32 -std=gnu89 -O2 -Ibuild/linux -Iport/linux/vulkan -Iport/tools/vulkan port/linux/vulkan/vulkan.c port/tools/vulkan/present_test.c -lSDL3 -o build/linux/present
 cd build/linux
 VK_INSTANCE_LAYERS=VK_LAYER_KHRONOS_validation VK_LAYER_ENABLES=VK_VALIDATION_FEATURE_ENABLE_SYNCHRONIZATION_VALIDATION_EXT ./present 3
 ```
@@ -2079,24 +2075,97 @@ at original and native resolution.
 
 > What renderer the game uses. Auto is Vulkan in most cases. If your device doesn't support Vulkan, Auto will fall back to OpenGL.
 
-Check device features and limits, window or canvas creation and the
-first present. If startup fails in Auto, release the partial device and
-try the fallback once. Tell the player which renderer started and log
-the failed step. A failed allocation or a missing shader can occur on
-a supported device. Report unsupported hardware only when the capability
-check establishes it. Preserve the player's quality settings.
+Auto may select OpenGL only when the initial capability check confirms
+that Vulkan is unsupported, before the game reaches the main menu or
+loads a map directly. On the web apply the same rule to WebGPU and
+WebGL 2. Release the probe's resources before creating the fallback
+window. Preserve the player's saved renderer and quality settings.
+Once selected, keep that renderer for the entire session.
 
 Show the unsupported-device notice once, using the renderer names
 for the platform. On Windows and Linux use this wording.
 
 > Your device doesn't support Vulkan. OpenCE will use OpenGL.
 
-For an explicit choice, offer to use the fallback once, save it for
-future launches, or quit. Only the second choice changes the saved
-renderer. Test all three outcomes, including a read-only configuration.
-If both renderers fail, report both causes and stop retrying. Check
-recovery from device loss separately from startup. Automated comparisons
-must request a specific renderer and fail if it cannot start.
+If Vulkan fails to start, record the reason in `halo.log` and ask
+before starting OpenGL. This includes an explicit Vulkan request on
+unsupported hardware, missing or invalid shaders, failed queries,
+allocation errors and failures presenting the first frame. For example,
+
+> Vulkan failed to start due to missing or unreadable shaders. More details can be found in halo.log. Switch to OpenGL?
+
+**Just this once** preserves the saved choice. **Always** saves OpenGL
+after it starts. **Cancel**, Escape and closing the prompt exit the
+game. Check read-only settings, temporary environment overrides and
+OpenGL startup failures. Hidden runs must exit on an error without
+opening a dialog. Automated comparisons must request a specific
+renderer and fail if it cannot start.
+
+Once Vulkan starts, never change renderer. Recreate an out-of-date
+swapchain normally. When continuing would be unsafe, flush the cause
+to `halo.log`, show the error and exit without waiting on failed
+submissions. For example,
+
+> Fatal error: Vulkan crashed due to a lost connection to the graphics device. More details can be found in halo.log. Restart your game and try again.
+
+Check the release build with no console. The log should identify the
+stage, operation, result, GPU, driver, graphics settings and frame
+where known. Check that the next launch preserves the failure and
+that an unwritable log is reported honestly.
+
+### M9 Windows results
+
+On the same i7-14700K and RTX 5070 Ti with NVIDIA 621.47, the two
+renderers and the M8 reference matched on all 348 outputs before timing.
+The [24 recordings](vulkan_m9_windows.csv) used the M0 routes and
+settings above. Each row below is one continuous 180-second pair, run
+offline in hidden OpenCE.exe processes. OpenGL reported driver threading
+on. These measure game frame intervals. They cannot measure physical
+display latency.
+
+| Route | Shadows | M0 FPS | OpenGL FPS | Vulkan FPS | Vulkan p99 ms | Vulkan p99.9 ms |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| Tropical Standard | Hard | 334.78 | 326.32 | 357.89 | 3.94 | 4.28 |
+| Tropical Standard | Soft Fast | 309.80 | 306.04 | 344.87 | 4.16 | 4.59 |
+| Tropical Standard | Soft PCSS | 278.96 | 275.67 | 310.23 | 4.64 | 5.04 |
+| Tropical East | Hard | 282.25 | 273.76 | 301.99 | 4.14 | 4.56 |
+| Tropical East | Soft Fast | 263.61 | 264.00 | 287.25 | 4.29 | 4.59 |
+| Tropical East | Soft PCSS | 228.79 | 220.74 | 259.65 | 4.88 | 5.45 |
+| Two Betrayals fixed | Hard | 256.29 | 240.34 | 334.14 | 4.49 | 5.44 |
+| Two Betrayals fixed | Soft Fast | 241.71 | 221.83 | 303.73 | 5.13 | 6.00 |
+| Two Betrayals fixed | Soft PCSS | 204.04 | 191.66 | 253.10 | 5.78 | 6.58 |
+| Two Betrayals moving | Hard | 271.45 | 243.68 | 342.62 | 4.39 | 5.33 |
+| Two Betrayals moving | Soft Fast | 239.62 | 228.99 | 322.67 | 4.69 | 5.63 |
+| Two Betrayals moving | Soft PCSS | 225.74 | 199.55 | 269.37 | 5.58 | 6.43 |
+
+Vulkan beat both FPS references and improved the first and worst
+minutes, 1% and 0.1% lows, frame time percentiles, maximum interval,
+time below 240 FPS and longest stretch below 240 in every pair. The
+first, middle and last 30 seconds also favoured Vulkan on average FPS
+in all 36 windows. These windows share one run per renderer. Keep the
+whole recording for [pacing checks](renderer_validation.md#paired-runs).
+
+Two attempts had external CPU interference. Another skipped tick 546
+on Tropical East. All three were repeated. OpenGL ran slower on East
+Hard and PCSS with higher background CPU use. Even against the fastest
+earlier M9 OpenGL runs (287.5 and 232.9 FPS), Vulkan led by over 14 and
+26 FPS respectively. In the fixed Hard firefight at tick 5665, the
+median of nine Vulkan intervals rose to 5.56 ms. The worst such OpenGL
+window was 5.44 ms, within the spread of earlier OpenGL measurements
+(5.41–6.50 ms). The longest Vulkan interval was 7.98 ms.
+
+Peak Vulkan process residency was 1,471 MiB against 1,006 MiB for
+OpenGL. Peak dedicated GPU memory was 2,832 against 3,385 MiB. Compare
+live allocations separately from peaks. Median change in residency
+between the early and late samples was −5.8 MiB for Vulkan.
+
+On Tropical Standard with Hard shadows and an empty application cache,
+the first turn towards the sun compiled five pipelines together. Moving
+those passes to map loading reduced the longest interval at tick 468
+from 755 ms to 3.06 ms. The driver cache was left intact. On subsequent
+visits Vulkan can restore the map's pipelines without compiling misses
+when the device supports cache control. Full shader preparation remains
+optional.
 
 ### M11 main menu version and renderer
 
@@ -2216,8 +2285,8 @@ review, tests, build changes, documentation and the frozen reference.
   with default, environment override and platform documentation. Keep existing
   quality settings and saved preferences. Generate any menu changes through
   the existing scripts. Record the selected and effective renderer at startup.
-- If initialization fails, release partial state and recreate the correct
-  window before any allowed fallback. Explicit test runs must fail visibly.
+- Release partial state after a startup failure. Only Auto's pre-menu
+  capability check can select a fallback. Explicit test runs must fail visibly.
   If a milestone regresses parity, retain the previous opt-in build and the
   GL default. Bisect with the same capture. Avoid rewriting unrelated engine
   code to accommodate a backend.

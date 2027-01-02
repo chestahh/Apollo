@@ -93,10 +93,18 @@ struct vulkan_draw
 	unsigned reference, read_mask, write_mask;
 };
 
-int vulkan_initialize(struct SDL_Window *window, int frames_in_flight, int statistics);
+int vulkan_initialize(struct SDL_Window *window, int frames_in_flight, int statistics, int bits, int interval);
+struct vulkan_error
+{
+	int unsupported;
+	char reason[96];
+	char details[1536];
+};
+const struct vulkan_error *vulkan_startup_error(void);
+void vulkan_fatal_error(const struct vulkan_error *error);
 const char *vulkan_device_name(void);
 void vulkan_open_cache(const char *root);
-void vulkan_prepare_map(const char *root, const char *name);
+void vulkan_prepare_map(const char *root, const char *name, int compile);
 void vulkan_prepare_end(void);
 void vulkan_finish_preparation(void);
 void vulkan_prepare_material(struct vulkan_draw *draw, const struct vulkan_state *state, int hdr, int deep, unsigned samples);
@@ -104,7 +112,6 @@ unsigned vulkan_max_anisotropy(void);
 int vulkan_custom_border(void);
 void vulkan_swap_interval(int interval);
 void vulkan_present(void);
-void vulkan_window_color(int bits);
 int vulkan_window_bits(void);
 int vulkan_output(float scale, int dither, int rectangle[4]);
 void vulkan_fill(const int corners[4], const float color[3], const float ring[4]);

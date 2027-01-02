@@ -264,7 +264,8 @@ SCREENS["gamepad_setup/dead_zones"] = {
 _video_header = SCREENS["video_settings"]["header"]
 SCREENS["video_settings/display"] = {
     "screen": "display_settings_screen", "header": _video_header, "spacing": 24, "compact": True,
-    "platform_places": True, "help_top": 366, "help_height": 46,
+    # Three lines between the optional Colour Depth row and the button bar.
+    "platform_places": True, "help_left": 67, "help_top": 312, "help_height": 66,
     # (video_rows_show switches between resolution and window size with the display mode)
     "same_place": ["display.window_size"],
     "rows": [
@@ -297,6 +298,8 @@ SCREENS["video_settings/display"] = {
          "Draw a frame for every display refresh, blending\nbetween the game's 30 ticks a second.", None),
         ("SHOW FRAMES:", "display.show_fps", ON_OFF,
          "Draw the frame rate at the bottom right of a game,\ncounted over half a second.", None),
+        ("RENDERER:", "display.renderer", [("AUTO", "auto"), ("VULKAN", "vulkan"), ("OPENGL", "opengl")],
+         "What renderer the game uses. Auto is Vulkan\nin most cases. If your device doesn't support\nVulkan, Auto will fall back to OpenGL.", "desktop"),
         # (last: port/linux/game/menu_functions.c's color_depth_row_show
         # hides it unless config.toml already asks for 10 bits)
         ("COLOR DEPTH:", "display.color_depth", [("8-BIT", "8"), ("10-BIT", "10")],
@@ -812,7 +815,7 @@ def _screen(folder: str, spec: dict, rows: list, list_inputs: list, list_handler
                       f'<child{attributes([("widget", f"{base}/options_menu")])}/>', *screen_children])
     lines += _widget(f"{base}/{header}", [("controller", 1), ("left", 35), ("top", 11), ("width", 605), ("height", 59),
                                           ("bitmap", header_bitmap)], [])
-    lines += _widget(f"{base}/help", [("type", "text"), ("controller", 1), ("left", 68),
+    lines += _widget(f"{base}/help", [("type", "text"), ("controller", 1), ("left", spec.get("help_left", 68)),
                                       ("top", spec.get("help_top", 350)), ("width", 482),
                                       ("height", spec.get("help_height", 60)), ("string_list", None if spec.get("dynamic_help") else f"{base}/help_strings"),
                                       ("font", spec.get("help_font", "ui\\large_ui")), ("color", "#FFFFFFFF")], [])
@@ -909,15 +912,16 @@ def _setting_screen(folder: str, spec: dict) -> list:
         label_width = 300
         if key in spec.get("long_labels", ()):
             label_width, spinner_x = 346, 350
-        # Dynamic captions retain their help index without a string list that
-        # would overwrite the player number during the engine's text update.
+        # A string list would overwrite the player number or active renderer
+        # during the engine's text update. Keep the index for the help text.
+        dynamic_label = setting.startswith("display.hud_button_style") or setting == "display.renderer"
         extra += _widget(row, [("width", 512), ("height", row_height), ("flags", "pass_unhandled_to_focused_child"),
                                ("bitmap", background), ("color", "#FF2896FF"), ("platform", platform)],
                          [f'<child{attributes([("widget", f"{base}/{key}_label")])}/>',
                           f'<child{attributes([("widget", f"{base}/{key}_spinner"), ("x", spinner_x), ("y", 1 - inset)])}/>'])
         extra += _widget(f"{base}/{key}_label",
                          [("type", "text"), ("controller", 1), ("width", label_width), ("height", 22),
-                          ("string_list", None if setting.startswith("display.hud_button_style") else f"{base}/labels"),
+                          ("string_list", None if dynamic_label else f"{base}/labels"),
                           ("string_index", index), ("font", "ui\\large_ui"),
                           ("color", "#FF2896FF"), ("text_x", 13), ("text_y", 4 - inset)], [])
         extra += _widget(f"{base}/{key}_spinner",

@@ -64,7 +64,7 @@ static int valid_recipe(const struct vulkan_pipeline *key)
 	return 1;
 }
 
-static struct pipeline *prepare_pipeline(const unsigned char *data)
+static struct pipeline *prepare_pipeline(const unsigned char *data, int cache_only)
 {
 	struct pipeline recipe, *entry;
 	struct draw_state state = {0};
@@ -76,7 +76,11 @@ static struct pipeline *prepare_pipeline(const unsigned char *data)
 	if ((state.stages & 255) > SDL_arraysize(state.combiner)) return NULL;
 	memcpy(state.program, recipe.instructions + 1, sizeof(recipe.instructions) - sizeof(uint32_t));
 	entry = find_pipeline(&recipe.key, &state, recipe.instructions[0], recipe.program[0]);
-	prepare_game_pipeline(entry, 1);
+	if (!entry->compiler && !entry->handle)
+	{
+		entry->cache_only = cache_only;
+		prepare_game_pipeline(entry, 1);
+	}
 	return entry;
 }
 
@@ -121,7 +125,7 @@ void vulkan_prepare_end(void)
 	SDL_zero(prepare);
 }
 
-void vulkan_prepare_map(const char *root, const char *name)
+void vulkan_prepare_map(const char *root, const char *name, int compile)
 {
 	char *directory;
 	unsigned char *data;
@@ -130,6 +134,9 @@ void vulkan_prepare_map(const char *root, const char *name)
 	size_t bytes = 0, i;
 
 	vulkan_prepare_end();
+	/* As with OpenGL's map list, load cached programs before the first
+	   view that needs them. Only shader preparation may compile misses. */
+	if (!compile && (!pipeline_cache.handle || !pipeline_cache.cache_control)) return;
 	if (!root || !*root || !name || !*name) return;
 	if (SDL_asprintf(&directory, "%s/shader_cache", root) < 0) return;
 	if (SDL_CreateDirectory(directory))
@@ -144,7 +151,7 @@ void vulkan_prepare_map(const char *root, const char *name)
 			struct pipeline *entry;
 
 			map_loading_cached_programs(i / PREPARE_BYTES, bytes / PREPARE_BYTES);
-			entry = prepare_pipeline(data + i);
+			entry = prepare_pipeline(data + i, !compile);
 			if (entry) entries[count++] = entry;
 		}
 		vulkan_finish_preparation();
@@ -153,5 +160,6 @@ void vulkan_prepare_map(const char *root, const char *name)
 		map_loading_cached_programs(count, count);
 	}
 	SDL_free(data);
-	SDL_Log("Vulkan: prepared %u recorded pipelines", loaded);
+	if (compile) SDL_Log("Vulkan: prepared %u recorded pipelines", loaded);
+	else SDL_Log("Vulkan: restored %u cached pipelines", loaded);
 }

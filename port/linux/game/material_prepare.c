@@ -24,6 +24,23 @@
 #include <string.h>
 
 #ifndef HALO_GLES
+#include "game/game.h"
+#include "rasterizer/xbox/rasterizer_xbox_vertex_shaders.h"
+
+/* rasterizer_sun_glow_draw uses the billboard and convolution programs.
+   Leave the actual flare selection to the rasterizer. */
+int material_sun_glow_shaders(unsigned long *billboard, unsigned long *blur)
+{
+    struct tag_iterator iterator;
+    if (game_time_menu_scene() || !rasterizer_debug_options.draw_lens_flares ||
+        !rasterizer_debug_options.lens_flare_sun_glow_enabled) return FALSE;
+    tag_iterator_new(&iterator,'lens');
+    if (tag_iterator_next(&iterator)==NONE) return FALSE;
+    *billboard=vertex_shader_table[0x38].handle;
+    *blur=vertex_shader_table[0x26].handle;
+    return TRUE;
+}
+
 #define MATERIAL_PREPARE_LIMIT 512
 #define MATERIAL_BITMAP_LIMIT 4096
 #define MATERIAL_DRAW_LIMIT 8192

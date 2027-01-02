@@ -648,7 +648,7 @@ static void updater_put_back(char names[][256], int count)
 if one cannot be, the ones before it put back as they were, and 0 */
 static int updater_replace_files(char names[][256], int name_count, char *error, size_t error_size)
 {
-	int index, previous, game = 0, launcher = 0;
+	int index, previous, game = 0, launcher = 0, shaders = 0;
 
 	/* The running game needs its replacement and existing shortcuts
 	   need the launcher. Check both before moving any installed file. */
@@ -664,10 +664,16 @@ static int updater_replace_files(char names[][256], int name_count, char *error,
 		}
 		if (!strcmp(names[index], UPDATE_GAME)) game = 1;
 		if (!strcmp(names[index], UPDATE_LAUNCHER)) launcher = 1;
+		if (!strcmp(names[index], "vulkan-shaders.bin")) shaders = 1;
 	}
 	if (!game || !launcher)
 	{
 		snprintf(error, error_size, "the update needs both " UPDATE_GAME " and " UPDATE_LAUNCHER);
+		return 0;
+	}
+	if (!shaders)
+	{
+		snprintf(error, error_size, "the update is missing vulkan-shaders.bin");
 		return 0;
 	}
 
@@ -764,7 +770,7 @@ static void updater_clean_up(void)
 	{
 		UPDATE_GAME ".old", UPDATE_LAUNCHER ".old", "SDL3.dll.old", "libSDL3.so.0.old", "SDL3-LICENSE.txt.old",
 		"extract-xiso-LICENSE.txt.old", "mbedtls-LICENSE.txt.old", "LICENSE.txt.old",
-		"recomplauncher.json.old", "extract-xiso-LICENSE.txt",
+		"recomplauncher.json.old", "vulkan-shaders.bin.old", "extract-xiso-LICENSE.txt",
 	};
 	char path[1200];
 	size_t index;

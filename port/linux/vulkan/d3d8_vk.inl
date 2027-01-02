@@ -560,7 +560,7 @@ static void vulkan_upload_range(unsigned binding, const void *data, unsigned byt
 	}
 }
 
-static void vulkan_constants(struct vulkan_layout *layout)
+static void vulkan_constants(struct vulkan_layout *layout, int upload)
 {
 	unsigned i, constants = DRAW_ATTRIBUTES;
 
@@ -573,26 +573,34 @@ static void vulkan_constants(struct vulkan_layout *layout)
 			layout->attribute[i].format = VK_FORMAT_R32G32B32A32_SFLOAT;
 			layout->attribute[i].offset = i * 16;
 		}
-	if (constants != DRAW_ATTRIBUTES && !material_preparing)
+	if (constants != DRAW_ATTRIBUTES && upload)
 		vulkan_upload_range(constants, device.attributes, sizeof(device.attributes));
 }
 
 /* As in D3DDevice_End, pack only the registers written since Begin. */
-static unsigned vulkan_immediate(struct vulkan_layout *layout, unsigned size, unsigned elements, uint16_t **indices)
+static unsigned vulkan_immediate_layout(struct vulkan_layout *layout, unsigned written, unsigned *registers)
 {
-	unsigned registers[DRAW_ATTRIBUTES], count = 0, i, j;
-	float *packed;
+	unsigned count = 0, i;
 
 	layout->count = 1;
 	for (i = 0; i < DRAW_ATTRIBUTES; i++)
-		if ((device.immediate_written & (1u << i)) || !i)
+		if ((written & (1u << i)) || !i)
 		{
 			layout->attribute[i].format = VK_FORMAT_R32G32B32A32_SFLOAT;
 			layout->attribute[i].offset = count * 16;
 			registers[count++] = i;
 		}
 	layout->stride[0] = count * 16;
-	vulkan_constants(layout);
+	return count;
+}
+
+static unsigned vulkan_immediate(struct vulkan_layout *layout, unsigned size, unsigned elements, uint16_t **indices)
+{
+	unsigned registers[DRAW_ATTRIBUTES], count, i, j;
+	float *packed;
+
+	count = vulkan_immediate_layout(layout, device.immediate_written, registers);
+	vulkan_constants(layout, !material_preparing);
 	packed = vulkan_vertices(size, layout->stride[0], elements, indices);
 	for (i = 0; i < size; i++)
 	{
@@ -649,7 +657,7 @@ static BOOL vulkan_streams(struct vulkan_draw *draw, struct vulkan_state *state,
 		if (e->type == D3DVSDT_NORMPACKED3) packed |= 1u << e->reg;
 		if (e->type == D3DVSDT_D3DCOLOR) colours |= 1u << e->reg;
 	}
-	vulkan_constants(&layout);
+	vulkan_constants(&layout, !material_preparing);
 	if (material_preparing)
 	{
 		for (i = 0; i < 16; i++)
@@ -676,6 +684,58 @@ static BOOL vulkan_streams(struct vulkan_draw *draw, struct vulkan_state *state,
 /* Material preparation supplies a model declaration but no geometry.
    Prepare the packed strip layout and leave any other stride or topology
    to the recorded pipelines or the first real draw. */
+/* The first visible sun needs all five passes in one frame. Prepare the
+   stock combiners from rasterizer_xbox_lights.c without drawing a flare
+   or changing the device. A different shader or layout still has its own key. */
+static void vulkan_prepare_sun_glow(void)
+{
+	static const struct
+	{
+		unsigned written, colour, depth, blend, modes, stages, abcd, efg;
+		uint32_t combiner[2][4];
+	} passes[] = {
+		{0x001, 8, 0, 0, 0, 1, 0, 0x1100, {{0}}},
+		{0x011, 8, 1, 0, 1, 1, 0, 0x1c00, {{0, 0, 0x18200000, 0x200c0}}},
+		{0x011, 15, 0, 0, 0x21, 1, 0x18, 0x1c00, {{0, 0, 0x19110000, 0x100c0}}},
+		{0x011, 7, 0, 1, 0x8421, 2, 0xc, 0, {{0xaa00ba0, 0xc00, 0x8a009a0, 0xc00}, {0x1c110c11, 0xc00}}},
+		{0x211, 7, 0, 1, 1, 2, 0xc080000, 0x1400, {{0, 0, 0x48200000, 0xc0}, {0x3c011c02, 0xc00}}}
+	};
+	unsigned long billboard, blur;
+	unsigned i, registers[DRAW_ATTRIBUTES];
+
+	if (!material_sun_glow_shaders(&billboard, &blur)) return;
+	for (i = 0; i < SDL_arraysize(passes); i++)
+	{
+		struct vulkan_draw draw = {0};
+		struct vulkan_state state = {0};
+		struct vulkan_pipeline *key = &draw.pipeline;
+		int screen = i != 2 && i != 3;
+		const struct vertex_shader_object *program = vertex_shader_from_handle(screen ? billboard : blur);
+
+		if (!program) continue;
+		state.formats[2] = vulkan_instructions(&state.shader, program);
+		state.shader.modes = passes[i].modes;
+		state.shader.stages = passes[i].stages;
+		state.shader.abcd = passes[i].abcd;
+		state.shader.efg = passes[i].efg;
+		memcpy(state.shader.combiner, passes[i].combiner, sizeof(passes[i].combiner));
+		vulkan_immediate_layout(&key->layout, passes[i].written, registers);
+		vulkan_constants(&key->layout, FALSE);
+		key->attached = screen;
+		key->topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_FAN;
+		key->cull = VK_CULL_MODE_FRONT_BIT;
+		key->colour = passes[i].colour;
+		key->depth = passes[i].depth;
+		key->compare = xgpu_reversed_depth ? VK_COMPARE_OP_GREATER_OR_EQUAL : VK_COMPARE_OP_LESS_OR_EQUAL;
+		key->blend = passes[i].blend;
+		key->source = i == 3 ? VK_BLEND_FACTOR_DST_ALPHA : VK_BLEND_FACTOR_SRC_ALPHA;
+		key->destination = i == 3 ? VK_BLEND_FACTOR_ZERO : VK_BLEND_FACTOR_ONE;
+		vulkan_prepare_material(&draw, &state, screen && hdr.active, screen && (hdr.dithering || hdr.ten_bit_window),
+			screen ? anti_aliasing_samples : 1);
+	}
+	vulkan_finish_preparation();
+}
+
 static void vulkan_material_draw(void)
 {
 	const struct vertex_shader_object *program = current_program();
@@ -685,6 +745,7 @@ static void vulkan_material_draw(void)
 
 	if (!device.vertex_shader || device.fixed_function || !vulkan_program(&draw, &state)) return;
 	draw.pipeline.topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP;
+	draw.pipeline.attached = 1;
 	vulkan_raster(&draw);
 	if (!vulkan_streams(&draw, &state, 0, 0, NULL, 0, 0)) return;
 	if (material_preparing & MATERIAL_PREPARE_STOCK)

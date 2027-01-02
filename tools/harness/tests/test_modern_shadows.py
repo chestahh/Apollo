@@ -177,7 +177,7 @@ def test_receiver_specific_depth_maps():
     code = code[code.index('struct modern_shadow_vertex'):]
     code = code[:code.index('/* Meshes are immutable')] + re.search(
         r'struct modern_shadow_uniforms\s*\{[^}]+\};', header)[0]
-    code += source[source.index('enum { SHADOW_MESHES'):source.index('#ifndef HALO_VULKAN\nstatic void create_depth_cube')]
+    code += source[source.index('enum { SHADOW_MESHES'):source.index('static void create_depth_cube')]
     code += function(read('port/linux/src/modern_spots_gl.inl'), 'modern_spot_fit_objects')
     code += function(read('port/linux/src/modern_environment_gl.inl'), 'sun_object_batch')
     code += function(source, 'prepare_depth_cube') + function(source, 'modern_shadow_begin')

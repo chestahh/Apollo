@@ -38,6 +38,24 @@ static void SDL_DestroyWindow(SDL_Window *window)
 	steps[step_count++] = _step_window;
 }
 
+#define HALO_VULKAN
+#define SDL_ShowSimpleMessageBox(flags, title, text, owner) (warnings++)
+static int restart_on_exit, launches, warnings, launch_failed;
+
+static int update_executable_path(char *path, int size)
+{
+	snprintf(path, size, "OpenCE.exe");
+	return 1;
+}
+
+static int update_launch(const char *path)
+{
+	CHECK(!platform_gl_context && !platform_window, "restarted before closing the window");
+	CHECK(!strcmp(path, "OpenCE.exe"), "wrong executable");
+	launches++;
+	return !launch_failed;
+}
+
 #include "under_test.inc"
 
 static void reset(void)
@@ -54,6 +72,16 @@ int main(int argc, char **argv)
 {
 	const char *mode = argc > 1 ? argv[1] : "";
 
+	if (!strcmp(mode, "restart") || !strcmp(mode, "launch-failed"))
+	{
+		reset();
+		restart_on_exit = 1;
+		launch_failed = !strcmp(mode, "launch-failed");
+		platform_video_shutdown();
+		platform_video_shutdown();
+		CHECK(launches == 1 && warnings == launch_failed, "wrong restart or warning count");
+		return 0;
+	}
 	if (!strcmp(mode, "shutdown"))
 	{
 		reset();
@@ -62,6 +90,7 @@ int main(int argc, char **argv)
 		CHECK(steps[0] == _step_context && steps[1] == _step_window,
 			"expected context before window, got %d then %d", steps[0], steps[1]);
 		CHECK(!platform_gl_context && !platform_window, "handles not cleared");
+		CHECK(!launches, "restarted without asking");
 		/* a second call is a no-op */
 		platform_video_shutdown();
 		CHECK(step_count == 2, "second shutdown ran again");

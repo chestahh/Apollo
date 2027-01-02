@@ -24,7 +24,7 @@ CONTROLS = {
     "any-list": (("list != ce_video_list", "list != ce_video_list && FALSE"), "frame"),
 }
 # The buttons, on the screen's whole code
-BUTTON_CASES = ["cancel", "defaults", "ok", "whole-screen", "no-memory"]
+BUTTON_CASES = ["cancel", "defaults", "ok", "whole-screen", "no-memory", "renderer", "renderer-cancel"]
 BUTTON_CONTROLS = {
     "cancel-keeps": (("if (video_page != VIDEO_CALIBRATION)\n\t\tvideo_capture(list);", "video_capture(list);"), "cancel"),
     "parent-forgotten": (("if (video_page != VIDEO_CALIBRATION)\n\t\tvideo_capture(list);",
@@ -75,7 +75,8 @@ def screen(control=None):
     last = function(menu, "pc_menu_video_function")
     names = menu[menu.index("static wchar_t const *const settings_open_names"):]
     code = "\n".join(
-        [function(settings, name) for name in ("descendant", "named", "screen_of", "sibling_index", "text_is_number")]
+        [function(settings, name) for name in ("descendant", "named", "screen_of", "sibling_index", "text_is_number",
+                                                "renderer_label")]
         + [function(menu, name) for name in ("settings_list", "settings_button_bar", "settings_focus_row",
                                              "settings_discard_rows", "settings_replace_rows", "row_spinner")]
         + [structure(menu, "settings_row"), names[:names.index(";") + 1],

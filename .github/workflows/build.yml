@@ -99,7 +99,11 @@ jobs:
         run: |
           printf '\n[multilib]\nInclude = /etc/pacman.d/mirrorlist\n' >> /etc/pacman.conf
           pacman -Syu --noconfirm --needed git zstd python python-pytest python-pillow python-numpy python-scipy ninja ccache \
-            clang lld gcc lib32-glibc lib32-gcc-libs cmake pkgconf wayland
+            clang lld gcc lib32-glibc lib32-gcc-libs cmake pkgconf wayland vulkan-headers shaderc spirv-tools
+          # Keep the host's system headers out of the portable i386 build.
+          mkdir -p "$RUNNER_TEMP/vulkan/include"
+          cp -r /usr/include/vulkan /usr/include/vk_video "$RUNNER_TEMP/vulkan/include/"
+          echo "VULKAN_SDK=$RUNNER_TEMP/vulkan" >> "$GITHUB_ENV"
 
       - uses: actions/checkout@v4
 
@@ -360,6 +364,13 @@ jobs:
           Copy-Item "$env:RUNNER_TEMP\ccache-4.10.2-windows-x86_64\ccache.exe" "$env:RUNNER_TEMP\tools"
           Remove-Item ninja.zip, ccache.zip
           "$env:RUNNER_TEMP\tools" | Out-File -Append -Encoding utf8 $env:GITHUB_PATH
+          & C:\msys64\usr\bin\bash.exe -lc 'pacman -Sy --noconfirm --needed mingw-w64-ucrt-x86_64-{shaderc,spirv-tools,vulkan-headers}'
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          # Only Vulkan headers belong on the MSVC include path.
+          $headers = New-Item -ItemType Directory -Path "$env:RUNNER_TEMP\vulkan\Include" -Force
+          Copy-Item -Recurse C:\msys64\ucrt64\include\vulkan,C:\msys64\ucrt64\include\vk_video -Destination $headers
+          "VULKAN_SDK=$env:RUNNER_TEMP\vulkan" | Out-File -Append -Encoding utf8 $env:GITHUB_ENV
+          "C:\msys64\ucrt64\bin" | Out-File -Append -Encoding utf8 $env:GITHUB_PATH
 
       - uses: actions/checkout@v4
 

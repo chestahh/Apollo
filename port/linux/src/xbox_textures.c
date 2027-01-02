@@ -860,7 +860,7 @@ static GLenum compressed_format(unsigned char kind)
 /* debug.texture_dump_directory writes level 0 of every upload as a TGA, read back from GL */
 static void texture_dump(GLenum target, const struct xgpu_texture_description *description, GLenum format)
 {
-#if defined(HALO_GLES) || defined(HALO_VULKAN)
+#ifdef HALO_GLES
 	/* ES cannot read textures back */
 	(void)target;
 	(void)description;
@@ -876,7 +876,7 @@ static void texture_dump(GLenum target, const struct xgpu_texture_description *d
 	char path[512];
 	FILE *file;
 
-	if (!directory || target != GL_TEXTURE_2D)
+	if (!directory || target != GL_TEXTURE_2D || !xgpu_gl_ready())
 		return;
 	pixels = malloc(width * height * 4);
 	if (!pixels)
@@ -1206,8 +1206,11 @@ static void upload(GLuint texture, GLenum target, struct xgpu_texture_descriptio
 	they are uploaded instead, below; there it is only mods' textures, as
 	Custom Edition maps do not run there) */
 #ifdef HALO_VULKAN
-	vulkan_texture_channels(texture, custom_edition_channel_sources[channel_order]);
-#elif !defined(HALO_WEB)
+	if (xgpu_vulkan_ready())
+		vulkan_texture_channels(texture, custom_edition_channel_sources[channel_order]);
+	else
+#endif
+#ifndef HALO_WEB
 	{
 		GLint channels[4] = { GL_RED, GL_GREEN, GL_BLUE, GL_ALPHA };
 
@@ -1431,8 +1434,11 @@ BOOL xgpu_mcc_texture_upload(GLuint texture, GLenum target, struct xgpu_texture_
 	xgpu_gl_state_invalidate();
 	/* Desktop GL allocates the mip chain here. Vulkan allocates all
 	levels on the first upload, using the converted pixels' BGRA format. */
-#if !defined(HALO_GLES) && !defined(HALO_VULKAN)
+#ifndef HALO_GLES
 	if (target == GL_TEXTURE_2D && !description->compressed &&
+#ifdef HALO_VULKAN
+		!xgpu_vulkan_ready() &&
+#endif
 		description->levels <= 1 + floor_log2(description->width > description->height ?
 			description->width : description->height))
 	{
@@ -1442,7 +1448,10 @@ BOOL xgpu_mcc_texture_upload(GLuint texture, GLenum target, struct xgpu_texture_
 	}
 #endif
 	/* WebGL has no texture swizzle; converted channels are ordered below. */
-#if !defined(HALO_WEB) && !defined(HALO_VULKAN)
+#ifndef HALO_WEB
+#ifdef HALO_VULKAN
+	if (!xgpu_vulkan_ready())
+#endif
 	{
 		GLint channels[4] = { GL_RED, GL_GREEN, GL_BLUE, GL_ALPHA };
 

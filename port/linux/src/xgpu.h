@@ -69,10 +69,10 @@ changes GL state behind it (binding a texture to upload it, deleting one)
 must call this afterwards. */
 
 void xgpu_gl_state_invalidate(void);
-/* whether there is an OpenGL context (not with debug.null_renderer, a
-dedicated server's): textures are made only then */
+/* A dedicated server uses neither device. */
 int xgpu_gl_ready(void);
 #ifdef HALO_VULKAN
+int xgpu_vulkan_ready(void);
 int xgpu_texture_ready(void);
 #else
 #define xgpu_texture_ready xgpu_gl_ready

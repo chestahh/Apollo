@@ -64,8 +64,17 @@ struct platform_keystroke
 };
 
 BOOL platform_sdl_initialize(void);
-/* creates the window and makes its OpenGL context current on this thread */
+/* Creates the window and starts its graphics device on this thread. */
 BOOL platform_video_initialize(unsigned long width, unsigned long height);
+#ifdef HALO_VULKAN
+enum platform_renderer
+{
+	_platform_renderer_failed,
+	_platform_renderer_opengl,
+	_platform_renderer_vulkan
+};
+enum platform_renderer platform_start_renderer(unsigned long width, unsigned long height, BOOL (*start_gl)(void));
+#endif
 #ifndef HALO_ANDROID
 BOOL platform_screen_mode(long *width, long *height);
 #endif

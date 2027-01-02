@@ -5,6 +5,7 @@ enum { MATERIAL_PREPARE_STOCK = 1, MATERIAL_PREPARE_SHADOWS = 2 };
 struct bitmap_data;
 struct shader;
 void material_prepare_map(void);
+int material_sun_glow_shaders(unsigned long *billboard, unsigned long *blur);
 int material_prepare_draw(void);
 int material_prepare_skip_shader(struct shader const *shader);
 int material_prepare_bitmap(struct bitmap_data *bitmap, void **header);

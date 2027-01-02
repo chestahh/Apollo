@@ -36,6 +36,7 @@ and the debug keyboard that the game's console reads.
 /* port/windows/src/win32_window.c, compiled with the Windows SDK */
 void win32_window_borderless_apply(SDL_Window *window);
 int win32_display_color_bits(SDL_DisplayID display);
+int win32_stderr_is_halo_log(void);
 #endif
 #if !defined(_WIN32) && !defined(HALO_ANDROID)
 #include <signal.h>
@@ -50,11 +51,16 @@ int win32_display_color_bits(SDL_DisplayID display);
 #endif
 
 static SDL_Window *platform_window;
-#ifdef HALO_VULKAN
-#include "vulkan_game.h"
-#define DESKTOP_GRAPHICS SDL_WINDOW_VULKAN
-#else
 static SDL_GLContext platform_gl_context;
+#ifdef HALO_VULKAN
+#include "update.h"
+#include "vulkan_game.h"
+static BOOL platform_vulkan;
+static BOOL renderer_restart_pending;
+static BOOL restart_on_exit;
+void platform_request_quit(void);
+#define DESKTOP_GRAPHICS (platform_vulkan ? SDL_WINDOW_VULKAN : SDL_WINDOW_OPENGL)
+#else
 #define DESKTOP_GRAPHICS SDL_WINDOW_OPENGL
 #endif
 static SDL_ThreadID platform_event_thread;
@@ -260,7 +266,17 @@ BOOL platform_sdl_initialize(void)
 	one already running, and goes */
 	if (p2p_hand_off_invite())
 		exit(EXIT_SUCCESS);
-#if !defined(HALO_ANDROID) && !defined(HALO_WEB) && !defined(HALO_VULKAN)
+#if !defined(HALO_ANDROID) && !defined(HALO_WEB)
+#ifdef HALO_VULKAN
+	{
+		const char *choice = config_string("display.renderer");
+
+		platform_vulkan = SDL_strcasecmp(choice, "opengl") != 0;
+		platform_log("Renderer requested: %s", choice);
+	}
+#endif
+	/* (Vulkan can load NVIDIA's OpenGL driver before we know whether
+	the player will need OpenGL) */
 	if (!driver_threading_start())
 	{
 		const char *message = "Another copy of OpenCE is still setting up its graphics driver. Try again shortly.";
@@ -588,7 +604,7 @@ BOOL platform_offer_game_data(const char *destination)
 	/* not for runs nobody is watching */
 	if (config_boolean("debug.hidden_window") || config_real("debug.exit_after") > 0.0)
 		return FALSE;
-#if !defined(_WIN32) && !defined(HALO_VULKAN)
+#ifndef _WIN32
 	/* On Linux even the file picker can load EGL. Windows' file
 	picker needs no OpenGL profile while the player imports data. */
 	driver_threading_start();
@@ -1200,9 +1216,10 @@ static BOOL platform_window_color_refused(void)
 	else
 		platform_log("display.color_depth: no 10-bit window (%s); the window has 8 bits a channel", SDL_GetError());
 	platform_window_color = _window_color_8_bit;
-#ifndef HALO_VULKAN
-	platform_window_color_attributes(_window_color_8_bit);
+#ifdef HALO_VULKAN
+	if (!platform_vulkan)
 #endif
+		platform_window_color_attributes(_window_color_8_bit);
 	if (platform_window)
 		SDL_DestroyWindow(platform_window);
 	platform_window = NULL;
@@ -1422,10 +1439,11 @@ static void platform_swap_interval(int interval)
 	if (platform_swap_interval_applied == interval)
 		return;
 #ifdef HALO_VULKAN
-	vulkan_swap_interval(interval);
-#else
-	SDL_GL_SetSwapInterval(interval);
+	if (platform_vulkan)
+		vulkan_swap_interval(interval);
+	else
 #endif
+		SDL_GL_SetSwapInterval(interval);
 	platform_swap_interval_applied = interval;
 }
 
@@ -1437,15 +1455,23 @@ static void platform_video_shutdown(void)
 {
 	if (!platform_window || SDL_GetCurrentThreadID() != platform_event_thread)
 		return;
-#ifndef HALO_VULKAN
 	if (platform_gl_context)
 	{
 		SDL_GL_DestroyContext(platform_gl_context);
 		platform_gl_context = NULL;
 	}
-#endif
 	SDL_DestroyWindow(platform_window);
 	platform_window = NULL;
+#ifdef HALO_VULKAN
+	if (restart_on_exit)
+	{
+		char path[4096];
+
+		if (!update_executable_path(path, sizeof(path)) || !update_launch(path))
+			SDL_ShowSimpleMessageBox(SDL_MESSAGEBOX_ERROR, "OpenCE",
+				"OpenCE couldn't restart. Start the game again to use the new renderer.", NULL);
+	}
+#endif
 }
 #endif
 
@@ -1460,40 +1486,43 @@ BOOL platform_video_initialize(unsigned long width, unsigned long height)
 	if (platform_window_color == _window_color_none)
 		platform_window_color = platform_window_color_setting();
 #endif
-#ifndef HALO_VULKAN
+#ifdef HALO_VULKAN
+	if (!platform_vulkan)
+#endif
+	{
 #ifndef HALO_ANDROID
-	if (platform_window_color != _window_color_8_bit)
-		platform_window_color_attributes(platform_window_color);
+		if (platform_window_color != _window_color_8_bit)
+			platform_window_color_attributes(platform_window_color);
 #endif
 
 #ifdef HALO_GLES
-	SDL_GL_SetAttribute(SDL_GL_CONTEXT_PROFILE_MASK, SDL_GL_CONTEXT_PROFILE_ES);
-	SDL_GL_SetAttribute(SDL_GL_CONTEXT_MAJOR_VERSION, 3);
-	SDL_GL_SetAttribute(SDL_GL_CONTEXT_MINOR_VERSION, 2);
+		SDL_GL_SetAttribute(SDL_GL_CONTEXT_PROFILE_MASK, SDL_GL_CONTEXT_PROFILE_ES);
+		SDL_GL_SetAttribute(SDL_GL_CONTEXT_MAJOR_VERSION, 3);
+		SDL_GL_SetAttribute(SDL_GL_CONTEXT_MINOR_VERSION, 2);
 #else
-	SDL_GL_SetAttribute(SDL_GL_CONTEXT_PROFILE_MASK, SDL_GL_CONTEXT_PROFILE_CORE);
-	SDL_GL_SetAttribute(SDL_GL_CONTEXT_MAJOR_VERSION, 4);
-	SDL_GL_SetAttribute(SDL_GL_CONTEXT_MINOR_VERSION, 5);
+		SDL_GL_SetAttribute(SDL_GL_CONTEXT_PROFILE_MASK, SDL_GL_CONTEXT_PROFILE_CORE);
+		SDL_GL_SetAttribute(SDL_GL_CONTEXT_MAJOR_VERSION, 4);
+		SDL_GL_SetAttribute(SDL_GL_CONTEXT_MINOR_VERSION, 5);
 #endif
-	SDL_GL_SetAttribute(SDL_GL_DOUBLEBUFFER, 1);
-	SDL_GL_SetAttribute(SDL_GL_DEPTH_SIZE, 0);
-	SDL_GL_SetAttribute(SDL_GL_STENCIL_SIZE, 0);
+		SDL_GL_SetAttribute(SDL_GL_DOUBLEBUFFER, 1);
+		SDL_GL_SetAttribute(SDL_GL_DEPTH_SIZE, 0);
+		SDL_GL_SetAttribute(SDL_GL_STENCIL_SIZE, 0);
 #ifdef HALO_WEB
-	/* an opaque canvas: the game keeps scratch values in destination alpha,
-	which a page would otherwise blend the picture by (black, or the page's
-	colours through it) */
-	SDL_GL_SetAttribute(SDL_GL_ALPHA_SIZE, 0);
+		/* an opaque canvas: the game keeps scratch values in destination alpha,
+		which a page would otherwise blend the picture by (black, or the page's
+		colours through it) */
+		SDL_GL_SetAttribute(SDL_GL_ALPHA_SIZE, 0);
 #endif
-	if (config_boolean("debug.gl_debug"))
-		SDL_GL_SetAttribute(SDL_GL_CONTEXT_FLAGS, SDL_GL_CONTEXT_DEBUG_FLAG);
+		if (config_boolean("debug.gl_debug"))
+			SDL_GL_SetAttribute(SDL_GL_CONTEXT_FLAGS, SDL_GL_CONTEXT_DEBUG_FLAG);
 #if !defined(HALO_ANDROID) && !defined(_WIN32)
-	/* Mesa's GL thread: the renderer makes thousands of GL calls a frame
-	and never waits for their results, so handing them to a thread of
-	their own takes a fifth of the main thread's time off it. It leaves an
-	explicit mesa_glthread setting alone and other drivers ignore it. */
-	setenv("mesa_glthread", "true", 0);
+		/* Mesa's GL thread: the renderer makes thousands of GL calls a frame
+		and never waits for their results, so handing them to a thread of
+		their own takes a fifth of the main thread's time off it. It leaves an
+		explicit mesa_glthread setting alone and other drivers ignore it. */
+		setenv("mesa_glthread", "true", 0);
 #endif
-#endif
+	}
 
 #ifdef HALO_ANDROID
 	{
@@ -1524,7 +1553,10 @@ BOOL platform_video_initialize(unsigned long width, unsigned long height)
 			return platform_video_initialize(width, height);
 #endif
 		platform_log("SDL_CreateWindow failed: %s", SDL_GetError());
-		driver_threading_context(NULL);
+#ifdef HALO_VULKAN
+		if (!platform_vulkan)
+#endif
+			driver_threading_context(NULL);
 		return FALSE;
 	}
 	platform_event_thread = SDL_GetCurrentThreadID();
@@ -1573,44 +1605,50 @@ BOOL platform_video_initialize(unsigned long width, unsigned long height)
 	win32_window_borderless_apply(platform_window);
 #endif
 #ifdef HALO_VULKAN
-	if (!vulkan_initialize(platform_window, config_integer("display.frames_in_flight"), config_boolean("debug.gpu_stats")))
+	if (platform_vulkan)
 	{
-		platform_log("cannot initialise Vulkan 1.3: %s", SDL_GetError());
-		SDL_DestroyWindow(platform_window);
-		platform_window = NULL;
-		return FALSE;
+		int bits = platform_window_color == _window_color_float ? 16 :
+			platform_window_color == _window_color_10_bit ? 10 : 8;
+
+		if (!vulkan_initialize(platform_window, config_integer("display.frames_in_flight"),
+			config_boolean("debug.gpu_stats"), bits, config_boolean("display.vsync")))
+		{
+			return FALSE;
+		}
+		platform_log("Vulkan 1.3 on %s", vulkan_device_name());
+		driver_threading_context(NULL);
 	}
-	vulkan_window_color(platform_window_color == _window_color_float ? 16 :
-		platform_window_color == _window_color_10_bit ? 10 : 8);
-#else
-	platform_gl_context = SDL_GL_CreateContext(platform_window);
-#ifdef HALO_GLES
-	/* ES 3.2 where the driver has it, otherwise the renderer makes do with
-	3.0 plus extensions */
-	if (!platform_gl_context)
+	else
+#endif
 	{
-		SDL_GL_SetAttribute(SDL_GL_CONTEXT_MINOR_VERSION, 0);
 		platform_gl_context = SDL_GL_CreateContext(platform_window);
-	}
+#ifdef HALO_GLES
+		/* ES 3.2 where the driver has it, otherwise the renderer makes do with
+		3.0 plus extensions */
+		if (!platform_gl_context)
+		{
+			SDL_GL_SetAttribute(SDL_GL_CONTEXT_MINOR_VERSION, 0);
+			platform_gl_context = SDL_GL_CreateContext(platform_window);
+		}
 #endif
 #ifndef HALO_ANDROID
-	if (!platform_gl_context && platform_window_color_refused())
-		return platform_video_initialize(width, height);
+		if (!platform_gl_context && platform_window_color_refused())
+			return platform_video_initialize(width, height);
 #endif
-	if (!platform_gl_context)
-	{
-		platform_log("cannot create an OpenGL context: %s", SDL_GetError());
-		driver_threading_context(NULL);
-		return FALSE;
+		if (!platform_gl_context)
+		{
+			platform_log("cannot create an OpenGL context: %s", SDL_GetError());
+			driver_threading_context(NULL);
+			return FALSE;
+		}
+		SDL_GL_MakeCurrent(platform_window, platform_gl_context);
+		if (!gl_functions_load())
+		{
+			driver_threading_context(NULL);
+			return FALSE;
+		}
+		driver_threading_context((const char *)glGetString(GL_VENDOR));
 	}
-	SDL_GL_MakeCurrent(platform_window, platform_gl_context);
-	if (!gl_functions_load())
-	{
-		driver_threading_context(NULL);
-		return FALSE;
-	}
-	driver_threading_context((const char *)glGetString(GL_VENDOR));
-#endif
 	platform_swap_interval(config_boolean("display.vsync") ? 1 : 0);
 #ifdef HALO_WINDOWS
 	/* SDL caches the modes on first use. Asking Windows for them while
@@ -1622,37 +1660,83 @@ BOOL platform_video_initialize(unsigned long width, unsigned long height)
 			SDL_free(SDL_GetFullscreenDisplayModes(display, NULL));
 	}
 #endif
-#ifndef HALO_VULKAN
-	platform_log("OpenGL %s on %s", (const char *)glGetString(GL_VERSION), (const char *)glGetString(GL_RENDERER));
-#if defined(__linux__) && !defined(HALO_ANDROID)
+#ifdef HALO_VULKAN
+	if (!platform_vulkan)
+#endif
 	{
-		const char *renderer = (const char *)glGetString(GL_RENDERER);
+		platform_log("OpenGL %s on %s", (const char *)glGetString(GL_VERSION), (const char *)glGetString(GL_RENDERER));
+#if defined(__linux__) && !defined(HALO_ANDROID)
+		{
+			const char *renderer = (const char *)glGetString(GL_RENDERER);
 
-		/* (Mesa's software renderers: no GPU driver for this window) */
-		if (renderer && (strstr(renderer, "llvmpipe") || strstr(renderer, "softpipe")))
-			platform_log("OpenGL is drawn on the processor, not the GPU (video driver %s): "
-				"refer to \"NVIDIA on Wayland\" in port/linux/README.md", SDL_GetCurrentVideoDriver());
-	}
+			/* (Mesa's software renderers: no GPU driver for this window) */
+			if (renderer && (strstr(renderer, "llvmpipe") || strstr(renderer, "softpipe")))
+				platform_log("OpenGL is drawn on the processor, not the GPU (video driver %s): "
+					"refer to \"NVIDIA on Wayland\" in port/linux/README.md", SDL_GetCurrentVideoDriver());
+		}
 #endif
 #ifndef HALO_ANDROID
-	{
-		float sdr_white, headroom;
-		BOOL hdr = platform_video_hdr(&sdr_white, &headroom);
-		int bits = 0;
+		{
+			float sdr_white, headroom;
+			BOOL hdr = platform_video_hdr(&sdr_white, &headroom);
+			int bits = 0;
 
-		/* (the driver's, which may not be what was asked for) */
-		if (!SDL_GL_GetAttribute(SDL_GL_RED_SIZE, &bits))
-			bits = 8;
-		platform_log("display: HDR %s (SDR white %.2f, headroom %.2f), %d bits a channel; %s%d-bit window",
-			hdr ? "on" : "off", sdr_white, headroom, platform_display_color_bits(SDL_GetDisplayForWindow(platform_window)),
-			platform_window_color == _window_color_float ? "floating-point " : "", bits);
+			/* (the driver's, which may not be what was asked for) */
+			if (!SDL_GL_GetAttribute(SDL_GL_RED_SIZE, &bits))
+				bits = 8;
+			platform_log("display: HDR %s (SDR white %.2f, headroom %.2f), %d bits a channel; %s%d-bit window",
+				hdr ? "on" : "off", sdr_white, headroom, platform_display_color_bits(SDL_GetDisplayForWindow(platform_window)),
+				platform_window_color == _window_color_float ? "floating-point " : "", bits);
+		}
+#endif
 	}
-#endif
-#endif
 	/* (init.txt can start a map without ever opening a menu) */
 	platform_mouse_capture(TRUE);
 	return TRUE;
 }
+
+#ifdef HALO_VULKAN
+int platform_vulkan_active(void)
+{
+	return platform_vulkan;
+}
+
+int platform_renderer_save(const char *value)
+{
+	if (strcmp(value, "auto") && strcmp(value, "vulkan") && strcmp(value, "opengl"))
+		return FALSE;
+	if (!SDL_strcasecmp(config_string("display.renderer"), value))
+		return TRUE;
+	if (getenv("HALO_RENDERER") || !config_write("display.renderer", value))
+	{
+		if (!config_boolean("debug.hidden_window"))
+			SDL_ShowSimpleMessageBox(SDL_MESSAGEBOX_WARNING, "OpenCE", getenv("HALO_RENDERER") ?
+				"HALO_RENDERER overrides the renderer setting. Your saved choice hasn't changed." :
+				"OpenCE couldn't save your renderer choice. Check that config.toml is writable.", platform_window);
+		return FALSE;
+	}
+	renderer_restart_pending = platform_vulkan ? !strcmp(value, "opengl") :
+		!strcmp(value, "vulkan") || (!strcmp(value, "auto") && !vulkan_startup_error()->unsupported);
+	return TRUE;
+}
+
+/* Ask after both Video Setup menus have finished saving the other rows. */
+static void renderer_restart_offer(void)
+{
+	static const char *const choices[] = { "Restart now", "Later" };
+
+	if (!renderer_restart_pending)
+		return;
+	renderer_restart_pending = FALSE;
+	if (!config_boolean("debug.hidden_window") &&
+		platform_ask("OpenCE", "Restart OpenCE to use the new renderer? Restarting leaves your current game.",
+			choices, 2, 1) == 0)
+	{
+		restart_on_exit = TRUE;
+		platform_request_quit();
+	}
+}
+#endif
 
 /* display.mode, display.resolution (fullscreen's display mode),
 display.window_size (when it changes: the window can be resized) and
@@ -1686,6 +1770,9 @@ void platform_display_apply(void)
 		return;
 #endif
 	platform_swap_interval(config_boolean("display.vsync") ? 1 : 0);
+#ifdef HALO_VULKAN
+	renderer_restart_offer();
+#endif
 }
 
 void platform_video_drawable_size(int *width, int *height)
@@ -1899,10 +1986,11 @@ void platform_video_swap(void)
 	swap_sound_begin();
 	swap_start = SDL_GetTicks();
 #ifdef HALO_VULKAN
-	vulkan_present();
-#else
-	SDL_GL_SwapWindow(platform_window);
+	if (platform_vulkan)
+		vulkan_present();
+	else
 #endif
+		SDL_GL_SwapWindow(platform_window);
 	swap_time = SDL_GetTicks() - swap_start;
 	swap_sound_end();
 	if (swap_time >= 2000)
@@ -2436,6 +2524,163 @@ int platform_ask(const char *title, const char *text, const char *const *labels,
 	return answer;
 #endif
 }
+
+#ifdef HALO_VULKAN
+/* settings as requested, which can differ from the device's actual limits */
+static void vulkan_settings(char *text, size_t size)
+{
+	char build[96];
+
+	if (HALO_BUILD_VERSION[0])
+		snprintf(build, sizeof(build), "OpenCE %s (build %d)", HALO_BUILD_VERSION, HALO_BUILD_NUMBER);
+	else
+		snprintf(build, sizeof(build), "OpenCE dev build (%s)", HALO_BUILD_FLAVOR);
+	snprintf(text, size,
+		"%s, %s, SDL %d.%d.%d, video driver %s. Renderer requested: %.16s.\n"
+		"Display settings: %.24s, VSync %s, %ld frames in flight, anti-aliasing %.16s, reversed depth %s.\n"
+		"Effects: HDR %s, HDR output %s, bloom %.16s, surface bloom %s, decal projection %.16s.\n"
+		"Shadows: %.16s, resolution %ld, soft filter %.16s, map reuse %s. Shader cache: %s.",
+		build, SDL_GetPlatform(), SDL_VERSIONNUM_MAJOR(SDL_GetVersion()), SDL_VERSIONNUM_MINOR(SDL_GetVersion()),
+		SDL_VERSIONNUM_MICRO(SDL_GetVersion()), SDL_GetCurrentVideoDriver() ? SDL_GetCurrentVideoDriver() : "unknown",
+		config_string("display.renderer"), config_string("display.mode"), config_boolean("display.vsync") ? "on" : "off",
+		config_integer("display.frames_in_flight"), config_string("display.anti_aliasing"),
+		config_boolean("display.reversed_depth") ? "on" : "off", config_boolean("display.hdr") ? "on" : "off",
+		config_boolean("display.hdr_output") ? "on" : "off", config_string("display.bloom"),
+		config_boolean("display.surface_bloom") ? "on" : "off", config_string("display.decal_projection"),
+		config_string("display.modern_shadows"), config_integer("display.shadow_resolution"),
+		config_string("display.soft_shadow_filter"), config_boolean("display.shadow_map_reuse") ? "on" : "off",
+		config_boolean("display.shader_cache") ? "on" : "off");
+}
+
+/* a console or launcher can redirect stderr away from halo.log */
+static BOOL vulkan_log_error(const struct vulkan_error *error, const char *stage)
+{
+	char path[2048], text[3072], settings[1024];
+	const char *folder;
+	SDL_IOStream *file;
+	int length;
+	BOOL written;
+
+	vulkan_settings(settings, sizeof(settings));
+	snprintf(text, sizeof(text), "Vulkan %s: %s.\n%s\n%s\nEnd of Vulkan report.",
+		stage, error->reason, error->details, settings);
+	platform_log("%s", text);
+	fflush(stderr);
+#ifdef HALO_WINDOWS
+	if (win32_stderr_is_halo_log())
+		return !ferror(stderr);
+	folder = recomplauncher_managed() ? "logs/" : SDL_GetBasePath();
+	if (!folder)
+		return FALSE;
+	length = snprintf(path, sizeof(path), "%shalo.log", folder);
+#else
+	folder = config_string("paths.logs");
+	if (!folder[0])
+		folder = platform_data_root();
+	length = snprintf(path, sizeof(path), "%s/halo.log", folder);
+#endif
+	if (length < 0 || (size_t)length >= sizeof(path))
+		return FALSE;
+	file = SDL_IOFromFile(path, "ab");
+	if (!file)
+		return FALSE;
+	written = SDL_WriteIO(file, text, strlen(text)) == strlen(text) && SDL_WriteIO(file, "\n", 1) == 1;
+	return SDL_CloseIO(file) && written;
+}
+
+static const char *vulkan_log_message(const struct vulkan_error *error, const char *stage)
+{
+	return vulkan_log_error(error, stage) ? "More details can be found in halo.log." : "OpenCE couldn't write halo.log.";
+}
+
+void vulkan_fatal_error(const struct vulkan_error *error)
+{
+	char message[512];
+
+	snprintf(message, sizeof(message), "Fatal error: Vulkan crashed due to %s. %s Restart your game and try again.",
+		error->reason, vulkan_log_message(error, "fatal error"));
+	if (!config_boolean("debug.hidden_window"))
+		SDL_ShowSimpleMessageBox(SDL_MESSAGEBOX_ERROR, "OpenCE", message, NULL);
+}
+
+enum platform_renderer platform_start_renderer(unsigned long width, unsigned long height, BOOL (*start_gl)(void))
+{
+	static const char *const choices[] = { "Just this once", "Always", "Cancel" };
+	BOOL automatic = SDL_strcasecmp(config_string("display.renderer"), "vulkan") != 0;
+	BOOL hidden = config_boolean("debug.hidden_window");
+	BOOL window_ready;
+	char message[512];
+
+	if (!platform_sdl_initialize())
+		return _platform_renderer_failed;
+	if (platform_vulkan)
+	{
+		char settings[1024];
+
+		vulkan_settings(settings, sizeof(settings));
+		platform_log("Starting Vulkan. %s", settings);
+	}
+	window_ready = platform_video_initialize(width, height);
+	if (window_ready)
+	{
+		if (platform_vulkan)
+			return _platform_renderer_vulkan;
+		if (start_gl())
+			return _platform_renderer_opengl;
+	}
+
+	if (platform_vulkan)
+	{
+		struct vulkan_error error = *vulkan_startup_error();
+		BOOL unsupported = automatic && error.unsupported;
+		int answer = 0;
+
+		if (!error.details[0])
+			SDL_strlcpy(error.details, SDL_GetError(), sizeof(error.details));
+		if (!error.reason[0])
+			SDL_strlcpy(error.reason, error.unsupported ? "a lack of Vulkan support" :
+				platform_window ? "a driver initialisation error" : "a window or driver error", sizeof(error.reason));
+		platform_video_shutdown();
+		if (unsupported)
+			platform_log("Vulkan: %s", error.details);
+		else
+		{
+			snprintf(message, sizeof(message), "Vulkan failed to start due to %s. %s Switch to OpenGL?",
+				error.reason, vulkan_log_message(&error, "startup failure"));
+			answer = hidden ? -1 : platform_ask("OpenCE", message, choices, 3, 2);
+			if (answer != 0 && answer != 1)
+			{
+				driver_threading_context(NULL);
+				exit(EXIT_FAILURE);
+			}
+		}
+		platform_vulkan = FALSE;
+		platform_window_color = _window_color_none;
+		platform_log("%s Starting OpenGL.", unsupported ? "Auto: Vulkan is unsupported." : "Player selected OpenGL.");
+		/* A context alone doesn't mean the game could allocate its buffers. */
+		window_ready = platform_video_initialize(width, height);
+		if (window_ready && start_gl())
+		{
+			if (unsupported && !hidden && !config_boolean("display.vulkan_notice_shown") &&
+				SDL_ShowSimpleMessageBox(SDL_MESSAGEBOX_INFORMATION, "OpenCE",
+					"Your device doesn't support Vulkan. OpenCE will use OpenGL.", platform_window))
+				config_write_boolean("display.vulkan_notice_shown", TRUE);
+			if (answer == 1 && (getenv("HALO_RENDERER") || !config_write("display.renderer", "opengl")))
+				SDL_ShowSimpleMessageBox(SDL_MESSAGEBOX_WARNING, "OpenCE",
+					"OpenCE couldn't save your renderer choice. It will use OpenGL just this once.", platform_window);
+			return _platform_renderer_opengl;
+		}
+	}
+	snprintf(message, sizeof(message), "OpenGL could not start. %s", window_ready ?
+		"OpenCE couldn't allocate the vertex and index buffers." : SDL_GetError());
+	platform_video_shutdown();
+	driver_threading_context(NULL);
+	platform_log("%s", message);
+	if (!hidden)
+		SDL_ShowSimpleMessageBox(SDL_MESSAGEBOX_ERROR, "OpenCE", message, NULL);
+	exit(EXIT_FAILURE);
+}
+#endif
 
 static void platform_show_pending_message(void)
 {

@@ -36,6 +36,55 @@ int crash_reporter_process(void);
 /* mcc_memory.c retains failures from before the log was available. */
 void mcc_memory_log_startup(void);
 
+#ifdef HALO_VULKAN
+static int log_open;
+
+int win32_stderr_is_halo_log(void)
+{
+	return log_open;
+}
+#endif
+
+/* restarting after a Vulkan error replaces halo.log. Keep the last
+complete report for one more launch, apart from this run's messages */
+static void open_game_log(const char *path)
+{
+#ifdef HALO_VULKAN
+	char tail[16384], *report = NULL, *end;
+	FILE *previous = fopen(path, "rb");
+
+	if (previous)
+	{
+		if (fseek(previous, 1 - (long)sizeof(tail), SEEK_END))
+			rewind(previous);
+		tail[fread(tail, 1, sizeof(tail) - 1, previous)] = 0;
+		fclose(previous);
+		report = strstr(tail, "halo-linux: Vulkan fatal error: ");
+		if (!report)
+			report = strstr(tail, "halo-linux: Vulkan startup failure: ");
+		if (report)
+		{
+			report += strlen("halo-linux: ");
+			end = strstr(report, "\nEnd of Vulkan report.");
+			if (end && end - report < 3072)
+				*end = 0;
+			else
+				report = NULL;
+		}
+	}
+	log_open = freopen(path, "w", stderr) != NULL;
+	if (log_open)
+	{
+		setvbuf(stderr, NULL, _IONBF, 0);
+		if (report)
+			fprintf(stderr, "Previous launch:\n%s\nCurrent launch:\n", report);
+	}
+#else
+	if (freopen(path, "w", stderr))
+		setvbuf(stderr, NULL, _IONBF, 0);
+#endif
+}
+
 /* The ASCII switch is visible to the constructors before main runs.
 The image path itself needs the wide command line. */
 int recomplauncher_preparing(void)
@@ -75,15 +124,13 @@ static void windows_startup(void)
 
 		if (recomplauncher_managed())
 		{
-			if (freopen("logs/halo.log", "w", stderr))
-				setvbuf(stderr, NULL, _IONBF, 0);
+			open_game_log("logs/halo.log");
 		}
 		else if (length && length < sizeof(path) && (slash = strrchr(path, '\\')) &&
 			(size_t)(slash + 1 - path) + sizeof("halo.log") <= sizeof(path))
 		{
 			strcpy(slash + 1, "halo.log");
-			if (freopen(path, "w", stderr))
-				setvbuf(stderr, NULL, _IONBF, 0);
+			open_game_log(path);
 		}
 	}
 	if (!crash_reporter_process())

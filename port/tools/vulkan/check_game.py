@@ -34,11 +34,7 @@ def capture(exe, maps, output, vulkan, level, pacing=False, long_pacing=False, t
             if (exe.parent / name).is_file():
                 shutil.copy2(exe.parent / name, root / name)
         if vulkan:
-            for name in ("draw.vert.spv", "draw.frag.spv", "draw.depth.frag.spv", "shadow.vert.spv",
-                         "shadow.frag.spv", "shadow.sky.frag.spv", "projector.vert.spv", "projector.frag.spv",
-                         "post.vert.spv", "post.frag.spv", "draw.surface.frag.spv", "resolve.frag.spv", "average.frag.spv",
-                         "draw.mask.frag.spv", "draw.mask.depth.frag.spv", "draw.mask.surface.frag.spv"):
-                shutil.copy2(exe.parent / name, root / name)
+            shutil.copy2(exe.parent / "vulkan-shaders.bin", root)
         for name in ("ui.map", (scene or "bloodgulch") + ".map"):
             shutil.copy2(maps / name, root / "maps" / name)
         (root / "maps" / "loading.tga").write_bytes(loading_pattern())
@@ -57,7 +53,7 @@ def capture(exe, maps, output, vulkan, level, pacing=False, long_pacing=False, t
                    HALO_NET_BROADCAST="127.0.0.2", HALO_UPDATE_AUTO="false", HALO_DISCORD_APPLICATION="",
                    HALO_HIDDEN_WINDOW="1", HALO_DISPLAY_MODE="windowed", HALO_WINDOW_SIZE="640x480",
                    HALO_FIXED_STEP="1", HALO_NO_VSYNC="1", HALO_MAX_FPS="30", HALO_EXIT_AFTER="45",
-                   HALO_GPU_STATS="1", HALO_NVIDIA_THREADING="on",
+                   HALO_GPU_STATS="1", HALO_NVIDIA_THREADING="on", HALO_RENDERER="vulkan" if vulkan else "opengl",
                    HALO_SCREENSHOT_DIR=str(output), HALO_SCREENSHOT_EVERY="20", SDL_AUDIO_DRIVER="dummy")
         if scene:
             env.update(HALO_SHADOW_RESOLUTION="1024", HALO_SHADOW_MAP_REUSE="true", HALO_MODERN_SHADOWS="off")
@@ -128,7 +124,8 @@ def capture(exe, maps, output, vulkan, level, pacing=False, long_pacing=False, t
         result.check_returncode()
         if any(s in log for s in (b"VUID-", b"SYNC-HAZARD", b"Validation Error", b"crash:")):
             raise RuntimeError(f"Renderer error. See {output / 'run.log'}")
-        if (b"Vulkan:" if vulkan else b"OpenGL 4.") not in log:
+        if (b"Vulkan 1.3 on " if vulkan else b"OpenGL 4.") not in log or (
+                b"OpenGL 4." if vulkan else b"Vulkan 1.3 on ") in log:
             raise RuntimeError(f"Unexpected renderer. See {output / 'run.log'}")
         if (os.name == "nt" and not vulkan and re.search(rb"OpenGL 4\.[^\n]*NVIDIA", log)
                 and (b"NVIDIA profile: read back before OpenGL initialisation" not in log or
@@ -535,7 +532,12 @@ def check_cache(args, output):
         prepared = [int(n) for n in re.findall(rb"Vulkan: prepared (\d+) recorded pipelines", log)]
         if bool(prepared) != prepare or bool(sum(prepared)) != reuse:
             raise RuntimeError(f"Unexpected shader preparation in {directory}: {prepared}")
-        print(name, loaded, prepared, flush=True)
+        restored = [int(n) for n in re.findall(rb"Vulkan: restored (\d+) cached pipelines", log)]
+        if restored and (not enabled or prepare):
+            raise RuntimeError(f"Unexpected cache-only lookup in {directory}")
+        if name == "warm" and restored and not sum(restored):
+            raise RuntimeError("No cached pipeline restored during loading")
+        print(name, loaded, prepared, restored, flush=True)
         return [(seed, sha256(b"".join(rgb(path))).digest())
                 for seed, path in samples(directory, loading=False).values()]
 
@@ -550,8 +552,13 @@ def check_cache(args, output):
         if run("warm", saved, expected=len(data) - 16) != reference:
             raise RuntimeError("Loading cached pipelines changed the picture")
         written = cache.stat().st_mtime_ns
+        records = {p: p.stat().st_mtime_ns for p in cache.parent.glob("vulkan-*.recipes")}
         if run("off", saved, enabled=False) != reference or cache.stat().st_mtime_ns != written:
             raise RuntimeError("Disabling the cache changed the picture or wrote the cache")
+        for path, stamp in records.items():
+            if path.stat().st_mtime_ns != stamp:
+                raise RuntimeError("Disabling the cache rewrote the map list")
+            path.unlink()
         for name, reuse in (("record", False), ("prepare", True)):
             if run(name, saved, enabled=False, prepare=True, reuse=reuse) != reference or cache.stat().st_mtime_ns != written:
                 raise RuntimeError("Shader preparation changed the picture or wrote the disabled driver cache")

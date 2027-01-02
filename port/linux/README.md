@@ -1,8 +1,9 @@
 # Linux
 
 `ninja linux` compiles the game with clang for 32-bit x86 Linux. The result
-is a native executable, `build/linux/opence`. The game shows its graphics with
-OpenGL 4.5. It plays sound through SDL3. It accepts keyboard, mouse and
+is a native executable, `build/linux/opence`. Releases include Vulkan 1.3
+and OpenGL 4.5. The [renderer setting](#choosing-a-renderer) defaults to
+Auto. The game plays sound through SDL3 and accepts keyboard, mouse and
 gamepad input.
 
 The game is 32-bit code because its data (tags, cache files, saved games)
@@ -16,6 +17,9 @@ You do not need the Xbox SDK. The declarations that the game uses are in
 To build:
 
 - Python and ninja.
+- For both renderers, add `--vulkan` to the configure command. Install
+  Vulkan headers and put `glslc` and `spirv-val` on PATH. Without this
+  option the local build uses OpenGL.
 - clang. The option `--linux-cc` of `configure.py` selects a different
   compiler.
 - The 32-bit glibc development files: `lib32-glibc` on Arch Linux,
@@ -32,7 +36,9 @@ To start the game:
   distributions, but this is not tested. A build that you make without
   `--portable` needs the glibc of the computer that built it, or a later
   one.
-- The 32-bit OpenGL libraries (`lib32-mesa`).
+- For Vulkan, the 32-bit Vulkan loader and a matching 32-bit graphics
+  driver. Keep `vulkan-shaders.bin` beside `opence`.
+- For OpenGL, the 32-bit OpenGL libraries (`lib32-mesa`).
 - The 32-bit PipeWire or PulseAudio client libraries (`lib32-pipewire` or
   `lib32-libpulse`).
 - The 32-bit X11 libraries (`lib32-libx11`, `lib32-libxext`, and
@@ -198,14 +204,17 @@ the save root is `$XDG_DATA_HOME/halo-linux` (usually
 The game makes the folders when it needs them. Names of files and folders
 are not case-sensitive, as on the Xbox.
 
-On Windows and Linux the save root also has `shader_cache/`: one file for
-each graphics driver (named by a hash of its vendor, renderer and version),
-with the GPU programs the game has linked on it (`display.shader_cache`).
-The first time a material or an effect comes into view the driver links its
-program, which can stop the game for a frame of 30 to 90 ms (more on
-integrated graphics); after that the program is loaded from this file in
-under 2 ms, in that game and the next. The files grow to 64 MB at most (a
-large map's programs take some 2 MB). Delete the folder to clear them.
+On Windows and Linux, `display.shader_cache` saves OpenGL programs or
+Vulkan pipeline cache data in `shader_cache/` under the save root. This
+can reduce stalls the first time an effect appears. On drivers that
+support cache-only lookups, Vulkan reloads the map's cached pipelines
+during loading. Vulkan also prepares the sun glow during loading so
+looking towards the sun for the first time doesn't interrupt play.
+Turn on `display.shader_prepare` to compile missing
+pipelines from previous visits during loading too. A different driver
+may need to prepare the effect again. Delete the folder to clear the
+cache. Keep `vulkan-shaders.bin` beside the executable. It's part of the
+game and the driver can't rebuild it.
 
 These files are in the data root:
 
@@ -583,6 +592,8 @@ the setting for one start of the game. It has priority over the file.
 | `display.window_scale` | `2` | `HALO_WINDOW_SCALE` | Used when `display.window_size` is empty: the size of the window, as a multiple of 640x480. |
 | `display.vsync` | `true` | `HALO_NO_VSYNC=1` sets `false` | `true`: each frame waits for the display. |
 | `display.max_fps` | `0` | `HALO_MAX_FPS` | With vsync off, the most frames each second. `0`: twice the display's refresh rate. `-1`: no limit, which can hang some Intel graphics (Raptor Lake), resetting the desktop's graphics too. |
+| `display.renderer` | `"auto"` | `HALO_RENDERER` | Desktop builds with Vulkan. Choose `"vulkan"`, `"opengl"` or `"auto"` for the next start. Auto selects OpenGL only if the device check before the main menu confirms Vulkan is unsupported. The renderer stays fixed until restart. |
+| `display.vulkan_notice_shown` | `false` | `HALO_VULKAN_NOTICE_SHOWN` | Auto remembers showing the notice that Vulkan is unsupported. Set this to `false` to see it again. |
 | `display.nvidia_threading` | `"on"` | `HALO_NVIDIA_THREADING` | NVIDIA OpenGL on Windows and Linux. `"auto"` keeps your driver settings. `"on"` requests threaded optimisation at the next start. See [NVIDIA threading](#nvidia-threading). |
 | `display.nvidia_present` | `"auto"` | `HALO_NVIDIA_PRESENT` | Windows only, NVIDIA OpenGL. How the driver shows frames, from the next start. `"dxgi"` asks for its "Prefer layered on DXGI Swapchain" method: without it a fullscreen window takes the display out of HDR, which turns black, then oversaturated. `"auto"` asks for it where Windows has HDR on, on any display, or `display.hdr` and `display.hdr_output` are on. `"driver"` keeps your driver settings. See [NVIDIA threading](#nvidia-threading). |
 | `display.frames_in_flight` | `3` | `HALO_FRAMES_IN_FLIGHT` | Windows and Linux: the most frames the GPU has queued, 1 to 8. Each frame waits until the GPU has finished the frame this many before it, so that the frames come evenly when the GPU is slower than the game. `0`: the driver decides, which on a slow GPU can give a long frame every few frames. Refer to "Frame rate". |
@@ -668,7 +679,7 @@ the setting for one start of the game. It has priority over the file.
 | `display.scoreboard_background_color` | `"16, 16, 16, 150"` | `HALO_SCOREBOARD_BACKGROUND_COLOR` | The colour of the scoreboard's panel: `"red, green, blue, alpha"`, each from `0` to `255`. Alpha `0` is see-through, `255` is solid. |
 | `display.anisotropic_filtering` | `0` | `HALO_ANISOTROPIC_FILTERING` | Textures seen at a grazing angle (floors, walls, terrain) are sampled along the angle from finer mip levels, so they stay sharp; the Xbox game asks for none. `0` or `1`: as on the Xbox. `2`, `4`, `8` or `16`: at most that many samples (at most the GPU's); `4` keeps most of `16`'s sharpness at less cost on slower GPUs. TEXTURE FILTERING in Video Setup > Graphics. It applies to the textures of the map that have mip levels and are filtered linearly (base, detail and environment maps; lightmaps have no mip levels), not to the Xbox maps' bump maps (their palettized P8 textures), whose sharpened normals speckle the Covenant and Forerunner floors with bright pixels that anti-aliasing cannot smooth, nor to what the game renders, such as the water's ripples. On Android and the web, only where the GPU has `GL_EXT_texture_filter_anisotropic`. |
 | `display.latency_meter` | `false` | `HALO_LATENCY_METER` | `true`: in a network game, your round trip to the host in milliseconds at the top right of the screen, "Ping 45 ms" with four bars: green below 80 ms, yellow below 150, red from 150. The host shows "Max ping", its slowest player's. A player's machine that has heard nothing from the host for two seconds shows "Connection problem". The round trip includes each machine's wait for its next tick, so a LAN reads 15 to 35 ms. Not shown in the menus, after the game, in a co-op cutscene or when the host plays alone. The scoreboard's pings take the same colours, and show the round trips this machine times itself (the host: each player's; a player: their own), so they agree with the meter. Nothing more is sent. Only in config.toml, not in the menus. |
-| `display.shader_cache` | `true` | `HALO_SHADER_CACHE` | Windows and Linux: keep the GPU programs that the game links in `shader_cache/` in the save root, and load each from there the next time instead of linking it again, which stops the game for a frame on some drivers. `false`: link each program every time. Refer to "Files and folders". |
+| `display.shader_cache` | `true` | `HALO_SHADER_CACHE` | On Windows and Linux, save OpenGL programs or Vulkan pipeline cache data for the next launch. See "Files and folders". |
 | `display.mcc_texture_prepare_mb` | `0` | `HALO_MCC_TEXTURE_PREPARE_MB` | Windows and Linux, MCC only: prepare large non-paletted textures during loading within this estimated GPU-storage budget in MiB, capped at 512. Zero disables it. Quality, palette behavior, and Xbox/CE texture caches are unchanged. Prepared textures remain owned by the MCC texture bridge until map unload. |
 | `display.stats_log` | `false` | `HALO_STATS_LOG` | `true`: a line a second in the log with the frame rate, the mode, the map, the renderer and the size of the 3D view (`STATS fps=120.2 mode=Slayer map=bloodgulch gpu="Adreno (TM) 735" res=1068x480`), so a graphics bug's report or two builds compared say which of them was running and at what frame rate. Nothing is drawn and nothing is sent. |
 | `display.per_pixel_lighting` | `false` | `HALO_PER_PIXEL_LIGHTING` | `false`: the models (characters, weapons, vehicles, scenery) are lit at each vertex and the light is blended between them, as on the Xbox. The light across a curved surface then shows facets, and a point light that passes close lights only the vertices it reaches. `true`: the models are lit at each pixel by the same lights (the ambient light, two distant lights and two point lights), which changes their look. |
@@ -962,6 +973,26 @@ let the game write to it.
 
 Builds that you make yourself have no build number. They do not look for
 updates.
+
+## Choosing a renderer
+
+In Windows and Linux builds with Vulkan, open Video Setup, then Display.
+The name in brackets beside Renderer shows what the game is using.
+Choose Auto, Vulkan or OpenGL and press OK. If a restart is needed,
+Restart now leaves your game. Later keeps the current renderer until
+you start OpenCE again.
+
+Auto is the default. It checks for Vulkan support before starting a game or opening the
+main menu. If the device lacks support, Auto uses OpenGL and tells you
+once. If Vulkan fails to start, Just this once uses OpenGL for this
+session, Always saves OpenGL and Cancel closes the game. A fatal Vulkan
+error during play closes the game. OpenCE never changes renderer mid-game.
+
+For a Vulkan error, include `halo.log` with your report. On Windows look
+beside `OpenCE.exe` or in the launcher's `logs` folder. On Linux look in
+the game data folder or the folder set by `paths.logs`. If the error
+mentions missing or mismatched shaders, reinstall the executable and
+`vulkan-shaders.bin` together from the same release.
 
 ## NVIDIA threading
 
